@@ -42,7 +42,7 @@ class ExotelCheck extends Command
         }
         $this->line('EXOTEL_VIRTUAL_NUMBER = ' . ($c['virtual_number'] ?: '— not set'));
         $this->line('Passthru URL for the Exophone flow: ' . rtrim((string) config('app.url'), '/') . '/webhooks/exotel/missed-call?key=' . ($c['webhook_key'] ? '<EXOTEL_WEBHOOK_KEY>' : '— set EXOTEL_WEBHOOK_KEY'));
-        $this->line(MissedCallVerification::configured() ? 'Missed-call verification is READY.' : 'Not ready yet: set the missing values above.');
+        $this->line(MissedCallVerification::exotelConfigured() ? 'Missed-call verification is READY.' : 'Not ready yet: set the missing values above.');
 
         return self::SUCCESS;
     }

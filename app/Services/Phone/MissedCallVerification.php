@@ -2,22 +2,29 @@
 
 namespace App\Services\Phone;
 
+use App\Models\Device;
 use App\Models\Member;
+use App\Models\PhoneSignal;
 use App\Models\PhoneVerification;
 use App\Services\Activity\ActivityLogger;
 use Illuminate\Support\Facades\Http;
 
 /**
- * Missed-call number verification through Exotel (board 2026-11-02: no OTP of any kind).
+ * Number verification without any OTP (board 2026-11-02): the member proves a number by
+ * reaching OUR number from it.
  *
- *   start()    the app asks to verify a number → a pending row with the virtual number to dial
- *   webhook()  Exotel's Passthru applet reports an incoming call → the latest pending row for
- *              that caller number (within its window) becomes verified
+ *   start()    the app asks to verify a number → a pending row with the number to dial
+ *   signal()   an L-BOX Pro reports a missed call or an SMS on its SIM (board 2026-11-28:
+ *              missed call is the main route, SMS the fallback when the line is busy)
+ *   webhook()  Exotel's Passthru applet reports an incoming call (the earlier provider)
  *   status()   the app polls until verified / expired
  *
+ * Either way the latest pending row for the sender's number, inside its window, becomes verified.
  * Numbers are compared on their last 10 digits (Indian subscriber number), so "+91…", "0…" and
- * bare 10-digit forms all match. Nothing is sent to the user: the call is theirs, cut after one
- * ring by Exotel, so it costs them nothing.
+ * bare 10-digit forms all match. Nothing is sent to the user: the call is theirs, cut unanswered,
+ * so it costs them nothing.
+ *
+ * Provider: the L-BOX SIM when PHONE_VERIFY_LBOX_NUMBER is set, else the Exotel virtual number.
  */
 class MissedCallVerification
 {
@@ -28,17 +35,28 @@ class MissedCallVerification
         return strlen($d) > 10 ? substr($d, -10) : $d;
     }
 
-    public static function configured(): bool
+    /** The number of the L-BOX SIM members call / text, or '' when that route is off. */
+    public static function lboxNumber(): string
+    {
+        return self::digits(config('services.phone_verify.lbox_number'));
+    }
+
+    public static function exotelConfigured(): bool
     {
         $c = config('services.exotel');
 
         return filled($c['sid'] ?? null) && filled($c['api_key'] ?? null) && filled($c['api_token'] ?? null) && filled($c['virtual_number'] ?? null);
     }
 
+    public static function configured(): bool
+    {
+        return strlen(self::lboxNumber()) === 10 || self::exotelConfigured();
+    }
+
     /** Begin a verification for a registered distributor number. */
     public function start(string $phone, string $purpose = 'registration', ?string $deviceUid = null, ?string $ip = null): PhoneVerification
     {
-        abort_unless(self::configured(), 503, 'Phone verification is not set up yet (Exotel).');
+        abort_unless(self::configured(), 503, 'Phone verification is not set up yet.');
         $digits = self::digits($phone);
         abort_unless(strlen($digits) === 10, 422, 'Enter the 10-digit mobile number.');
         $member = Member::where('phone', 'like', '%' . $digits)->where('status', 'active')->orderBy('id')->first();
@@ -51,12 +69,44 @@ class MissedCallVerification
             return $open;
         }
 
+        $lbox = self::lboxNumber();
+        $useLbox = strlen($lbox) === 10;
+
         return PhoneVerification::create([
             'phone' => $digits, 'purpose' => $purpose, 'member_id' => $member->id, 'device_uid' => $deviceUid,
-            'provider' => 'exotel', 'dial_number' => (string) config('services.exotel.virtual_number'),
+            'provider' => $useLbox ? 'lbox' : 'exotel',
+            'dial_number' => $useLbox ? $lbox : (string) config('services.exotel.virtual_number'),
             'status' => PhoneVerification::STATUS_PENDING,
             'expires_at' => now()->addMinutes((int) config('services.exotel.verification_minutes', 10)),
             'client_ip' => $ip,
+        ]);
+    }
+
+    /**
+     * An L-BOX reports a missed call or an SMS that reached its SIM. Always stored in
+     * phone_signals; verifies the pending attempt for that sender when there is one.
+     */
+    public function signal(?Device $device, string $type, string $sender, ?string $text = null): PhoneSignal
+    {
+        $phone = self::digits($sender);
+        // a subscriber number: 10 digits starting 6-9, from a sender that is a plain number
+        $usable = strlen($phone) === 10 && preg_match('/^[6-9]/', $phone) === 1
+            && preg_match('/^\+?\d{10,13}$/', trim($sender)) === 1;
+        $body = $type === PhoneSignal::TYPE_SMS ? self::decodeSms($text) : null;
+
+        $row = $usable ? $this->verify($phone, 'lbox', null, [
+            'type' => $type, 'device' => $device?->serial_no,
+        ]) : null;
+
+        return PhoneSignal::create([
+            'device_id' => $device?->id,
+            'type' => $type,
+            'sender' => mb_substr(trim($sender), 0, 40),
+            'phone' => $usable ? $phone : null,
+            'body' => $body,
+            'result' => ! $usable ? PhoneSignal::RESULT_IGNORED : ($row ? PhoneSignal::RESULT_VERIFIED : PhoneSignal::RESULT_UNMATCHED),
+            'phone_verification_id' => $row?->id,
+            'member_id' => $row?->member_id ?? ($usable ? Member::where('phone', 'like', '%' . $phone)->value('id') : null),
         ]);
     }
 
@@ -77,22 +127,50 @@ class MissedCallVerification
             return PhoneVerification::where('call_sid', $sid)->first();   // Exotel retried the webhook
         }
 
+        return $this->verify($caller, 'exotel', $sid ?: null);
+    }
+
+    /** Mark the latest pending attempt for this 10-digit number verified; null (logged) when none. */
+    protected function verify(string $caller, string $channel, ?string $sid = null, array $details = []): ?PhoneVerification
+    {
+        $how = ($details['type'] ?? 'call') === PhoneSignal::TYPE_SMS ? 'SMS' : 'missed call';
         $row = PhoneVerification::where('phone', $caller)->where('status', PhoneVerification::STATUS_PENDING)
             ->where('expires_at', '>', now())->latest('id')->first();
         if (! $row) {
             ActivityLogger::log('communication', 'missed_call_unmatched',
-                'Missed call from ' . ActivityLogger::phone($caller) . ' — no pending verification for that number',
-                ['channel' => 'exotel', 'status' => 'failed', 'member' => Member::where('phone', 'like', '%' . $caller)->value('id'), 'details' => ['call_sid' => $sid]]);
+                ucfirst($how) . ' from ' . ActivityLogger::phone($caller) . ' — no pending verification for that number',
+                ['channel' => $channel, 'status' => 'failed', 'member' => Member::where('phone', 'like', '%' . $caller)->value('id'), 'details' => $details + ['call_sid' => $sid]]);
 
             return null;
         }
 
-        $row->forceFill(['status' => PhoneVerification::STATUS_VERIFIED, 'caller' => $caller, 'call_sid' => $sid ?: null, 'verified_at' => now()])->save();
+        $row->forceFill(['status' => PhoneVerification::STATUS_VERIFIED, 'caller' => $caller, 'call_sid' => $sid, 'verified_at' => now()])->save();
         ActivityLogger::log('communication', 'missed_call_verified',
-            'Number ' . ActivityLogger::phone($caller) . ' verified by missed call (' . $row->purpose . ')',
-            ['channel' => 'exotel', 'status' => 'ok', 'member' => $row->member_id, 'subject' => $row, 'details' => ['purpose' => $row->purpose, 'device_uid' => $row->device_uid, 'call_sid' => $sid]]);
+            'Number ' . ActivityLogger::phone($caller) . ' verified by ' . $how . ' (' . $row->purpose . ')',
+            ['channel' => $channel, 'status' => 'ok', 'member' => $row->member_id, 'subject' => $row, 'details' => $details + ['purpose' => $row->purpose, 'device_uid' => $row->device_uid, 'call_sid' => $sid]]);
 
         return $row;
+    }
+
+    /**
+     * SMS text as the SIM7600 hands it over in text mode: plain for a GSM-alphabet message, a run
+     * of 4-hex-digit UCS-2 units for anything else (Tamil, emoji). Decode the second kind.
+     */
+    public static function decodeSms(?string $text): ?string
+    {
+        $text = trim((string) $text);
+        if ($text === '') {
+            return null;
+        }
+        $hex = preg_replace('/\s+/', '', $text);
+        if (strlen($hex) >= 8 && strlen($hex) % 4 === 0 && ctype_xdigit($hex)) {
+            $decoded = @mb_convert_encoding((string) hex2bin($hex), 'UTF-8', 'UTF-16BE');
+            if (is_string($decoded) && $decoded !== '' && mb_check_encoding($decoded, 'UTF-8')) {
+                $text = $decoded;
+            }
+        }
+
+        return mb_substr($text, 0, 500);
     }
 
     /** Current state for the app's polling; marks an overdue attempt expired. */

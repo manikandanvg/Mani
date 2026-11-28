@@ -259,5 +259,7 @@ Route::prefix('device/v1')->group(function () {
         Route::get('ota/download/{firmware}', [LboxController::class, 'otaDownload']);
         Route::post('ai/ask', [LboxController::class, 'aiAsk']);
         Route::post('ai/voice', [LboxController::class, 'aiVoice']);
+        // a missed call / SMS that reached the box's SIM (number verification, board 2026-11-28)
+        Route::post('phone-signal', [LboxController::class, 'phoneSignal']);
     });
 });

@@ -114,6 +114,13 @@ return [
         'verification_minutes' => (int) env('EXOTEL_VERIFICATION_MINUTES', 10),
     ],
 
+    // Number verification through the L-BOX Pro's own SIM (board 2026-11-28): members give that
+    // number a missed call, or text it when the line is busy. Set it and it replaces Exotel as the
+    // number shown to members; leave it blank to keep Exotel.
+    'phone_verify' => [
+        'lbox_number' => env('PHONE_VERIFY_LBOX_NUMBER'),
+    ],
+
     'whatsapp' => [
         'url' => env('WHATSAPP_URL', 'https://whatsapp.lordicl.com/'),
         'instance_id' => env('WHATSAPP_INSTANCE_ID', '69F89E4E9A333'),

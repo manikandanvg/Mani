@@ -9,6 +9,7 @@ use App\Models\VoiceAnnouncement;
 use App\Services\Lbox\AnnouncementService;
 use App\Services\Lbox\DeviceAttendanceService;
 use App\Services\Lbox\DeviceService;
+use App\Services\Phone\MissedCallVerification;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -158,6 +159,25 @@ class LboxController extends Controller
             'action' => $reply['action'] ?? null,
             'audio_url' => $this->audioUrl($reply['audio_path']),
         ]);
+    }
+
+    /**
+     * POST phone-signal — {type: call|sms, from, text?}. A member reached the box's SIM: a missed
+     * call (the box cut it unanswered) or an SMS. Stored in phone_signals whatever the outcome;
+     * verifies the pending number verification for that sender when there is one.
+     */
+    public function phoneSignal(Request $request, MissedCallVerification $verify): JsonResponse
+    {
+        $data = $request->validate([
+            'type' => ['required', 'in:call,sms'],
+            'from' => ['required', 'string', 'max:40'],
+            'text' => ['nullable', 'string', 'max:2000'],
+        ]);
+        /** @var Device $device */
+        $device = $request->user();
+        $signal = $verify->signal($device, $data['type'], $data['from'], $data['text'] ?? null);
+
+        return response()->json(['ok' => true, 'id' => $signal->id, 'result' => $signal->result], 201);
     }
 
     /** POST ai/voice — multipart {audio: wav}. Whisper transcribes, then Tier-1 answers. */

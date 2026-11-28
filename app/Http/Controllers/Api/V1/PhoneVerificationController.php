@@ -43,7 +43,10 @@ class PhoneVerificationController extends Controller
             'dial_number' => $row->dial_number,
             'expires_at' => $row->expires_at?->toIso8601String(),
             'verified_at' => $row->verified_at?->toIso8601String(),
-            'instruction' => 'Give a missed call to ' . $row->dial_number . ' from ' . $row->phone . '. It cuts after one ring and costs nothing.',
+            // the L-BOX SIM also takes a text: the fallback when the line is busy
+            'sms_number' => $row->provider === 'lbox' ? $row->dial_number : null,
+            'instruction' => 'Give a missed call to ' . $row->dial_number . ' from ' . $row->phone . '. It cuts after one ring and costs nothing.'
+                . ($row->provider === 'lbox' ? ' If the line is busy, send any SMS to the same number instead.' : ''),
         ];
     }
 }
