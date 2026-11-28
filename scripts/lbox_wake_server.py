@@ -214,7 +214,7 @@ async def main():
     p.add_argument("--record-seconds", type=float, default=7.0, help="max question length; recording stops 0.9 s after the speaker goes quiet")
     # Must be the SAME server the box was paired on - its token is valid nowhere else.
     # LBOX_WAKE_API env overrides; default = live. Dev LAN: --api http://192.168.1.2/lordicl-next/public/api/device/v1
-    p.add_argument("--api", default=os.environ.get("LBOX_WAKE_API", "https://next.lordicl.com/api/device/v1"))
+    p.add_argument("--api", default=os.environ.get("LBOX_WAKE_API", "https://lordicl.com/api/device/v1"))
     p.add_argument("--dump", type=float, default=0, help="save the first N seconds of each box's stream to lbox-mic-<serial>.wav")
     p.add_argument("--collect", default="", help="save each loud utterance as a 2.9 s WAV into this folder (wake-word training clips)")
     p.add_argument("--debug", action="store_true", help="print mic level + best score every ~2 s per box")

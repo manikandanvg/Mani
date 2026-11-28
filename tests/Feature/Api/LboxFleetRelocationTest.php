@@ -59,11 +59,11 @@ class LboxFleetRelocationTest extends TestCase
 
     public function test_heartbeat_publishes_the_new_base_once_hq_sets_it(): void
     {
-        config()->set('lbox.device_api_url', 'https://next.lordicl.com/api/device/v1');
+        config()->set('lbox.device_api_url', 'https://lordicl.com/api/device/v1');
 
         $this->postJson('/api/device/v1/heartbeat', ['battery_pct' => 88, 'rssi' => -60])
             ->assertOk()
-            ->assertJsonPath('api_url', 'https://next.lordicl.com/api/device/v1')
+            ->assertJsonPath('api_url', 'https://lordicl.com/api/device/v1')
             // relocation must not disturb the rest of the heartbeat contract
             ->assertJsonStructure(['ok', 'pending_announcements', 'ota_available', 'volume', 'volume_ver']);
     }
@@ -72,7 +72,7 @@ class LboxFleetRelocationTest extends TestCase
     {
         // The token belongs to the device row, not the host it was issued from,
         // so a box that follows the URL keeps working without re-pairing.
-        config()->set('lbox.device_api_url', 'https://next.lordicl.com/api/device/v1');
+        config()->set('lbox.device_api_url', 'https://lordicl.com/api/device/v1');
 
         $this->postJson('/api/device/v1/heartbeat', [])->assertOk();
 

@@ -21,7 +21,7 @@ return [
 
     /*
      * Canonical API base every box should be talking to, e.g.
-     *   https://next.lordicl.com/api/device/v1
+     *   https://lordicl.com/api/device/v1
      *
      * Echoed in each heartbeat. A box on fw >= 1.0.12 that sees a value here
      * different from its own saves it to NVS and reboots onto it, which is how
