@@ -1,3 +1,11 @@
+# Keep the Content-Length that PHP sets. Since Apache 2.4.59 a FastCGI backend's
+# length is thrown away unless this is set, and the reply goes out chunked. The
+# L-BOX Pro's 4G modem cannot read chunked replies (pairing, heartbeat, voice
+# WAVs, firmware downloads all arrive empty or cut short). Harmless on mod_php.
+<IfModule mod_env.c>
+    SetEnv ap_trust_cgilike_cl 1
+</IfModule>
+
 <IfModule mod_rewrite.c>
     <IfModule mod_negotiation.c>
         Options -MultiViews -Indexes
