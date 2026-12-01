@@ -19,6 +19,8 @@ class PhoneSignal extends Model
 
     protected $guarded = [];
 
+    protected $casts = ['sent_at' => 'datetime'];
+
     public function device()
     {
         return $this->belongsTo(Device::class);

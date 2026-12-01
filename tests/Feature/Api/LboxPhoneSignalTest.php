@@ -103,6 +103,75 @@ class LboxPhoneSignalTest extends TestCase
         $this->assertSame('1234', MissedCallVerification::decodeSms('1234'));   // a short code is not hex text
     }
 
+    /** The network's stamp as the modem prints it: local time, zone in quarter-hours (+22 = IST). */
+    protected function stamp(\DateTimeInterface $at): string
+    {
+        return \Illuminate\Support\Carbon::instance($at)->setTimezone('Asia/Kolkata')->format('y/m/d,H:i:s') . '+22';
+    }
+
+    public function test_a_batch_reports_calls_and_texts_together(): void
+    {
+        $id = $this->start()['id'];
+
+        $this->postJson('/api/device/v1/phone-signals', ['items' => [
+            ['type' => 'call', 'from' => '+917904576982'],
+            ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi', 'sent_at' => $this->stamp(now())],
+            ['type' => 'sms', 'from' => '7484457473797378704583', 'text' => 'offer'],
+        ]])->assertCreated()->assertJsonPath('stored', 3)->assertJsonPath('verified', 1);
+
+        $this->assertSame(['unmatched', 'verified', 'ignored'], PhoneSignal::orderBy('id')->pluck('result')->all());
+        $this->assertSame(PhoneVerification::STATUS_VERIFIED, PhoneVerification::find($id)->status);
+    }
+
+    public function test_an_sms_sent_in_time_but_delivered_late_still_verifies(): void
+    {
+        $id = $this->start()['id'];
+        $sentAt = now()->addMinutes(3);          // texted three minutes into the window…
+
+        $this->travel(25)->minutes();            // …but a rush held it at the network for 22 more
+        $this->getJson('/api/v1/phone/missed-call/' . $id . '?phone=9876543210')->assertJsonPath('status', 'expired');
+
+        $this->postJson('/api/device/v1/phone-signals', ['items' => [
+            ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi', 'sent_at' => $this->stamp($sentAt)],
+        ]])->assertCreated()->assertJsonPath('verified', 1);
+
+        $this->getJson('/api/v1/phone/missed-call/' . $id . '?phone=9876543210')->assertJsonPath('status', 'verified');
+    }
+
+    public function test_an_sms_sent_after_the_window_closed_does_not_verify(): void
+    {
+        $id = $this->start()['id'];
+        $this->travel(25)->minutes();
+
+        $this->postJson('/api/device/v1/phone-signals', ['items' => [
+            ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi', 'sent_at' => $this->stamp(now())],
+        ]])->assertCreated()->assertJsonPath('verified', 0);
+
+        $this->assertNotSame(PhoneVerification::STATUS_VERIFIED, PhoneVerification::find($id)->status);
+    }
+
+    public function test_an_sms_sent_before_the_attempt_started_does_not_verify(): void
+    {
+        $old = $this->stamp(now()->subMinutes(30));
+        $id = $this->start()['id'];
+
+        $this->postJson('/api/device/v1/phone-signals', ['items' => [
+            ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi', 'sent_at' => $old],
+        ]])->assertCreated()->assertJsonPath('verified', 0);
+
+        $this->assertSame(PhoneVerification::STATUS_PENDING, PhoneVerification::find($id)->status);
+    }
+
+    public function test_the_same_sms_reported_twice_is_registered_once(): void
+    {
+        $item = ['type' => 'sms', 'from' => '+917904576982', 'text' => 'Hi', 'sent_at' => $this->stamp(now())];
+
+        $this->postJson('/api/device/v1/phone-signals', ['items' => [$item]])->assertCreated();
+        $this->postJson('/api/device/v1/phone-signals', ['items' => [$item]])->assertCreated();   // the first reply was lost
+
+        $this->assertSame(1, PhoneSignal::count());
+    }
+
     public function test_only_a_paired_box_may_report(): void
     {
         $this->app['auth']->forgetGuards();

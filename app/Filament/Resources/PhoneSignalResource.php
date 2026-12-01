@@ -66,6 +66,7 @@ class PhoneSignalResource extends BaseResource
                         PhoneSignal::RESULT_UNMATCHED => 'warning',
                         default => 'gray',
                     }),
+                Tables\Columns\TextColumn::make('sent_at')->label('SMS sent')->dateTime('d-m-Y H:i:s')->placeholder('—')->toggleable(),
                 Tables\Columns\TextColumn::make('device.serial_no')->label('Box')->toggleable(),
             ])
             ->filters([

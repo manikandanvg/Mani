@@ -180,6 +180,35 @@ class LboxController extends Controller
         return response()->json(['ok' => true, 'id' => $signal->id, 'result' => $signal->result], 201);
     }
 
+    /**
+     * POST phone-signals — {items: [{type, from, text?, sent_at?}]}. The same as phone-signal for
+     * a whole batch: the box reports its queued missed calls and every stored SMS in one request
+     * (over 4G each request is its own TLS session, and a rush of texts must clear in seconds).
+     * sent_at is the network's timestamp on an SMS; a text delivered late is judged by it.
+     */
+    public function phoneSignals(Request $request, MissedCallVerification $verify): JsonResponse
+    {
+        $data = $request->validate([
+            'items' => ['required', 'array', 'min:1', 'max:60'],
+            'items.*.type' => ['required', 'in:call,sms'],
+            'items.*.from' => ['required', 'string', 'max:40'],
+            'items.*.text' => ['nullable', 'string', 'max:2000'],
+            'items.*.sent_at' => ['nullable', 'string', 'max:30'],
+        ]);
+        /** @var Device $device */
+        $device = $request->user();
+        $results = [];
+        foreach ($data['items'] as $item) {
+            $results[] = $verify->signal($device, $item['type'], $item['from'], $item['text'] ?? null, $item['sent_at'] ?? null)->result;
+        }
+
+        return response()->json([
+            'ok' => true,
+            'stored' => count($results),
+            'verified' => count(array_keys($results, \App\Models\PhoneSignal::RESULT_VERIFIED, true)),
+        ], 201);
+    }
+
     /** POST ai/voice — multipart {audio: wav}. Whisper transcribes, then Tier-1 answers. */
     public function aiVoice(
         Request $request,

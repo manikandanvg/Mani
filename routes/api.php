@@ -261,5 +261,6 @@ Route::prefix('device/v1')->group(function () {
         Route::post('ai/voice', [LboxController::class, 'aiVoice']);
         // a missed call / SMS that reached the box's SIM (number verification, board 2026-11-28)
         Route::post('phone-signal', [LboxController::class, 'phoneSignal']);
+        Route::post('phone-signals', [LboxController::class, 'phoneSignals']);   // the same, batched (fw >= 1.3.26)
     });
 });

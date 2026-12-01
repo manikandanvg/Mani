@@ -7,6 +7,7 @@ use App\Models\Member;
 use App\Models\PhoneSignal;
 use App\Models\PhoneVerification;
 use App\Services\Activity\ActivityLogger;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
 
 /**
@@ -86,24 +87,38 @@ class MissedCallVerification
      * An L-BOX reports a missed call or an SMS that reached its SIM. Always stored in
      * phone_signals; verifies the pending attempt for that sender when there is one.
      */
-    public function signal(?Device $device, string $type, string $sender, ?string $text = null): PhoneSignal
+    public function signal(?Device $device, string $type, string $sender, ?string $text = null, ?string $sentAt = null): PhoneSignal
     {
         $phone = self::digits($sender);
         // a subscriber number: 10 digits starting 6-9, from a sender that is a plain number
         $usable = strlen($phone) === 10 && preg_match('/^[6-9]/', $phone) === 1
             && preg_match('/^\+?\d{10,13}$/', trim($sender)) === 1;
         $body = $type === PhoneSignal::TYPE_SMS ? self::decodeSms($text) : null;
+        $sent = $type === PhoneSignal::TYPE_SMS ? self::smsTime($sentAt) : null;
+        $sender = mb_substr(trim($sender), 0, 40);
+
+        // The box deletes a message only after our 2xx. If that reply is lost on a weak cell it
+        // reports the same message again — the network's timestamp tells the two apart from a
+        // genuine second text.
+        if ($sent) {
+            $seen = PhoneSignal::where('type', $type)->where('sender', $sender)->where('sent_at', $sent)
+                ->where('device_id', $device?->id)->first();
+            if ($seen && $seen->body === $body) {
+                return $seen;
+            }
+        }
 
         $row = $usable ? $this->verify($phone, 'lbox', null, [
             'type' => $type, 'device' => $device?->serial_no,
-        ]) : null;
+        ], $sent) : null;
 
         return PhoneSignal::create([
             'device_id' => $device?->id,
             'type' => $type,
-            'sender' => mb_substr(trim($sender), 0, 40),
+            'sender' => $sender,
             'phone' => $usable ? $phone : null,
             'body' => $body,
+            'sent_at' => $sent,
             'result' => ! $usable ? PhoneSignal::RESULT_IGNORED : ($row ? PhoneSignal::RESULT_VERIFIED : PhoneSignal::RESULT_UNMATCHED),
             'phone_verification_id' => $row?->id,
             'member_id' => $row?->member_id ?? ($usable ? Member::where('phone', 'like', '%' . $phone)->value('id') : null),
@@ -130,12 +145,26 @@ class MissedCallVerification
         return $this->verify($caller, 'exotel', $sid ?: null);
     }
 
-    /** Mark the latest pending attempt for this 10-digit number verified; null (logged) when none. */
-    protected function verify(string $caller, string $channel, ?string $sid = null, array $details = []): ?PhoneVerification
+    /**
+     * Mark the latest attempt for this 10-digit number verified; null (logged) when none.
+     *
+     * $at = when the member acted. A call is reported at once, so that is now. An SMS carries the
+     * network's send time and may be delivered late (a rush queues at the network), so it is judged
+     * by that time: sent inside the attempt's window — after it was started, before it ran out — it
+     * counts, even if the attempt has been marked expired in the meantime.
+     */
+    protected function verify(string $caller, string $channel, ?string $sid = null, array $details = [], ?Carbon $at = null): ?PhoneVerification
     {
         $how = ($details['type'] ?? 'call') === PhoneSignal::TYPE_SMS ? 'SMS' : 'missed call';
-        $row = PhoneVerification::where('phone', $caller)->where('status', PhoneVerification::STATUS_PENDING)
-            ->where('expires_at', '>', now())->latest('id')->first();
+        $query = PhoneVerification::where('phone', $caller);
+        if ($at) {
+            $query->whereIn('status', [PhoneVerification::STATUS_PENDING, PhoneVerification::STATUS_EXPIRED])
+                ->where('created_at', '<=', $at->copy()->addMinutes(2))   // clocks differ a little
+                ->where('expires_at', '>', $at);
+        } else {
+            $query->where('status', PhoneVerification::STATUS_PENDING)->where('expires_at', '>', now());
+        }
+        $row = $query->latest('id')->first();
         if (! $row) {
             ActivityLogger::log('communication', 'missed_call_unmatched',
                 ucfirst($how) . ' from ' . ActivityLogger::phone($caller) . ' — no pending verification for that number',
@@ -171,6 +200,27 @@ class MissedCallVerification
         }
 
         return mb_substr($text, 0, 500);
+    }
+
+    /**
+     * The network's timestamp on an SMS as the SIM7600 prints it: "yy/MM/dd,hh:mm:ss±zz", local
+     * time with zz = quarter-hours from GMT. Null when it is missing, unreadable, in the future or
+     * older than a day — the message is then judged by its arrival like a call.
+     */
+    public static function smsTime(?string $stamp): ?Carbon
+    {
+        if (! preg_match('#^(\d\d/\d\d/\d\d,\d\d:\d\d:\d\d)([+-]\d{1,2})?$#', trim((string) $stamp), $m)) {
+            return null;
+        }
+        $minutes = isset($m[2]) ? (int) $m[2] * 15 : (int) (now()->getOffset() / 60);
+        try {
+            $at = Carbon::createFromFormat('y/m/d,H:i:s', $m[1], sprintf('%+03d:%02d', intdiv($minutes, 60), abs($minutes) % 60));
+        } catch (\Throwable) {
+            return null;
+        }
+        $at = $at->setTimezone(config('app.timezone'));
+
+        return $at->isAfter(now()->addMinutes(5)) || $at->isBefore(now()->subDay()) ? null : $at;
     }
 
     /** Current state for the app's polling; marks an overdue attempt expired. */
