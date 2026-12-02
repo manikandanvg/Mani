@@ -66,8 +66,19 @@ class AdminTodo
             [
                 'label' => 'Distributor Tickets', 'hint' => 'Open tickets', 'icon' => 'heroicon-o-ticket',
                 'count' => SupportTicket::where('status', 'open')
-                    ->where(fn ($q) => $q->whereNull('category')->orWhere('category', '<>', SupportTicket::CATEGORY_CANCEL))->count(),
+                    ->where(fn ($q) => $q->whereNull('category')->orWhereNotIn('category', [SupportTicket::CATEGORY_CANCEL, 'settlement']))->count(),
                 'url' => SupportTicketResource::getUrl('index', ['activeTab' => 'open']),
+            ],
+            // Board 2026-12-02: settlement tickets on their own line, counted once.
+            [
+                'label' => 'Settlements', 'hint' => 'Tickets asking for a settlement', 'icon' => 'heroicon-o-scale',
+                'count' => SupportTicket::where('status', 'open')->where('category', 'settlement')->count(),
+                'url' => SupportTicketResource::getUrl('index', ['activeTab' => 'open'] + $filter(['category' => ['settlement']])),
+            ],
+            [
+                'label' => 'Advance Bookings', 'hint' => 'Fully collected — waiting for approval', 'icon' => 'heroicon-o-bookmark-square',
+                'count' => \App\Models\AdvanceBooking::where('status', 'open')->whereColumn('paid_amount', '>=', 'target_amount')->count(),
+                'url' => \App\Filament\Resources\AdvanceBookingResource::getUrl('index', $filter(['status' => 'open'])),
             ],
             [
                 'label' => 'Support Chats', 'hint' => 'Waiting for a staff reply', 'icon' => 'heroicon-o-chat-bubble-left-right',

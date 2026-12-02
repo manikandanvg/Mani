@@ -250,9 +250,71 @@ class CommunityController extends Controller
             'titled' => (bool) ($m->rank && (int) $m->rank->depth > 0),
             // Income is private — on the earnings board others see the ORDER, not
             // the amount; only your own row keeps its number.
-            'value' => ($metric === 'earnings' && ! $mine) ? null : round($value, 2),
+            // Board 2026-12-02: the business value of others is masked too ("12,xx,xxx").
+            'value' => (in_array($metric, ['earnings', 'bv', 'gbv'], true) && ! $mine) ? null : round($value, 2),
+            'masked' => in_array($metric, ['bv', 'gbv'], true) ? self::maskAmount($value) : null,
             'mine' => $mine,
         ];
+    }
+
+    /** 1234567 → "12,xx,xxx": the size of a figure without the figure. */
+    public static function maskAmount(float $value): string
+    {
+        $text = \App\Support\Money::group(floor(abs($value)), 0);
+        $seen = 0;
+
+        return (string) preg_replace_callback('/\d/', function ($m) use (&$seen) {
+            return ++$seen <= 2 ? $m[0] : 'x';
+        }, $text);
+    }
+
+    /**
+     * GET /community/promotions?period=recent|month|all — "Company Promoted Distributors"
+     * (board 2026-12-02): who was promoted, from which stage to which, and when. `recent` = the
+     * last 30 days, `month` = this calendar month, `all` = every stage holder by the date the
+     * current stage was reached (newest first). No business value is sent. Open to members and
+     * customers alike — a showcase, like the champions list.
+     */
+    public function promotions(Request $request): JsonResponse
+    {
+        $period = in_array($request->query('period'), ['recent', 'month', 'all'], true) ? $request->query('period') : 'recent';
+        $since = match ($period) {
+            'recent' => now()->subDays(30)->startOfDay(),
+            'month' => now()->startOfMonth(),
+            default => null,
+        };
+
+        $rows = \App\Models\RankChange::query()
+            ->where('direction', 'up')
+            ->when($since, fn ($q) => $q->where('changed_at', '>=', $since))
+            // "all" lists holders of a stage: only the promotion into the stage still held
+            ->when($period === 'all', fn ($q) => $q->whereIn('id', \App\Models\RankChange::query()
+                ->selectRaw('MAX(rank_changes.id)')
+                ->join('members', fn ($j) => $j->on('members.id', '=', 'rank_changes.member_id')->on('members.rank_id', '=', 'rank_changes.to_rank_id'))
+                ->groupBy('rank_changes.member_id')))
+            ->whereHas('member', fn ($q) => $q->where('status', 'active'))
+            ->with(['member', 'fromRank', 'toRank'])
+            ->orderByDesc('changed_at')->orderByDesc('id')
+            ->limit($period === 'all' ? 200 : 60)
+            ->get()
+            // one card a distributor: their latest promotion of the period
+            ->unique('member_id')->values();
+
+        $label = fn (?\App\Models\Rank $r) => $r ? (Translatable::pick($r->name) ?: $r->code) : null;
+
+        return response()->json([
+            'period' => $period,
+            'data' => $rows->map(fn (\App\Models\RankChange $c) => [
+                'member_code' => $c->member->member_code,
+                'name' => $c->member->name,
+                'city' => $c->member->city,
+                'photo_url' => \App\Http\Resources\ProductResource::imageUrl($c->member->photo_path),
+                'from_rank' => $label($c->fromRank),
+                'to_rank' => $label($c->toRank),
+                'depth' => (int) ($c->toRank?->depth ?? 0),
+                'achieved_on' => optional($c->changed_at)->toDateString(),
+            ]),
+        ]);
     }
 
     // ── helpers ─────────────────────────────────────────────────────────

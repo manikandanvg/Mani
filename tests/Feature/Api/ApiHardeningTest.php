@@ -124,8 +124,14 @@ class ApiHardeningTest extends TestCase
         $this->assertSame('Distributor', $theirs['tier']); // tier fallback never empty
         $this->assertFalse($theirs['titled']);
 
-        // Non-income boards are unchanged — values stay public.
+        // Board 2026-12-02: the business value of others is masked too — its size, not the figure.
+        $other->forceFill(['bv' => 1234567])->save();
         $bv = $this->getJson('/api/v1/community/leaderboard?metric=bv')->assertOk();
-        $this->assertNotNull(collect($bv->json('top'))->firstWhere('member_code', 'HRD3')['value']);
+        $row = collect($bv->json('top'))->firstWhere('member_code', 'HRD3');
+        $this->assertNull($row['value']);
+        $this->assertSame('12,xx,xxx', $row['masked']);
+        // the team board carries no money and stays open
+        $team = $this->getJson('/api/v1/community/leaderboard?metric=team')->assertOk();
+        $this->assertNotNull(collect($team->json('top'))->firstWhere('member_code', 'HRD3')['value']);
     }
 }

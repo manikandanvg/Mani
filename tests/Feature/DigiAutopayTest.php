@@ -1,0 +1,147 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\DigiAutopay;
+use App\Models\DigiAutopayCharge;
+use App\Models\DigiGoldPurchase;
+use App\Models\LiveRate;
+use App\Models\Member;
+use App\Models\MemberWallet;
+use App\Models\Rank;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Http;
+use Laravel\Sanctum\Sanctum;
+use Tests\TestCase;
+
+/**
+ * Board 2026-12-02 — Digi Market AutoPay: a daily AMOUNT through a UPI mandate. The gateway is
+ * faked; nothing here reaches Razorpay.
+ */
+class DigiAutopayTest extends TestCase
+{
+    use RefreshDatabase;
+
+    protected Member $member;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['services.razorpay.key' => 'rzp_test_x', 'services.razorpay.secret' => 'secret', 'services.razorpay.webhook_secret' => 'whsec']);
+        $rank = Rank::create(['code' => 'MEMBER', 'name' => ['en' => 'Distributor'], 'depth' => 0, 'is_active' => true]);
+        $this->member = Member::forceCreate(['member_code' => 'AP1', 'name' => 'Saver', 'phone' => '9000000801',
+            'joined_on' => '2026-01-01', 'placement' => 'level', 'status' => 'active', 'rank_id' => $rank->id]);
+        LiveRate::create(['country' => 'IN', 'gold' => 10000, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+
+        $n = 0;
+        Http::fake([
+            'api.razorpay.com/v1/customers' => Http::response(['id' => 'cust_1']),
+            'api.razorpay.com/v1/orders' => function () use (&$n) {
+                return Http::response(['id' => 'order_' . (++$n), 'amount' => 50000, 'currency' => 'INR']);
+            },
+            'api.razorpay.com/v1/payments/create/recurring' => Http::response(['razorpay_payment_id' => 'pay_daily']),
+            'api.razorpay.com/v1/payments/*' => Http::response(['id' => 'pay_auth', 'order_id' => 'order_1', 'status' => 'authorized', 'token_id' => 'token_1']),
+            'api.razorpay.com/v1/customers/*/tokens/*/cancel' => Http::response(['status' => 'cancellation_initiated']),
+        ]);
+    }
+
+    protected function webhook(array $payload)
+    {
+        $raw = json_encode($payload);
+
+        return $this->call('POST', '/webhooks/razorpay', [], [], [], [
+            'HTTP_X-Razorpay-Signature' => hash_hmac('sha256', $raw, 'whsec'), 'CONTENT_TYPE' => 'application/json',
+        ], $raw);
+    }
+
+    protected function payment(string $event, string $orderId, string $paymentId, int $paise = 50000)
+    {
+        return $this->webhook(['event' => $event, 'payload' => ['payment' => ['entity' => [
+            'id' => $paymentId, 'order_id' => $orderId, 'amount' => $paise, 'status' => 'captured', 'error_description' => 'Insufficient balance',
+        ]]]]);
+    }
+
+    public function test_a_daily_amount_plan_runs_from_mandate_to_gold(): void
+    {
+        Sanctum::actingAs($this->member, ['*']);
+
+        $this->postJson('/api/v1/digimarket/autopay', ['metal' => 'gold', 'amount' => 50])->assertStatus(422);       // below ₹100
+        $this->postJson('/api/v1/digimarket/autopay', ['metal' => 'gold', 'amount' => 20000])->assertStatus(422);    // above ₹15,000
+
+        $res = $this->postJson('/api/v1/digimarket/autopay', ['metal' => 'gold', 'amount' => 500])->assertCreated();
+        $res->assertJsonPath('payment.recurring', '1')->assertJsonPath('payment.order_id', 'order_1')->assertJsonPath('payment.customer_id', 'cust_1');
+        $id = $res->json('autopay.id');
+        // the mandate asked of the bank: daily, ceiling = the daily amount, UPI
+        Http::assertSent(fn ($r) => str_ends_with($r->url(), '/orders') && ($r['token']['frequency'] ?? null) === 'daily'
+            && $r['token']['max_amount'] === 50000 && $r['method'] === 'upi');
+
+        // the app comes back from Checkout
+        $sig = hash_hmac('sha256', 'order_1|pay_auth', 'secret');
+        $this->postJson("/api/v1/digimarket/autopay/{$id}/confirm", ['razorpay_payment_id' => 'pay_auth', 'razorpay_order_id' => 'order_1', 'razorpay_signature' => 'bad'])
+            ->assertStatus(422);
+        $this->postJson("/api/v1/digimarket/autopay/{$id}/confirm", ['razorpay_payment_id' => 'pay_auth', 'razorpay_order_id' => 'order_1', 'razorpay_signature' => $sig])
+            ->assertOk()->assertJsonPath('autopay.status', 'pending');
+        $this->assertSame(0, DigiGoldPurchase::count());   // nothing is credited before the money is captured
+
+        // the bank confirms the mandate; the first payment is captured → the first day's gold
+        $this->webhook(['event' => 'token.confirmed', 'payload' => ['token' => ['entity' => ['id' => 'token_1', 'customer_id' => 'cust_1']]]])->assertOk();
+        $this->assertSame(DigiAutopay::STATUS_ACTIVE, DigiAutopay::find($id)->status);
+        $this->payment('payment.captured', 'order_1', 'pay_auth')->assertOk();
+        $this->payment('payment.captured', 'order_1', 'pay_auth')->assertOk();   // a retried webhook credits nothing more
+        $this->assertEquals(0.05, (float) MemberWallet::find($this->member->id)->digi_gold_grams);   // ₹500 at ₹10,000
+
+        // the same day raises no second debit; the next morning raises exactly one
+        $this->artisan('digi:autopay-raise')->assertSuccessful();
+        $this->assertSame(1, DigiAutopayCharge::count());
+        Carbon::setTestNow(now()->addDay());
+        $this->artisan('digi:autopay-raise')->assertSuccessful();
+        $this->artisan('digi:autopay-raise')->assertSuccessful();
+        $this->assertSame(2, DigiAutopayCharge::count());
+        Http::assertSent(fn ($r) => str_ends_with($r->url(), '/payments/create/recurring') && $r['token'] === 'token_1' && $r['amount'] === 50000);
+
+        // the money arrives a day later, when gold costs ₹12,500 — it buys at THAT rate
+        LiveRate::create(['country' => 'IN', 'gold' => 12500, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+        \Illuminate\Support\Once::flush();   // the rate is remembered per request; this is a new one
+        $this->payment('payment.captured', 'order_2', 'pay_daily')->assertOk();
+        $this->assertEquals(0.09, (float) MemberWallet::find($this->member->id)->digi_gold_grams);   // 0.05 + 0.04
+        $this->assertSame('autopay', DigiGoldPurchase::latest('id')->first()->funding);
+
+        $this->getJson('/api/v1/digimarket/autopay')->assertOk()
+            ->assertJsonPath('data.0.invested', 1000)->assertJsonPath('data.0.charges.0.status', 'captured');
+        Carbon::setTestNow();
+    }
+
+    public function test_a_failed_debit_credits_nothing_and_a_cancelled_plan_stops(): void
+    {
+        Sanctum::actingAs($this->member, ['*']);
+        $id = $this->postJson('/api/v1/digimarket/autopay', ['metal' => 'silver', 'amount' => 200])->json('autopay.id');
+        $this->webhook(['event' => 'token.confirmed', 'payload' => ['token' => ['entity' => ['id' => 'token_1', 'customer_id' => 'cust_1']]]]);
+
+        $this->payment('payment.failed', 'order_1', 'pay_auth', 20000)->assertOk();
+        $this->assertSame(DigiAutopayCharge::STATUS_FAILED, DigiAutopayCharge::first()->status);
+        $this->assertSame(0, DigiGoldPurchase::count());
+
+        // one plan a metal while it is alive
+        $this->postJson('/api/v1/digimarket/autopay', ['metal' => 'silver', 'amount' => 300])->assertStatus(422);
+
+        $this->postJson("/api/v1/digimarket/autopay/{$id}/cancel")->assertOk()->assertJsonPath('autopay.status', 'cancelled');
+        Http::assertSent(fn ($r) => $r->method() === 'PUT' && str_ends_with($r->url(), '/customers/cust_1/tokens/token_1/cancel'));
+
+        Carbon::setTestNow(now()->addDay());
+        $this->artisan('digi:autopay-raise')->assertSuccessful();
+        $this->assertSame(1, DigiAutopayCharge::count());   // nothing raised for a cancelled plan
+        Carbon::setTestNow();
+    }
+
+    public function test_a_plan_of_another_distributor_is_not_reachable(): void
+    {
+        Sanctum::actingAs($this->member, ['*']);
+        $id = $this->postJson('/api/v1/digimarket/autopay', ['metal' => 'gold', 'amount' => 500])->json('autopay.id');
+
+        $other = Member::forceCreate(['member_code' => 'AP2', 'name' => 'Other', 'phone' => '9000000802', 'joined_on' => '2026-01-01',
+            'placement' => 'level', 'status' => 'active', 'rank_id' => $this->member->rank_id]);
+        Sanctum::actingAs($other, ['*']);
+        $this->postJson("/api/v1/digimarket/autopay/{$id}/cancel")->assertNotFound();
+    }
+}

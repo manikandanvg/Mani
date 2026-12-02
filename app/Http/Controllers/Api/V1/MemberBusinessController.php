@@ -168,6 +168,39 @@ class MemberBusinessController extends Controller
                     'mode' => $r->mode ?: 'wallet',
                     'qr_id' => $r->redeemable_qr_id,
                 ]),
+            // Board 2026-12-02: TBP stage awards — credited to the cash wallet, or recorded as
+            // already handed over.
+            'TBP_AWARD' => \App\Models\TbpAward::where('member_id', $member->id)->with('rank')
+                ->latest('given_on')->latest('id')->paginate(20)
+                ->through(fn (\App\Models\TbpAward $r) => [
+                    'stream' => 'TBP_AWARD',
+                    'date' => optional($r->given_on)->toDateString(),
+                    'amount' => (float) $r->amount,
+                    'net' => (float) $r->amount,
+                    'status' => 'paid',
+                    'reference' => $r->rank ? \App\Services\TbpAwardService::label($r->rank) : null,
+                    'from' => $r->rank ? \App\Services\TbpAwardService::title($r->rank) : null,
+                    'note' => $r->note,
+                    'paid_on' => optional($r->given_on)->toDateString(),
+                    'mode' => $r->already_given ? 'given' : 'wallet',
+                ]),
+            // Board 2026-12-02: items the distributor returned on a bill. Pending until the
+            // branch passes the amount on to the cash wallet.
+            'SALES_RETURN' => \App\Models\SalesReturn::where('member_id', $member->id)->whereNotNull('bill_no')
+                ->where('status', '<>', \App\Models\SalesReturn::STATUS_CANCELLED)
+                ->with(['catalogProduct', 'branch'])->latest('id')->paginate(20)
+                ->through(fn (\App\Models\SalesReturn $r) => [
+                    'stream' => 'SALES_RETURN',
+                    'date' => optional($r->created_at)->toDateString(),
+                    'amount' => (float) ($r->disbursed_amount ?? $r->total_value ?? $r->credit_value),
+                    'net' => (float) ($r->disbursed_amount ?? $r->total_value ?? $r->credit_value),
+                    'status' => $r->disbursed_at ? 'paid' : 'pending',
+                    'reference' => $r->return_no,
+                    'from' => $r->branch?->name,
+                    'note' => rtrim(rtrim(number_format((float) $r->quantity, 4, '.', ''), '0'), '.') . ' × '
+                        . ($r->catalogProduct?->code ?? 'item') . ' · bill ' . $r->bill_no,
+                    'paid_on' => optional($r->disbursed_at)->toDateString(),
+                ]),
             'RESELLER' => $this->resellerQuery($member)
                 ->when($marginType !== false, fn ($q) => $q->where('com_type_id', $marginType))
                 ->latest('bill_date')->paginate(20)
@@ -196,6 +229,9 @@ class MemberBusinessController extends Controller
             'amount' => (float) $r->amount,
             'status' => $r->status,
             'from' => $r->fromMember?->name,
+            // board 2026-12-02: the IC "view details" popup — source and leg depth
+            'from_code' => $r->fromMember?->member_code,
+            'level' => $r->level !== null ? (int) $r->level : null,
             'reference' => $r->invoice_no,
             'net' => (float) $r->net_amount,
             'paid_on' => optional($r->paid_on)->toDateString(),
@@ -492,6 +528,19 @@ class MemberBusinessController extends Controller
 
                 return ['total' => $sum, 'paid' => $sum, 'pending' => 0.0,
                     'count' => (int) \App\Models\ContractSettlement::where('member_id', $member->id)->count()];
+            })(),
+            'tbp_award' => (function () use ($member) {
+                $sum = round((float) \App\Models\TbpAward::where('member_id', $member->id)->where('already_given', false)->sum('amount'), 2);
+
+                return ['total' => $sum, 'paid' => $sum, 'pending' => 0.0];
+            })(),
+            'sales_return' => (function () use ($member) {
+                $q = fn () => \App\Models\SalesReturn::where('member_id', $member->id)->whereNotNull('bill_no')
+                    ->where('status', '<>', \App\Models\SalesReturn::STATUS_CANCELLED);
+                $paid = round((float) $q()->whereNotNull('disbursed_at')->sum('disbursed_amount'), 2);
+                $pending = round((float) $q()->whereNull('disbursed_at')->sum(\Illuminate\Support\Facades\DB::raw('COALESCE(total_value, credit_value)')), 2);
+
+                return ['total' => round($paid + $pending, 2), 'paid' => $paid, 'pending' => $pending];
             })(),
         ];
     }

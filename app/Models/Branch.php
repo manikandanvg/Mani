@@ -506,18 +506,16 @@ class Branch extends Model
                 return;
             }
             $missing = blank($branch->latitude) || (float) $branch->latitude == 0.0;
-            $hasAddress = filled($branch->address) || filled($branch->city);
-            if (! $missing || ! $hasAddress) {
+            // Board 2026-12-02: the store locator follows the PINCODE — a changed pincode moves
+            // the pin, unless the same save typed the coordinates by hand.
+            $pinMoved = ! $branch->wasRecentlyCreated && $branch->wasChanged('pincode') && filled($branch->pincode)
+                && ! $branch->wasChanged(['latitude', 'longitude']);
+            $hasAddress = filled($branch->address) || filled($branch->city) || filled($branch->pincode);
+            if ((! $missing && ! $pinMoved) || ! $hasAddress) {
                 return;
             }
             try {
-                $query = implode(', ', array_filter([$branch->address, $branch->city, $branch->pincode, 'India']));
-                $coords = app(\App\Services\Geocode\Geocoder::class)->geocode($query);
-                if ($coords) {
-                    // write without re-firing this hook
-                    static::withoutEvents(fn () => $branch->newQuery()->whereKey($branch->getKey())
-                        ->update(['latitude' => $coords['lat'], 'longitude' => $coords['lng']]));
-                }
+                app(\App\Services\Geocode\BranchLocator::class)->locate($branch);
             } catch (\Throwable) {
                 // ignore — the branches:geocode command can backfill later
             }

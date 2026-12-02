@@ -188,6 +188,13 @@ class MemberContractResource extends BaseResource
                     })
                     ->html()
                     ->placeholder('—'),
+                // Board 2026-12-02: what was returned on this contract (sales returns), with the date.
+                Tables\Columns\TextColumn::make('sales_returns')
+                    ->label('Sales returns')
+                    ->state(fn (MemberContract $r) => static::salesReturnLines($r) ?: null)
+                    ->listWithLineBreaks()
+                    ->toggleable()
+                    ->placeholder('—'),
             ])
             ->filters([
                 // User 2026-11-19: the old system had no "settlement", so the page opens on ALL
@@ -635,12 +642,31 @@ class MemberContractResource extends BaseResource
                 : $record->settlements->map(fn ($s) => ucfirst((string) ($s->stage ?: 'settlement')) . ' ₹' . \App\Support\Money::group((float) $s->amount)
                     . ' on ' . $s->paid_on?->format('d M Y'))->implode(', ')],
         ];
+        if ($returns = static::salesReturnLines($record)) {
+            $rows[] = ['Sales returns on this contract', implode('  ·  ', $returns)];
+        }
         $html = '<div class="grid grid-cols-2 gap-2 text-sm">';
         foreach ($rows as [$k, $v]) {
             $html .= '<div class="text-gray-500">' . e($k) . '</div><div class="font-semibold">' . e($v) . '</div>';
         }
 
         return new \Illuminate\Support\HtmlString($html . '</div>');
+    }
+
+    /**
+     * Board 2026-12-02: the sales returns made on a contract, one line each —
+     * "12 Nov 2026 · SR-000012 · 3 × GC-100MG · ₹2,400".
+     *
+     * @return array<int, string>
+     */
+    public static function salesReturnLines(MemberContract $record): array
+    {
+        return \App\Services\SalesReturnService::forBond($record->bond_id)
+            ->map(fn (\App\Models\SalesReturn $s) => ($s->collected_at ?? $s->created_at)?->format('d M Y') . ' · ' . $s->return_no . ' · '
+                . rtrim(rtrim(number_format((float) $s->quantity, 4, '.', ''), '0'), '.') . ' × ' . ($s->catalogProduct?->code ?? 'item')
+                . ' · ₹' . \App\Support\Money::group((float) ($s->total_value ?? $s->credit_value))
+                . ($s->status === \App\Models\SalesReturn::STATUS_COLLECTED || $s->status === \App\Models\SalesReturn::STATUS_RELAYED ? '' : ' (' . $s->status . ')'))
+            ->all();
     }
 
     public static function getPages(): array

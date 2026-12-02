@@ -30,8 +30,24 @@ class RazorpayWebhookController extends Controller
         // One-time payments (Phase 3): payment.captured settles digi-gold buys and
         // storefront/mobile orders even when the buyer never returned from Checkout
         // to the verify page. Idempotent — verify may already have marked them paid.
+        // Digi Market AutoPay (board 2026-12-02): the daily UPI debit lands about a day after it
+        // is raised, so these webhooks are the ONLY word that the money arrived (or did not),
+        // and the mandate's own life (confirmed / paused / rejected / cancelled) comes here too.
+        $autopay = app(\App\Services\Payment\DigiAutopayService::class);
+        $payment = (array) $request->input('payload.payment.entity', []);
+        if (in_array($event, ['payment.captured', 'payment.failed'], true) && $autopay->owns($payment['order_id'] ?? null)) {
+            $event === 'payment.captured' ? $autopay->captured($payment) : $autopay->failed($payment);
+
+            return response()->json(['ok' => true]);
+        }
+        if (str_starts_with($event, 'token.')) {
+            $autopay->tokenEvent($event, (array) $request->input('payload.token.entity', []));
+
+            return response()->json(['ok' => true]);
+        }
+
         if ($event === 'payment.captured') {
-            $this->settleCapturedPayment((array) $request->input('payload.payment.entity', []));
+            $this->settleCapturedPayment($payment);
 
             return response()->json(['ok' => true]);
         }

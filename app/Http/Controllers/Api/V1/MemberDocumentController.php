@@ -65,6 +65,9 @@ class MemberDocumentController extends Controller
                 'id' => $q->id,
                 'qr_code' => $q->qr_code,
                 'mode' => $q->qr_mode,
+                // board 2026-12-02: a settlement QR is listed like an invoice QR, under its own heading
+                'kind' => $q->kind ?: 'billing',
+                'kind_label' => \App\Filament\Pages\Track\TrackQr::kindLabel($q),
                 'status' => $q->redeemed_at ? 'redeemed' : ($q->status ?: 'active'),
                 'gram_worth' => (float) $q->gram_worth,
                 'cash_worth' => (float) $q->cash_worth,

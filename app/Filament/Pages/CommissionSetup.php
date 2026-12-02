@@ -167,7 +167,7 @@ class CommissionSetup extends Page implements HasForms
             ->compact()
             ->schema([
                 Forms\Components\TextInput::make('sales_return.convenience_per_g')
-                    ->label('Convenience charge on a returned gold coin (₹/g)')
+                    ->label('Potential cost-reduction amount (PCR AMOUNT) on a returned gold coin (₹/g)')
                     ->numeric()->minValue(0)->required()->prefix('₹'),
             ]);
 

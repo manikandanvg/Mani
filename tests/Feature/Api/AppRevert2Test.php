@@ -64,9 +64,23 @@ class AppRevert2Test extends TestCase
         $this->postJson('/api/v1/member/profile', [
             'email' => 'rv1@example.com', 'dob' => '1990-05-15', 'address' => '12 Bazaar St',
             'city' => 'Rajapalayam', 'pincode' => '626117', 'upi' => 'rv1@upi',
+            'nominee_name' => 'Latha', 'nominee_relation' => 'Wife', 'nominee_age' => 34, 'nominee_phone' => '9000000099',
+            'bank_holder' => 'R V One', 'bank_acno' => '1234 5678-9012', 'bank_name' => 'SBI', 'ifsc' => 'sbin 0001234',
         ])->assertOk()
-            ->assertJsonPath('data.email', 'rv1@example.com')
+            // board 2026-12-02: only date of birth, nominee and bank details are the distributor's to change
+            ->assertJsonPath('data.email', $this->member->email)
+            ->assertJsonPath('data.city', $this->member->city)
+            ->assertJsonPath('data.dob', '1990-05-15')
+            ->assertJsonPath('data.nominee_name', 'Latha')
+            ->assertJsonPath('data.bank_acno', '123456789012')
+            ->assertJsonPath('data.ifsc', 'SBIN0001234')
             ->assertJsonPath('data.upi', 'rv1@upi');
+
+        // the bank change is logged for Cloud Data → Distributor Change Log, as made in the app
+        $log = \App\Models\MemberChange::where('member_id', $this->member->id)->where('kind', 'bank')->sole();
+        $this->assertSame('app', $log->source);
+        $this->assertSame('123456789012', $log->new['bank_acno']);
+        $this->postJson('/api/v1/member/profile', ['ifsc' => 'WRONG'])->assertStatus(422);
 
         $res = $this->post('/api/v1/member/profile/photo', [
             'photo' => UploadedFile::fake()->image('me.jpg', 400, 400),
@@ -75,6 +89,7 @@ class AppRevert2Test extends TestCase
         $this->assertNotNull($this->member->fresh()->photo_path);
         Storage::disk('public')->assertExists($this->member->fresh()->photo_path);
         $this->assertStringContainsString('/storage/members/', $res->json('photo_url'));
+        $this->assertSame(1, \App\Models\MemberChange::where('member_id', $this->member->id)->where('kind', 'photo')->count());
 
         // The URL follows the REQUEST host (LAN phone / live domain), not APP_URL.
         $lan = $this->getJson('http://192.168.9.9/api/v1/member/profile');

@@ -42,7 +42,25 @@ class GeocodeBranches extends Command
         $ok = $fail = 0;
         $this->info("Geocoding {$branches->count()} branch(es)…");
 
+        // Board 2026-12-02: the pincode places the branch; branches sharing a pincode cost one
+        // request (cached). The address is only the fallback.
+        $locator = app(\App\Services\Geocode\BranchLocator::class);
         foreach ($branches as $b) {
+            $pin = preg_replace('/\D/', '', (string) $b->pincode);
+            $cached = strlen($pin) === 6 && \Illuminate\Support\Facades\Cache::has('branch-locator:pin:' . $pin);
+            if ($coords = $locator->forPincode($b->pincode)) {
+                $b->newQuery()->whereKey($b->id)->update(['latitude' => $coords['lat'], 'longitude' => $coords['lng']]);
+                $ok++;
+                $this->line("  ✓ {$b->name} → {$coords['lat']}, {$coords['lng']} (pincode {$pin})");
+                if ($sleep > 0 && ! $cached) {
+                    usleep((int) ($sleep * 1_000_000));
+                }
+
+                continue;
+            }
+            if (strlen($pin) === 6 && $sleep > 0) {
+                usleep((int) ($sleep * 1_000_000));
+            }
             $full = $this->parts([$b->address, $b->city, $b->pincode, 'India']);
             $coords = $geocoder->geocode($full);
 

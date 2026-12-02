@@ -63,9 +63,13 @@ class MissedCallVerification
         $member = Member::where('phone', 'like', '%' . $digits)->where('status', 'active')->orderBy('id')->first();
         abort_unless($member, 422, 'This number is not registered with Lord Jeweller. Contact your dealer.');
 
-        // one open attempt per number: reuse it while it is still valid
+        // one open attempt per PHONE (device): reuse it while it is still valid. Another device
+        // asking for the same number gets its own attempt, with its own code and secret
+        // (board 2026-12-02) — it must never learn the first one's.
         $open = PhoneVerification::where('phone', $digits)->where('status', PhoneVerification::STATUS_PENDING)
-            ->where('expires_at', '>', now())->latest('id')->first();
+            ->where('expires_at', '>', now())->whereNotNull('secret')
+            ->when($deviceUid, fn ($q) => $q->where('device_uid', $deviceUid), fn ($q) => $q->whereNull('device_uid'))
+            ->latest('id')->first();
         if ($open) {
             return $open;
         }
@@ -80,7 +84,27 @@ class MissedCallVerification
             'status' => PhoneVerification::STATUS_PENDING,
             'expires_at' => now()->addMinutes((int) config('services.exotel.verification_minutes', 10)),
             'client_ip' => $ip,
+            // the code the app pre-fills in the fallback SMS; the secret only this phone holds
+            'sms_code' => (string) random_int(100000, 999999),
+            'secret' => \Illuminate\Support\Str::random(48),
         ]);
+    }
+
+    protected static function smsOnlyKey(string $phone): string
+    {
+        return 'phone-verify:sms-only:' . $phone;
+    }
+
+    /** Two phones tried this number at once: only the coded SMS can tell them apart. */
+    public static function smsOnly(string $phone): bool
+    {
+        return (bool) \Illuminate\Support\Facades\Cache::get(self::smsOnlyKey(self::digits($phone)));
+    }
+
+    /** The text the app pre-fills for the fallback SMS: "LORD 482913". */
+    public static function smsBody(PhoneVerification $row): ?string
+    {
+        return filled($row->sms_code) ? 'LORD ' . $row->sms_code : null;
     }
 
     /**
@@ -110,7 +134,7 @@ class MissedCallVerification
 
         $row = $usable ? $this->verify($phone, 'lbox', null, [
             'type' => $type, 'device' => $device?->serial_no,
-        ], $sent) : null;
+        ], $sent, $type === PhoneSignal::TYPE_SMS ? (string) $body : null) : null;
 
         return PhoneSignal::create([
             'device_id' => $device?->id,
@@ -153,16 +177,35 @@ class MissedCallVerification
      * by that time: sent inside the attempt's window — after it was started, before it ran out — it
      * counts, even if the attempt has been marked expired in the meantime.
      */
-    protected function verify(string $caller, string $channel, ?string $sid = null, array $details = [], ?Carbon $at = null): ?PhoneVerification
+    protected function verify(string $caller, string $channel, ?string $sid = null, array $details = [], ?Carbon $at = null, ?string $smsText = null): ?PhoneVerification
     {
-        $how = ($details['type'] ?? 'call') === PhoneSignal::TYPE_SMS ? 'SMS' : 'missed call';
+        $isSms = ($details['type'] ?? 'call') === PhoneSignal::TYPE_SMS;
+        $how = $isSms ? 'SMS' : 'missed call';
         $query = PhoneVerification::where('phone', $caller);
+        // An SMS must carry the code of the attempt it answers (board 2026-12-02): it verifies
+        // THAT attempt and no other. A text without a known code verifies nothing.
+        if ($isSms) {
+            preg_match_all('/\d{6}/', (string) $smsText, $m);
+            $query->whereNotNull('sms_code')->whereIn('sms_code', $m[0] ?: ['-']);
+        }
         if ($at) {
             $query->whereIn('status', [PhoneVerification::STATUS_PENDING, PhoneVerification::STATUS_EXPIRED])
                 ->where('created_at', '<=', $at->copy()->addMinutes(2))   // clocks differ a little
                 ->where('expires_at', '>', $at);
         } else {
             $query->where('status', PhoneVerification::STATUS_PENDING)->where('expires_at', '>', now());
+        }
+        // A missed call carries no code, so it cannot say WHICH phone it answers. When two phones
+        // have an attempt open for the number, the call signs in neither (user 2026-12-02: no
+        // Head Office approval of devices — so the doubt is settled by the coded SMS, which names
+        // its own attempt). Both phones are told to send the SMS.
+        if (! $isSms && (clone $query)->distinct()->count('device_uid') + ((clone $query)->whereNull('device_uid')->exists() ? 1 : 0) > 1) {
+            \Illuminate\Support\Facades\Cache::put(self::smsOnlyKey($caller), true, now()->addMinutes(15));
+            ActivityLogger::log('communication', 'missed_call_ambiguous',
+                'Missed call from ' . ActivityLogger::phone($caller) . ' while two phones were verifying that number — SMS with the code required',
+                ['channel' => $channel, 'status' => 'failed', 'member' => Member::where('phone', 'like', '%' . $caller)->value('id'), 'details' => $details]);
+
+            return null;
         }
         $row = $query->latest('id')->first();
         if (! $row) {
@@ -173,7 +216,12 @@ class MissedCallVerification
             return null;
         }
 
-        $row->forceFill(['status' => PhoneVerification::STATUS_VERIFIED, 'caller' => $caller, 'call_sid' => $sid, 'verified_at' => now()])->save();
+        $row->forceFill(['status' => PhoneVerification::STATUS_VERIFIED, 'caller' => $caller, 'call_sid' => $sid, 'verified_at' => now(),
+            'verified_by' => $isSms ? 'sms' : 'call'])->save();
+        // the number is proved: whatever else was open for it ends here
+        PhoneVerification::where('phone', $caller)->where('status', PhoneVerification::STATUS_PENDING)->where('id', '<>', $row->id)
+            ->update(['status' => PhoneVerification::STATUS_FAILED]);
+        \Illuminate\Support\Facades\Cache::forget(self::smsOnlyKey($caller));
         ActivityLogger::log('communication', 'missed_call_verified',
             'Number ' . ActivityLogger::phone($caller) . ' verified by ' . $how . ' (' . $row->purpose . ')',
             ['channel' => $channel, 'status' => 'ok', 'member' => $row->member_id, 'subject' => $row, 'details' => $details + ['purpose' => $row->purpose, 'device_uid' => $row->device_uid, 'call_sid' => $sid]]);

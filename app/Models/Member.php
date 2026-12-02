@@ -66,6 +66,41 @@ class Member extends Model implements AuthenticatableContract
             }
         });
 
+        // Board 2026-12-02: a change of the bank details or the profile picture is logged
+        // (Cloud Data → Distributor Change Log) and acknowledged to the distributor — whatever
+        // screen made it. Bulk console work (imports) is left out.
+        static::updated(function (self $member) {
+            if (app()->runningInConsole() && ! app()->runningUnitTests()) {
+                return;
+            }
+            $actor = auth()->user();
+            $by = ['source' => $actor instanceof self ? 'app' : 'admin',
+                'changed_by' => $actor instanceof self ? null : $actor?->id,
+                'changed_by_name' => $actor ? mb_substr((string) $actor->name, 0, 150) : null];
+
+            $bank = array_keys(MemberChange::BANK_FIELDS);
+            if ($member->wasChanged($bank)) {
+                $clean = fn (array $v) => array_map(fn ($x) => filled($x) ? trim((string) $x) : null, $v);
+                $old = $clean(array_intersect_key($member->getOriginal(), array_flip($bank)) + array_fill_keys($bank, null));
+                $new = $clean($member->only($bank));
+                if ($old != $new) {
+                    MemberChange::create(['member_id' => $member->id, 'kind' => 'bank', 'old' => $old, 'new' => $new,
+                        'is_first' => array_filter($old) === []] + $by);
+                    \App\Services\Push\Notifier::to($member, 'system', 'Bank details changed',
+                        'The bank details on your profile were ' . (array_filter($old) === [] ? 'added' : 'changed')
+                            . ($new['bank_acno'] ? ' — account ending ' . substr($new['bank_acno'], -4) : '')
+                            . '. If this was not you, contact your branch or Head Office at once.',
+                        route: '/profile');
+                }
+            }
+            if ($member->wasChanged('photo_path')) {
+                MemberChange::create(['member_id' => $member->id, 'kind' => 'photo', 'old' => ['photo_path' => $member->getOriginal('photo_path')],
+                    'new' => ['photo_path' => $member->photo_path], 'is_first' => blank($member->getOriginal('photo_path'))] + $by);
+                \App\Services\Push\Notifier::to($member, 'system', 'Profile picture changed',
+                    'Your profile picture was updated. If this was not you, contact your branch or Head Office.', route: '/profile');
+            }
+        });
+
         // KYC-verified acknowledgements (board 2026-08-11).
         static::updated(function (self $member) {
             if ($member->wasChanged('pan_verified') && $member->pan_verified) {
@@ -91,6 +126,8 @@ class Member extends Model implements AuthenticatableContract
     public function rank() { return $this->belongsTo(Rank::class); }
     public function branch() { return $this->belongsTo(Branch::class); }
     public function wallet() { return $this->hasOne(MemberWallet::class); }
+    /** Settled TBP stage awards (board 2026-12-02). */
+    public function tbpAwards() { return $this->hasMany(TbpAward::class); }
     public function employeeProfile() { return $this->hasOne(EmployeeProfile::class); }
     /** GBV / BV baseline per month (Monthly Tasks engine). */
     public function monthSnapshots() { return $this->hasMany(MemberMonthSnapshot::class); }

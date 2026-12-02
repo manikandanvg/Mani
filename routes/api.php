@@ -34,6 +34,8 @@ Route::prefix('v1')->group(function () {
     // missed-call number verification (board 2026-11-02: no OTP) — public, before sign-in
     Route::post('phone/missed-call/start', [\App\Http\Controllers\Api\V1\PhoneVerificationController::class, 'start'])->middleware('throttle:10,10');
     Route::get('phone/missed-call/{verification}', [\App\Http\Controllers\Api\V1\PhoneVerificationController::class, 'status'])->middleware('throttle:60,1');
+    // OTP-less sign-in with a verified attempt (board 2026-12-02)
+    Route::post('auth/phone/login', [\App\Http\Controllers\Api\V1\PhoneVerificationController::class, 'login'])->middleware('throttle:20,10');
 
     // Live metal rate (India) — the app's canonical first call.
     Route::get('rates', function () {
@@ -98,6 +100,7 @@ Route::prefix('v1')->group(function () {
     Route::post('calculator', [\App\Http\Controllers\Api\V1\UtilityController::class, 'calculator']);
     Route::get('stores', [\App\Http\Controllers\Api\V1\UtilityController::class, 'stores']);
     Route::get('posts', [\App\Http\Controllers\Api\V1\UtilityController::class, 'posts']);   // Events & News (item 20)
+    Route::get('testimonials', [\App\Http\Controllers\Api\V1\UtilityController::class, 'testimonials']);   // Play Store reviews in the app
 
     // Shop catalog (Phase 1).
     Route::get('categories', [ShopController::class, 'categories']);
@@ -184,6 +187,7 @@ Route::prefix('v1')->group(function () {
         Route::get('community/feed', [CommunityController::class, 'feed']);
         Route::get('community/leaderboard', [CommunityController::class, 'leaderboard']);
         Route::get('community/champions', [CommunityController::class, 'champions']);   // item 19
+        Route::get('community/promotions', [CommunityController::class, 'promotions']); // board 2026-12-02
         Route::post('community/posts', [CommunityController::class, 'store']);          // member posts
         Route::get('community/posts/{post}', [CommunityController::class, 'show']);
         Route::delete('community/posts/{post}', [CommunityController::class, 'destroy']); // own post
@@ -215,6 +219,15 @@ Route::prefix('v1')->group(function () {
         Route::post('digimarket/withdraw', [DigiGoldController::class, 'withdraw']);
         Route::get('digimarket/purchases/{purchase}', [DigiGoldController::class, 'purchase']);
         Route::post('digimarket/purchases/{purchase}/verify', [PaymentController::class, 'digiVerify']);
+        // Daily AutoPay through a UPI mandate — amount plans only (board 2026-12-02).
+        Route::get('digimarket/autopay', [\App\Http\Controllers\Api\V1\DigiAutopayController::class, 'index']);
+        Route::post('digimarket/autopay', [\App\Http\Controllers\Api\V1\DigiAutopayController::class, 'store']);
+        Route::post('digimarket/autopay/{autopay}/confirm', [\App\Http\Controllers\Api\V1\DigiAutopayController::class, 'confirm']);
+        Route::post('digimarket/autopay/{autopay}/cancel', [\App\Http\Controllers\Api\V1\DigiAutopayController::class, 'cancel']);
+        // Goal-based saving on the Digi Market purse (board 2026-12-02).
+        Route::get('digimarket/goals', [\App\Http\Controllers\Api\V1\SavingGoalController::class, 'index']);
+        Route::post('digimarket/goals', [\App\Http\Controllers\Api\V1\SavingGoalController::class, 'store']);
+        Route::delete('digimarket/goals/{goal}', [\App\Http\Controllers\Api\V1\SavingGoalController::class, 'destroy']);
 
         // Live & Learn (Phase 6a) — scheduled meetings (Zoom deep-link).
         Route::get('meetings', [MeetingController::class, 'index']);

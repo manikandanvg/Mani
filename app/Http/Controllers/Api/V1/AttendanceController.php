@@ -51,6 +51,12 @@ class AttendanceController extends Controller
                 'date_of_joining' => optional($employee->date_of_joining)->toDateString(),
                 'status' => $employee->status,
             ],
+            // board 2026-12-02: attendance is taken 10 AM – 7 PM only
+            'window' => [
+                'opens_at' => \App\Services\Payroll\AttendanceService::OPENS_AT,
+                'closes_at' => \App\Services\Payroll\AttendanceService::CLOSES_AT,
+                'open_now' => \App\Services\Payroll\AttendanceService::isOpen(),
+            ],
             'month' => $start->format('Y-m'),
             'today' => $today ? $this->present($today) : null,
             'summary' => [
@@ -206,6 +212,10 @@ class AttendanceController extends Controller
             'check_out_at' => optional($r->check_out_at)->toIso8601String(),
             'source' => $r->source,
             'note' => $r->note,
+            // board 2026-12-02: not checked out by 7 PM
+            'improper_checkout' => $r->check_in_at !== null && $r->check_out_at === null
+                && ($r->note === \App\Services\Payroll\AttendanceService::IMPROPER_NOTE
+                    || optional($r->date)->lt(\Illuminate\Support\Carbon::today())),
         ];
     }
 

@@ -30,13 +30,25 @@ class ProfileController extends Controller
     {
         $member = $this->member($request);
 
+        // Board 2026-12-02: ONLY these may be changed by the distributor — date of birth, the
+        // nominee and the bank account. Everything else is changed by the branch / Head Office.
+        // Spaces and dashes in the account number / IFSC are forgiven, as on the branch form.
+        foreach (['bank_acno', 'ifsc'] as $f) {
+            if ($request->has($f)) {
+                $request->merge([$f => strtoupper((string) preg_replace('/[\s\-]+/', '', (string) $request->input($f))) ?: null]);
+            }
+        }
         $data = $request->validate([
-            'email' => ['nullable', 'email', 'max:190'],
-            'dob' => ['nullable', 'date', 'before:today'],
-            'address' => ['nullable', 'string', 'max:255'],
-            'city' => ['nullable', 'string', 'max:120'],
-            'pincode' => ['nullable', 'string', 'max:12'],
-            'upi' => ['nullable', 'string', 'max:80'],
+            'dob' => ['sometimes', 'nullable', 'date', 'before:today'],
+            'nominee_name' => ['sometimes', 'nullable', 'string', 'max:150'],
+            'nominee_relation' => ['sometimes', 'nullable', 'string', 'max:60'],
+            'nominee_age' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:120'],
+            'nominee_phone' => ['sometimes', 'nullable', 'string', 'regex:/^[0-9+\s]{7,15}$/'],
+            'bank_holder' => ['sometimes', 'nullable', 'string', 'max:150'],
+            'bank_acno' => ['sometimes', 'nullable', 'string', 'regex:/^[0-9A-Z]{6,24}$/'],
+            'bank_name' => ['sometimes', 'nullable', 'string', 'max:150'],
+            'ifsc' => ['sometimes', 'nullable', 'string', 'regex:/^[A-Z]{4}0[A-Z0-9]{6}$/'],
+            'upi' => ['sometimes', 'nullable', 'string', 'max:80'],
         ]);
 
         $member->fill($data)->save();
@@ -109,6 +121,28 @@ class ProfileController extends Controller
             'pincode' => $member->pincode,
             'upi' => $member->upi,
             'photo_url' => ProductResource::imageUrl($member->photo_path),
+            // Board 2026-12-02: the complete profile, shown as a grid. `editable` names the only
+            // fields the app may send back.
+            'father_name' => $member->father_name,
+            'taluka' => $member->taluka,
+            'district' => $member->district,
+            'state' => $member->state,
+            'country' => $member->country,
+            'joined_on' => optional($member->joined_on)->toDateString(),
+            'rank' => $member->rank ? (\App\Support\Translatable::pick($member->rank->name) ?: $member->rank->code) : null,
+            'pan_masked' => filled($member->pan) ? str_repeat('X', max(0, strlen($member->pan) - 4)) . substr($member->pan, -4) : null,
+            'aadhaar_masked' => filled($member->aadhaar) ? 'XXXX XXXX ' . substr(preg_replace('/\D/', '', $member->aadhaar), -4) : null,
+            'nominee_name' => $member->nominee_name,
+            'nominee_relation' => $member->nominee_relation,
+            'nominee_age' => $member->nominee_age !== null ? (int) $member->nominee_age : null,
+            'nominee_phone' => $member->nominee_phone,
+            'bank_holder' => $member->bank_holder,
+            'bank_acno' => $member->bank_acno,
+            'bank_name' => $member->bank_name,
+            'ifsc' => $member->ifsc,
+            'editable' => ['dob', 'nominee_name', 'nominee_relation', 'nominee_age', 'nominee_phone',
+                'bank_holder', 'bank_acno', 'bank_name', 'ifsc', 'upi'],
+            'branch' => $this->branchOf($member),
             'kyc' => [
                 'pan_set' => filled($member->pan),
                 'pan_verified' => (bool) $member->pan_verified,
@@ -117,6 +151,26 @@ class ProfileController extends Controller
                 'aadhaar_doc_uploaded' => filled($member->aadhaar_doc_path),
                 'rekyc_required' => \App\Models\KycSetting::rekycRequiredFor($member),
             ],
+        ];
+    }
+
+    /**
+     * The branch a dealer runs, and whether its own bank details are on file (board 2026-12-02:
+     * "if the distributor has a branch, check that its bank details exist"). Null for a
+     * distributor without a branch login.
+     */
+    protected function branchOf(Member $member): ?array
+    {
+        $branch = $member->user_id
+            ? \App\Models\Branch::whereKey(\App\Models\User::whereKey($member->user_id)->value('branch_id'))->first()
+            : null;
+        if (! $branch) {
+            return null;
+        }
+
+        return [
+            'name' => $branch->name,
+            'bank_details_set' => filled($branch->bank_acno) && filled($branch->bank_ifsc),
         ];
     }
 

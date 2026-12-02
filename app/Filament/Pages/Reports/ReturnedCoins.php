@@ -83,7 +83,7 @@ class ReturnedCoins extends Page implements HasTable
                     ->summarize(Tables\Columns\Summarizers\Sum::make()->label('')->numeric(decimalPlaces: 3)),
                 Tables\Columns\TextColumn::make('rate')->label('Rate ₹/g')->formatStateUsing($money)->alignEnd()->toggleable(),
                 Tables\Columns\TextColumn::make('credit_value')->label('Coin value')->formatStateUsing($money)->alignEnd()->sortable()->summarize($sum()),
-                Tables\Columns\TextColumn::make('convenience_charge')->label('Convenience charge')->formatStateUsing($money)->alignEnd()->summarize($sum()),
+                Tables\Columns\TextColumn::make('convenience_charge')->label('Potential cost-reduction amount (PCR AMOUNT)')->formatStateUsing($money)->alignEnd()->summarize($sum()),
                 Tables\Columns\TextColumn::make('settled_amount')->label('Credited to branch Digi cash')
                     ->formatStateUsing($money)->placeholder('—')->alignEnd()->sortable()->summarize($sum()),
                 Tables\Columns\TextColumn::make('went_to')->label('Coins went to')->badge()

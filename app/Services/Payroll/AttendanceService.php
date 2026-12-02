@@ -17,10 +17,53 @@ class AttendanceService
 {
     public const SELFIE_DISK = 'public';
 
+    /** Board 2026-12-02: attendance is taken between 10 AM and 7 PM only. */
+    public const OPENS_AT = '10:00';
+
+    public const CLOSES_AT = '19:00';
+
+    public const IMPROPER_NOTE = 'Improper checkout — not checked out by 7 PM';
+
+    /** Tests run at any hour: the window is enforced there only when a test asks for it. */
+    public static bool $enforceWindowInTests = false;
+
+    public static function isOpen(?Carbon $now = null): bool
+    {
+        $now ??= Carbon::now();
+        $t = $now->format('H:i');
+
+        return $t >= self::OPENS_AT && $t < self::CLOSES_AT;
+    }
+
+    protected function assertOpen(): void
+    {
+        if (app()->runningUnitTests() && ! self::$enforceWindowInTests) {
+            return;
+        }
+        if (! self::isOpen()) {
+            throw new \RuntimeException('Attendance is open from 10 AM to 7 PM only.');
+        }
+    }
+
+    /**
+     * 7 PM: every check-in of the day still open is closed as an improper checkout — no
+     * check-out time is written, the record only carries the note. Returns how many.
+     */
+    public function closeOpenRecords(?Carbon $day = null): int
+    {
+        $day ??= Carbon::today();
+
+        return AttendanceRecord::whereDate('date', $day->toDateString())
+            ->whereNotNull('check_in_at')->whereNull('check_out_at')
+            ->where(fn ($q) => $q->whereNull('note')->orWhere('note', '<>', self::IMPROPER_NOTE))
+            ->update(['note' => self::IMPROPER_NOTE]);
+    }
+
     /** Check in for today. Throws if already checked in or outside the geofence. */
     public function checkIn(EmployeeProfile $employee, array $geo = [], ?UploadedFile $selfie = null, string $source = 'app'): AttendanceRecord
     {
         $this->assertActive($employee);
+        $this->assertOpen();
         if ($source === 'app') {
             // The L-BOX ('device') is bolted to the branch — geofence only guards the app.
             $this->assertWithinGeofence($employee, $geo);
@@ -65,6 +108,13 @@ class AttendanceService
         }
         if ($record->check_out_at) {
             throw new \RuntimeException('Already checked out today.');
+        }
+        if (! (app()->runningUnitTests() && ! self::$enforceWindowInTests) && ! self::isOpen()) {
+            // after 7 PM the day is closed: it stays an improper checkout
+            if ($record->note !== self::IMPROPER_NOTE) {
+                $record->update(['note' => self::IMPROPER_NOTE]);
+            }
+            throw new \RuntimeException('Check-out closed at 7 PM — today is recorded as an improper checkout.');
         }
 
         $record->fill([

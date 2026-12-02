@@ -209,6 +209,38 @@ class DigiMarketService
         return $this->settlePurchase($purchase, $paymentId);
     }
 
+    /**
+     * AutoPay (board 2026-12-02): money that ARRIVED through a UPI mandate buys metal at the
+     * live rate of the moment it arrives. Called by the gateway webhook only, once per payment
+     * (the caller holds the lock on its own charge row).
+     */
+    public function creditAutopay(Member $member, string $metal, float $amount, string $paymentId): DigiGoldPurchase
+    {
+        $existing = DigiGoldPurchase::where('razorpay_payment_id', $paymentId)->first();
+        if ($existing) {
+            return $existing;
+        }
+        $quote = $this->quote($metal, round($amount, 2));
+
+        return DB::transaction(function () use ($member, $quote, $paymentId) {
+            $purchase = DigiGoldPurchase::create([
+                'member_id' => $member->id,
+                'metal' => $quote['metal'],
+                'funding' => 'autopay',
+                'amount' => $quote['amount'],
+                'rate' => $quote['rate'],
+                'grams' => $quote['grams'],
+                'razorpay_payment_id' => $paymentId,
+                'status' => 'paid',
+                'paid_at' => now(),
+            ]);
+            $this->creditLocked($member->id, $quote['metal'], (float) $quote['grams'], (float) $quote['rate'], 'buy', 'DG-' . $purchase->id);
+            DB::afterCommit(fn () => $this->notifyCredited($purchase));
+
+            return $purchase;
+        });
+    }
+
     /** Idempotent gram credit — locks the wallet, writes the ledger, notifies. */
     protected function settlePurchase(DigiGoldPurchase $purchase, ?string $paymentId): DigiGoldPurchase
     {

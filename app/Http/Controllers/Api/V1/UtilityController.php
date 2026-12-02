@@ -209,6 +209,27 @@ class UtilityController extends Controller
      * GET /posts?type=news|blog — Events & News for the app Info screen (item 20).
      * Public; images come out on the REQUEST host so LAN devices can load them.
      */
+    public function testimonials(): JsonResponse
+    {
+        // What customers say (board 2026-10-31 item 14; shown in the app's Info screen since
+        // 2026-12-02): the published testimonials, Play Store reviews first. Public.
+        $rows = \App\Models\Testimonial::published()
+            ->orderByRaw("case when source = 'google_play' then 0 else 1 end")
+            ->orderByDesc('rating')->orderBy('sort')->orderByDesc('id')
+            ->limit(30)->get();
+
+        return response()->json([
+            'average' => $rows->isNotEmpty() ? round((float) $rows->avg('rating'), 1) : null,
+            'data' => $rows->map(fn (\App\Models\Testimonial $t) => [
+                'id' => $t->id,
+                'name' => $t->name,
+                'text' => Translatable::pick($t->body),
+                'rating' => $t->rating !== null ? (int) $t->rating : null,
+                'from_play_store' => $t->source === 'google_play',
+            ])->filter(fn ($t) => filled($t['text']))->values(),
+        ]);
+    }
+
     public function posts(Request $request): JsonResponse
     {
         $type = $request->query('type', 'news');

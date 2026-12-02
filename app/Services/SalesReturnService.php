@@ -52,7 +52,8 @@ class SalesReturnService
         }
 
         // A return against a bill takes back only what that bill sold (never the cash stock),
-        // and a gold coin carries the convenience charge (board 2026-11-27).
+        // and a gold coin carries the PCR amount — "Potential cost-reduction amount", once called the
+        // convenience charge (board 2026-11-27, renamed 2026-12-02).
         $coinValue = CustomizeOrderPricing::metalValue($material, $grams, $rate);
         $charge = 0.0;
         if ($billNo !== null) {
@@ -61,6 +62,14 @@ class SalesReturnService
             abort_if($qty > $item['left'] + 0.0001, 422, 'Bill ' . $billNo . ' has ' . self::num($item['left']) . ' piece(s) of this item left to return ('
                 . self::num($item['billed']) . ' billed, ' . self::num($item['returned']) . ' already returned).');
             $charge = self::convenienceCharge($material, $grams);
+        }
+
+        // Board 2026-12-02: a return typed at the branch is SAVED only with the distributor's
+        // knowledge — the code sent to their app inbox is checked here, before anything is
+        // written. Nothing waits in the table for a code.
+        $needsCode = ! empty($data['require_otp']) && ! empty($data['member_id']);
+        if ($needsCode) {
+            $this->checkCode($branchId, (int) $data['member_id'], (string) $billNo, (int) $cp->id, $qty, (string) ($data['otp_code'] ?? ''));
         }
 
         return SalesReturn::create([
@@ -78,9 +87,138 @@ class SalesReturnService
             'credit_value' => $coinValue,
             'collect_on' => ! empty($data['collect_on']) ? Carbon::parse($data['collect_on']) : null,
             'status' => SalesReturn::STATUS_PENDING,
+            'otp_verified_at' => $needsCode ? Carbon::now() : null,
             'notes' => $data['notes'] ?? null,
             'created_by' => $data['created_by'] ?? auth()->id(),
         ]);
+    }
+
+    public const CODE_TTL_MINUTES = 10;
+
+    public const CODE_MAX_ATTEMPTS = 5;
+
+    protected static function codeKey(int $branchId, int $memberId): string
+    {
+        return 'sales-return-code:' . $branchId . ':' . $memberId;
+    }
+
+    /**
+     * Send the confirmation code to the distributor's app inbox, from the create form. The code
+     * belongs to exactly this return — branch, distributor, bill, item and pieces.
+     */
+    public function sendCode(int $branchId, int $memberId, ?string $billNo, ?int $catalogProductId, float $qty): void
+    {
+        $member = \App\Models\Member::find($memberId);
+        abort_unless($member, 422, 'Pick the distributor first.');
+        abort_if(blank($billNo) || ! $catalogProductId || $qty <= 0, 422, 'Pick the bill, the item and the number of pieces first.');
+        $item = $this->billItems($billNo, $memberId, $branchId)[$catalogProductId] ?? null;
+        abort_if(! $item, 422, 'This item is not on bill ' . $billNo . '.');
+        abort_if($qty > $item['left'] + 0.0001, 422, 'Only ' . self::num($item['left']) . ' piece(s) of this item are left to return on this bill.');
+
+        $code = (string) random_int(100000, 999999);
+        \Illuminate\Support\Facades\Cache::put(self::codeKey($branchId, $memberId), [
+            'hash' => \Illuminate\Support\Facades\Hash::make($code),
+            'for' => self::codeSubject($billNo, $catalogProductId, $qty),
+            'attempts' => 0,
+        ], now()->addMinutes(self::CODE_TTL_MINUTES));
+
+        \App\Services\Push\Notifier::to(
+            $member,
+            'system',
+            'Sales return code',
+            (Branch::find($branchId)?->name ?? 'Your branch') . ' is taking back ' . self::num($qty) . ' piece(s) on bill ' . $billNo
+                . '. Give the code ' . $code . ' at the counter only if you are returning them. Valid for '
+                . self::CODE_TTL_MINUTES . ' minutes.',
+            route: '/inbox',
+            data: ['sensitive' => true],
+        );
+    }
+
+    protected static function codeSubject(?string $billNo, ?int $catalogProductId, float $qty): string
+    {
+        return trim((string) $billNo) . '|' . (int) $catalogProductId . '|' . self::num($qty);
+    }
+
+    /** The code typed on the create form. Passes silently, or stops the save with the reason. */
+    public function checkCode(int $branchId, int $memberId, string $billNo, int $catalogProductId, float $qty, string $code): void
+    {
+        $key = self::codeKey($branchId, $memberId);
+        $sent = \Illuminate\Support\Facades\Cache::get($key);
+        abort_if(blank($code), 422, 'Enter the code sent to the distributor\'s app inbox.');
+        abort_unless(is_array($sent), 422, 'No code is waiting for this distributor — send the code first (it is valid for ' . self::CODE_TTL_MINUTES . ' minutes).');
+        abort_if(($sent['attempts'] ?? 0) >= self::CODE_MAX_ATTEMPTS, 422, 'Too many wrong tries — send a new code.');
+        abort_unless($sent['for'] === self::codeSubject($billNo, $catalogProductId, $qty), 422,
+            'The bill, item or pieces changed after the code was sent — send a new code.');
+
+        if (! \Illuminate\Support\Facades\Hash::check(trim($code), $sent['hash'])) {
+            $sent['attempts'] = ($sent['attempts'] ?? 0) + 1;
+            \Illuminate\Support\Facades\Cache::put($key, $sent, now()->addMinutes(self::CODE_TTL_MINUTES));
+            abort(422, 'Wrong code.');
+        }
+        \Illuminate\Support\Facades\Cache::forget($key);   // one code, one return
+    }
+
+    /** Collected and paid to the branch by Head Office, not yet passed on to the distributor. */
+    public static function awaitsDisbursal(SalesReturn $return): bool
+    {
+        return $return->settled_at !== null && (float) $return->settled_amount > 0
+            && $return->disbursed_at === null && $return->member_id !== null;
+    }
+
+    /**
+     * The branch passes the amount Head Office paid it on to the distributor (board 2026-12-02):
+     * out of the branch Digi cash, into the distributor's cash wallet.
+     */
+    public function disburse(SalesReturn $return, ?int $userId = null): float
+    {
+        $amount = 0.0;
+        DB::transaction(function () use ($return, $userId, &$amount) {
+            $return = SalesReturn::whereKey($return->id)->lockForUpdate()->firstOrFail();
+            abort_unless(self::awaitsDisbursal($return), 422, 'Nothing to pay on this return.');
+            $amount = round((float) $return->settled_amount, 2);
+
+            $branch = Branch::whereKey($return->branch_id)->lockForUpdate()->firstOrFail();
+            abort_if((float) $branch->digi_cash_balance + 0.005 < $amount, 422,
+                'The branch Digi cash holds ₹' . \App\Support\Money::group((float) $branch->digi_cash_balance)
+                . ' — ₹' . \App\Support\Money::group($amount) . ' is needed to pay this return.');
+            $branch->decrement('digi_cash_balance', $amount);
+
+            $wallet = \App\Models\MemberWallet::firstOrCreate(['member_id' => $return->member_id]);
+            $wallet->increment('cash_balance', $amount);
+
+            $return->update(['disbursed_amount' => $amount, 'disbursed_at' => Carbon::now(), 'disbursed_by' => $userId ?? auth()->id()]);
+        });
+
+        \App\Services\Push\Notifier::to(
+            $return->member,
+            'wallet',
+            'Sales return paid — ₹' . \App\Support\Money::group($amount),
+            '₹' . \App\Support\Money::group($amount) . ' for your returned item (' . $return->return_no . ', bill ' . $return->bill_no
+                . ') was added to your cash wallet. See My Incentives → Sales Return Item.',
+            route: '/business/earnings',
+        );
+
+        return $amount;
+    }
+
+    /**
+     * The sales returns made on a contract — on its bill or on the redemption invoice of its
+     * QR — for the Settlements page.
+     */
+    public static function forBond(?int $bondId): \Illuminate\Support\Collection
+    {
+        if (! $bondId) {
+            return collect();
+        }
+        $numbers = DB::table('bonds')->where('id', $bondId)->pluck('invoice_no')
+            ->merge(DB::table('redemption_invoices')->where('bond_id', $bondId)->whereNull('deleted_at')->pluck('invoice_no'))
+            ->filter()->unique();
+        if ($numbers->isEmpty()) {
+            return collect();
+        }
+
+        return SalesReturn::whereIn('bill_no', $numbers)->where('status', '!=', SalesReturn::STATUS_CANCELLED)
+            ->with('catalogProduct')->orderBy('created_at')->get();
     }
 
     /**

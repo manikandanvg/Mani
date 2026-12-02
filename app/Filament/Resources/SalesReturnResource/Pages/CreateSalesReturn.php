@@ -29,6 +29,8 @@ class CreateSalesReturn extends CreateRecord
                 'member_id' => $data['member_id'] ?? null,
                 'bill_no' => $data['bill_no'] ?? null,
                 'require_bill' => true,
+                'require_otp' => true,
+                'otp_code' => $data['otp_code'] ?? null,
                 'catalog_product_id' => $data['catalog_product_id'] ?? null,
                 'quantity' => $data['quantity'] ?? 0,
                 'collect_on' => $data['collect_on'] ?? null,

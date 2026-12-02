@@ -53,7 +53,8 @@ class LboxPhoneSignalTest extends TestCase
 
     public function test_a_missed_call_reported_by_the_box_verifies_the_number_and_is_registered(): void
     {
-        $id = $this->start()['id'];
+        $start = $this->start();
+        $id = $start['id'];
 
         $this->postJson('/api/device/v1/phone-signal', ['type' => 'call', 'from' => '+919876543210'])
             ->assertCreated()->assertJsonPath('result', 'verified');
@@ -66,13 +67,27 @@ class LboxPhoneSignalTest extends TestCase
 
     public function test_an_sms_verifies_the_same_way_and_its_text_is_kept(): void
     {
-        $id = $this->start()['id'];
+        $start = $this->start();
+        $id = $start['id'];
 
-        $this->postJson('/api/device/v1/phone-signal', ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi'])
+        $this->postJson('/api/device/v1/phone-signal', ['type' => 'sms', 'from' => '+919876543210', 'text' => $start['sms_body']])
             ->assertCreated()->assertJsonPath('result', 'verified');
 
         $this->assertSame(PhoneVerification::STATUS_VERIFIED, PhoneVerification::find($id)->status);
-        $this->assertSame('Hi', PhoneSignal::sole()->body);
+        $this->assertSame($start['sms_body'], PhoneSignal::sole()->body);
+    }
+
+    /** Board 2026-12-02: the SMS must carry the code of the attempt — any other text verifies nothing. */
+    public function test_an_sms_without_the_attempts_code_verifies_nothing(): void
+    {
+        $start = $this->start();
+
+        $this->postJson('/api/device/v1/phone-signal', ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi'])
+            ->assertCreated()->assertJsonPath('result', 'unmatched');
+        $this->postJson('/api/device/v1/phone-signal', ['type' => 'sms', 'from' => '+919876543210', 'text' => 'LORD 000000'])
+            ->assertCreated()->assertJsonPath('result', 'unmatched');
+
+        $this->assertSame(PhoneVerification::STATUS_PENDING, PhoneVerification::find($start['id'])->status);
     }
 
     public function test_a_call_with_nothing_pending_is_still_registered_as_unmatched(): void
@@ -86,7 +101,8 @@ class LboxPhoneSignalTest extends TestCase
 
     public function test_an_operator_sender_is_ignored_and_never_verifies_anything(): void
     {
-        $id = $this->start()['id'];
+        $start = $this->start();
+        $id = $start['id'];
 
         // "JT-JIOINF-S" as the SIM7600 prints an alphanumeric sender: a run of character codes
         $this->postJson('/api/device/v1/phone-signal', ['type' => 'sms', 'from' => '7484457473797378704583', 'text' => 'offer'])
@@ -111,11 +127,12 @@ class LboxPhoneSignalTest extends TestCase
 
     public function test_a_batch_reports_calls_and_texts_together(): void
     {
-        $id = $this->start()['id'];
+        $start = $this->start();
+        $id = $start['id'];
 
         $this->postJson('/api/device/v1/phone-signals', ['items' => [
             ['type' => 'call', 'from' => '+917904576982'],
-            ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi', 'sent_at' => $this->stamp(now())],
+            ['type' => 'sms', 'from' => '+919876543210', 'text' => $start['sms_body'], 'sent_at' => $this->stamp(now())],
             ['type' => 'sms', 'from' => '7484457473797378704583', 'text' => 'offer'],
         ]])->assertCreated()->assertJsonPath('stored', 3)->assertJsonPath('verified', 1);
 
@@ -125,14 +142,15 @@ class LboxPhoneSignalTest extends TestCase
 
     public function test_an_sms_sent_in_time_but_delivered_late_still_verifies(): void
     {
-        $id = $this->start()['id'];
+        $start = $this->start();
+        $id = $start['id'];
         $sentAt = now()->addMinutes(3);          // texted three minutes into the window…
 
         $this->travel(25)->minutes();            // …but a rush held it at the network for 22 more
         $this->getJson('/api/v1/phone/missed-call/' . $id . '?phone=9876543210')->assertJsonPath('status', 'expired');
 
         $this->postJson('/api/device/v1/phone-signals', ['items' => [
-            ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi', 'sent_at' => $this->stamp($sentAt)],
+            ['type' => 'sms', 'from' => '+919876543210', 'text' => $start['sms_body'], 'sent_at' => $this->stamp($sentAt)],
         ]])->assertCreated()->assertJsonPath('verified', 1);
 
         $this->getJson('/api/v1/phone/missed-call/' . $id . '?phone=9876543210')->assertJsonPath('status', 'verified');
@@ -140,11 +158,12 @@ class LboxPhoneSignalTest extends TestCase
 
     public function test_an_sms_sent_after_the_window_closed_does_not_verify(): void
     {
-        $id = $this->start()['id'];
+        $start = $this->start();
+        $id = $start['id'];
         $this->travel(25)->minutes();
 
         $this->postJson('/api/device/v1/phone-signals', ['items' => [
-            ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi', 'sent_at' => $this->stamp(now())],
+            ['type' => 'sms', 'from' => '+919876543210', 'text' => $start['sms_body'], 'sent_at' => $this->stamp(now())],
         ]])->assertCreated()->assertJsonPath('verified', 0);
 
         $this->assertNotSame(PhoneVerification::STATUS_VERIFIED, PhoneVerification::find($id)->status);
@@ -153,10 +172,11 @@ class LboxPhoneSignalTest extends TestCase
     public function test_an_sms_sent_before_the_attempt_started_does_not_verify(): void
     {
         $old = $this->stamp(now()->subMinutes(30));
-        $id = $this->start()['id'];
+        $start = $this->start();
+        $id = $start['id'];
 
         $this->postJson('/api/device/v1/phone-signals', ['items' => [
-            ['type' => 'sms', 'from' => '+919876543210', 'text' => 'Hi', 'sent_at' => $old],
+            ['type' => 'sms', 'from' => '+919876543210', 'text' => $start['sms_body'], 'sent_at' => $old],
         ]])->assertCreated()->assertJsonPath('verified', 0);
 
         $this->assertSame(PhoneVerification::STATUS_PENDING, PhoneVerification::find($id)->status);

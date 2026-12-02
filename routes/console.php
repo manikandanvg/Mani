@@ -35,6 +35,18 @@ Schedule::command('tasks:run --only=close')->dailyAt('20:05')->withoutOverlappin
 // `schedule:run`; until then use the "Fetch FX rates" button on admin → Live Rates.
 Schedule::command('rates:fetch')->dailyAt('06:00')->withoutOverlapping();
 
+// Store locator (board 2026-12-02): place branches without a map pin from their pincode.
+Schedule::command('branches:geocode --limit=600')->dailyAt('01:20')->withoutOverlapping();
+
+// Attendance closes at 7 PM (board 2026-12-02): open check-ins become improper checkouts.
+Schedule::command('attendance:auto-close')->dailyAt('19:01')->withoutOverlapping();
+
+// Digi Market AutoPay (board 2026-12-02): raise the day's UPI debits; the bank debits a day later.
+Schedule::command('digi:autopay-raise')->dailyAt('08:00')->withoutOverlapping();
+
+// Maturity + Gold Saving instalment reminders (board 2026-12-02). Each is sent once.
+Schedule::command('notify:contract-reminders')->dailyAt('09:30')->withoutOverlapping();
+
 // "Meeting starting soon" pushes — idempotent via meetings.reminder_sent_at.
 Schedule::command('notify:meeting-reminders')->everyFifteenMinutes()->withoutOverlapping();
 // Verified minutes safety net (2026-08-25): reconcile ended Zoom meetings with

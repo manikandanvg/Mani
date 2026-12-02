@@ -49,6 +49,13 @@ class SalesReturnResource extends BaseResource
         return $n > 0 ? (string) $n : null;
     }
 
+    public const STATUS_LABELS = [
+        SalesReturn::STATUS_PENDING => 'Pending collection',
+        SalesReturn::STATUS_COLLECTED => 'Collected',
+        SalesReturn::STATUS_RELAYED => 'Relayed to supplier',
+        SalesReturn::STATUS_CANCELLED => 'Cancelled',
+    ];
+
     protected static function isHq(): bool
     {
         $u = auth()->user();
@@ -166,10 +173,29 @@ class SalesReturnResource extends BaseResource
                         $grams = rtrim(rtrim(number_format($q['grams'], 4), '0'), '.');
 
                         return new HtmlString('Coin value ' . $money($q['value']) . ' <span class="text-xs text-gray-500">(' . $grams . ' g × ' . $money($q['rate']) . '/g)</span>'
-                            . ($q['charge'] > 0 ? '<br>Convenience charge ' . $money($q['charge']) . ' <span class="text-xs text-gray-500">(' . $grams . ' g × ₹'
+                            . ($q['charge'] > 0 ? '<br>Potential cost-reduction amount (PCR AMOUNT) ' . $money($q['charge']) . ' <span class="text-xs text-gray-500">(' . $grams . ' g × ₹'
                                 . \App\Support\Money::group(SalesReturnService::convenienceRate()) . '/g)</span>' : '')
                             . '<br><b>Total ' . $money($q['total']) . '</b>');
                     }),
+                // Board 2026-12-02: the distributor's code is checked HERE, before the return is saved.
+                Forms\Components\TextInput::make('otp_code')->label('Distributor\'s code')
+                    ->required()->numeric()->length(6)->dehydrated()
+                    ->placeholder('Code from the distributor\'s app inbox')
+                    ->suffixAction(Forms\Components\Actions\Action::make('sendCode')
+                        ->label('Send code')->icon('heroicon-o-paper-airplane')
+                        ->action(function (Get $get) {
+                            $u = auth()->user();
+                            $branchId = $u?->isDistributor() ? $u->branch_id : ($get('branch_id') ?: $u?->branch_id);
+                            try {
+                                app(SalesReturnService::class)->sendCode((int) $branchId, (int) $get('member_id'), $get('bill_no'),
+                                    $get('catalog_product_id') ? (int) $get('catalog_product_id') : null, (float) $get('quantity'));
+                            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                                Notification::make()->danger()->title($e->getMessage())->send();
+
+                                return;
+                            }
+                            Notification::make()->success()->title('Code sent to the distributor\'s app inbox')->send();
+                        })),
                 Forms\Components\Textarea::make('notes')->rows(2)->columnSpanFull(),
             ]),
         ]);
@@ -192,30 +218,54 @@ class SalesReturnResource extends BaseResource
                 Tables\Columns\TextColumn::make('quantity')->label('Coins')->numeric(decimalPlaces: 0)->alignCenter(),
                 Tables\Columns\TextColumn::make('grams')->label('Grams')->numeric(decimalPlaces: 3),
                 Tables\Columns\TextColumn::make('credit_value')->label('Coin value')->baseMoney()->sortable(),
-                Tables\Columns\TextColumn::make('convenience_charge')->label('Convenience charge')->baseMoney()->toggleable(),
+                Tables\Columns\TextColumn::make('convenience_charge')->label('Potential cost-reduction amount (PCR AMOUNT)')->baseMoney()->toggleable(),
                 Tables\Columns\TextColumn::make('total_value')->label('Total')->baseMoney()
                     ->state(fn (SalesReturn $r) => $r->total_value ?? $r->credit_value)->toggleable(),
                 Tables\Columns\TextColumn::make('collect_on')->label('Collect on')->dateTime('d M Y H:i')->placeholder('—')->sortable(),
                 Tables\Columns\TextColumn::make('status')->badge()
+                    ->formatStateUsing(fn ($state) => static::STATUS_LABELS[$state] ?? ucfirst((string) $state))
                     ->color(fn ($state) => match ($state) {
                         SalesReturn::STATUS_COLLECTED => 'info',
                         SalesReturn::STATUS_RELAYED => 'success',
                         SalesReturn::STATUS_CANCELLED => 'danger',
                         default => 'warning',
                     }),
+                // Board 2026-12-02: what the branch received is passed on to the distributor.
+                Tables\Columns\TextColumn::make('disbursed_at')->label('Paid to distributor')->badge()
+                    ->state(fn (SalesReturn $r) => match (true) {
+                        $r->disbursed_at !== null => '₹' . \App\Support\Money::group((float) $r->disbursed_amount) . ' · ' . $r->disbursed_at->format('d M Y'),
+                        SalesReturnService::awaitsDisbursal($r) => 'Pending',
+                        default => null,
+                    })
+                    ->color(fn ($state) => $state === 'Pending' ? 'warning' : 'success')->placeholder('—'),
                 Tables\Columns\TextColumn::make('orderRequest.request_no')->label('Order #')->placeholder('—')->toggleable(),
                 Tables\Columns\TextColumn::make('collected_at')->dateTime()->label('Collected')->toggleable(isToggledHiddenByDefault: true),
             ])
             ->filters([
-                Tables\Filters\SelectFilter::make('status')->options([
-                    SalesReturn::STATUS_PENDING => 'Pending collection',
-                    SalesReturn::STATUS_COLLECTED => 'Collected',
-                    SalesReturn::STATUS_RELAYED => 'Relayed to supplier',
-                    SalesReturn::STATUS_CANCELLED => 'Cancelled',
-                ]),
+                Tables\Filters\SelectFilter::make('status')->options(static::STATUS_LABELS),
+                Tables\Filters\Filter::make('to_pay')->label('To be paid to the distributor')
+                    ->query(fn ($query) => $query->whereNotNull('settled_at')->where('settled_amount', '>', 0)
+                        ->whereNull('disbursed_at')->whereNotNull('member_id')),
             ])
             ->actions([
                 Tables\Actions\ViewAction::make()->modalWidth('3xl'),
+                Tables\Actions\Action::make('pay_distributor')
+                    ->label('Pay distributor')
+                    ->icon('heroicon-o-banknotes')->color('success')->requiresConfirmation()
+                    ->modalDescription(fn (SalesReturn $r) => '₹' . \App\Support\Money::group((float) $r->settled_amount)
+                        . ' leaves the Digi cash of ' . ($r->branch?->name ?? 'the branch') . ' and is added to the cash wallet of '
+                        . ($r->member?->name ?? 'the distributor') . '.')
+                    ->visible(fn (SalesReturn $r) => SalesReturnService::awaitsDisbursal($r) && static::canAct($r))
+                    ->action(function (SalesReturn $r) {
+                        try {
+                            $amount = app(SalesReturnService::class)->disburse($r, auth()->id());
+                        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                            Notification::make()->danger()->title('Could not pay')->body($e->getMessage())->send();
+
+                            return;
+                        }
+                        Notification::make()->success()->title('₹' . \App\Support\Money::group($amount) . ' paid to the distributor\'s cash wallet')->send();
+                    }),
                 Tables\Actions\Action::make('collect')
                     ->label('Mark collected')
                     ->icon('heroicon-o-hand-thumb-up')->color('success')->requiresConfirmation()
@@ -258,7 +308,8 @@ class SalesReturnResource extends BaseResource
         return $infolist->schema([
             Infolists\Components\Section::make('Sales return')->columns(3)->schema([
                 Infolists\Components\TextEntry::make('return_no')->label('Return #'),
-                Infolists\Components\TextEntry::make('status')->badge(),
+                Infolists\Components\TextEntry::make('status')->badge()
+                    ->formatStateUsing(fn ($state) => static::STATUS_LABELS[$state] ?? ucfirst((string) $state)),
                 Infolists\Components\TextEntry::make('created_at')->dateTime()->label('Raised'),
                 Infolists\Components\TextEntry::make('branch.name')->label('Branch'),
                 Infolists\Components\TextEntry::make('member.name')->label('Customer')
@@ -272,12 +323,15 @@ class SalesReturnResource extends BaseResource
                 Infolists\Components\TextEntry::make('grams')->label('Grams')->numeric(decimalPlaces: 3),
                 Infolists\Components\TextEntry::make('rate')->label('Rate /g')->baseMoney(),
                 Infolists\Components\TextEntry::make('credit_value')->label('Coin value')->baseMoney(),
-                Infolists\Components\TextEntry::make('convenience_charge')->label('Convenience charge')->baseMoney(),
+                Infolists\Components\TextEntry::make('convenience_charge')->label('Potential cost-reduction amount (PCR AMOUNT)')->baseMoney(),
                 Infolists\Components\TextEntry::make('total_value')->label('Total')->baseMoney()
                     ->state(fn (SalesReturn $r) => $r->total_value ?? $r->credit_value),
                 Infolists\Components\TextEntry::make('collect_on')->label('Collect on')->dateTime('d M Y H:i')->placeholder('—'),
                 Infolists\Components\TextEntry::make('collected_at')->dateTime()->placeholder('—'),
                 Infolists\Components\TextEntry::make('settled_amount')->label('Credited to branch Digi cash')->baseMoney()->placeholder('—'),
+                Infolists\Components\TextEntry::make('otp_verified_at')->label('Confirmed by the distributor')->dateTime()->placeholder('—'),
+                Infolists\Components\TextEntry::make('disbursed_amount')->label('Paid to the distributor\'s cash wallet')->baseMoney()->placeholder('—'),
+                Infolists\Components\TextEntry::make('disbursed_at')->label('Paid on')->dateTime()->placeholder('—'),
                 Infolists\Components\TextEntry::make('relayed_at')->label('Relayed to supplier')->dateTime()->placeholder('—'),
                 Infolists\Components\TextEntry::make('notes')->placeholder('—')->columnSpanFull(),
             ]),
