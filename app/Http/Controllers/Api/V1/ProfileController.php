@@ -143,6 +143,18 @@ class ProfileController extends Controller
             'editable' => ['dob', 'nominee_name', 'nominee_relation', 'nominee_age', 'nominee_phone',
                 'bank_holder', 'bank_acno', 'bank_name', 'ifsc', 'upi'],
             'branch' => $this->branchOf($member),
+            // board 2026-12-03: the distributor sees their own change log under the profile
+            'changes' => \App\Models\MemberChange::where('member_id', $member->id)->latest('id')->limit(20)->get()
+                ->map(fn (\App\Models\MemberChange $c) => [
+                    'id' => $c->id,
+                    'date' => optional($c->created_at)->toIso8601String(),
+                    'kind' => $c->kind,
+                    'what' => \App\Models\MemberChange::KINDS[$c->kind] ?? ucfirst((string) $c->kind),
+                    'first' => (bool) $c->is_first,
+                    'before' => $c->kind === 'bank' ? self::maskBank($c->describe('old')) : null,
+                    'after' => $c->kind === 'bank' ? self::maskBank($c->describe('new')) : null,
+                    'by' => $c->source === 'app' ? 'You (app)' : 'Head Office / branch',
+                ])->values(),
             'kyc' => [
                 'pan_set' => filled($member->pan),
                 'pan_verified' => (bool) $member->pan_verified,
@@ -172,6 +184,12 @@ class ProfileController extends Controller
             'name' => $branch->name,
             'bank_details_set' => filled($branch->bank_acno) && filled($branch->bank_ifsc),
         ];
+    }
+
+    /** Account numbers in the change log show their last four digits only. */
+    protected static function maskBank(string $text): string
+    {
+        return (string) preg_replace_callback('/(Account number )(\S+)/', fn ($m) => $m[1] . str_repeat('X', max(0, strlen($m[2]) - 4)) . substr($m[2], -4), $text);
     }
 
     protected function member(Request $request): Member

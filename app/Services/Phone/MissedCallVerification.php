@@ -60,7 +60,10 @@ class MissedCallVerification
         abort_unless(self::configured(), 503, 'Phone verification is not set up yet.');
         $digits = self::digits($phone);
         abort_unless(strlen($digits) === 10, 422, 'Enter the 10-digit mobile number.');
-        $member = Member::where('phone', 'like', '%' . $digits)->where('status', 'active')->orderBy('id')->first();
+        // Whoever can sign in with a code can sign in this way (user 2026-12-03: a distributor's
+        // number fell back to the code screen): any distributor of that number, an active one first.
+        $member = Member::where('phone', 'like', '%' . $digits)
+            ->orderByRaw("case when status = 'active' then 0 else 1 end")->orderBy('id')->first();
         abort_unless($member, 422, 'This number is not registered with Lord Jeweller. Contact your dealer.');
 
         // one open attempt per PHONE (device): reuse it while it is still valid. Another device

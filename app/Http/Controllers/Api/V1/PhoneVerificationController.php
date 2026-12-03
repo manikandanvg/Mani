@@ -48,7 +48,7 @@ class PhoneVerificationController extends Controller
         abort_if($row->consumed_at !== null, 422, 'This verification was already used — start again.');
         abort_if($row->verified_at === null || $row->verified_at->lt(now()->subMinutes(15)), 422, 'The verification has expired — start again.');
 
-        $member = \App\Models\Member::whereKey($row->member_id)->where('status', 'active')->first();
+        $member = \App\Models\Member::whereKey($row->member_id)->first();
         abort_unless($member, 422, 'This number is not registered with Lord Jeweller. Contact your dealer.');
 
         $row->forceFill(['consumed_at' => now()])->save();
