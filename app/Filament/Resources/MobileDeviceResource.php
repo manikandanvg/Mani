@@ -46,6 +46,18 @@ class MobileDeviceResource extends BaseResource
                 Tables\Columns\TextColumn::make('platform')->badge()
                     ->color(fn (?string $state) => $state === 'ios' ? 'gray' : 'success'),
                 Tables\Columns\IconColumn::make('biometric_enabled')->label('Biometric')->boolean(),
+                // Trusted device (board 2026-12-03): what the phone proved on its last app open.
+                Tables\Columns\TextColumn::make('trust_ok')->label('Trusted')->badge()
+                    ->state(fn (MobileDevice $d) => $d->trust_checked_at === null ? 'Not checked' : ($d->trust_ok ? 'Trusted' : 'Failed'))
+                    ->color(fn (string $state) => match ($state) { 'Trusted' => 'success', 'Failed' => 'danger', default => 'gray' })
+                    ->description(fn (MobileDevice $d) => $d->trust_failed ?: ($d->trust_checked_at?->diffForHumans())),
+                Tables\Columns\IconColumn::make('screen_lock')->label('Screen lock')->boolean()->toggleable(),
+                Tables\Columns\IconColumn::make('key_ok')->label('Device key')->boolean()->toggleable(),
+                Tables\Columns\TextColumn::make('sim_state')->label('SIM')->badge()->toggleable()
+                    ->color(fn (?string $state) => match ($state) { 'match' => 'success', 'mismatch' => 'danger', default => 'gray' })->placeholder('—'),
+                Tables\Columns\TextColumn::make('integrity')->label('Google Play')->toggleable()
+                    ->state(fn (MobileDevice $d) => $d->integrity ? \App\Services\DeviceTrustService::integrityDetail($d->integrity) : null)
+                    ->wrap()->placeholder('—'),
                 Tables\Columns\TextColumn::make('app_version')->label('App')->toggleable(),
                 Tables\Columns\TextColumn::make('last_seen_at')->label('Last seen')->since()->sortable(),
                 Tables\Columns\TextColumn::make('created_at')->label('First login')->date()
@@ -53,6 +65,7 @@ class MobileDeviceResource extends BaseResource
             ])
             ->filters([
                 Tables\Filters\TernaryFilter::make('biometric_enabled')->label('Biometric enrolled'),
+                Tables\Filters\TernaryFilter::make('trust_ok')->label('Trusted')->trueLabel('Trusted')->falseLabel('Failed')->placeholder('All'),
             ])
             ->actions([
                 Tables\Actions\DeleteAction::make()

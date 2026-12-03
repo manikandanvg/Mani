@@ -4,6 +4,7 @@ namespace App\Filament\Resources\MobileDeviceResource\Pages;
 
 use App\Filament\Resources\MobileDeviceResource;
 use App\Http\Middleware\EnforceMinAppVersion;
+use App\Services\DeviceTrustService;
 use Filament\Actions;
 use Filament\Forms;
 use Filament\Notifications\Notification;
@@ -16,6 +17,27 @@ class ListMobileDevices extends ListRecords
     protected function getHeaderActions(): array
     {
         return [
+            // Board 2026-12-03: trusted-device checks (SIM, screen lock, device key, Google Play).
+            Actions\Action::make('deviceChecks')
+                ->label(fn () => 'Device checks: ' . DeviceTrustService::MODES[DeviceTrustService::mode()])
+                ->icon('heroicon-o-shield-check')
+                ->color(fn () => DeviceTrustService::mode() === 'enforce' ? 'warning' : 'gray')
+                ->visible(fn () => ! auth()->user()?->isDistributor() && ! auth()->user()?->isSupport())
+                ->modalHeading('Device checks')
+                ->modalDescription('Report only records what each phone proves and stops nobody. Enforce blocks a phone that fails a check and tells Head Office.')
+                ->modalWidth('md')->modalSubmitActionLabel('Save')
+                ->form([
+                    Forms\Components\Radio::make('mode')->label('')->options(DeviceTrustService::MODES)
+                        ->default(fn () => DeviceTrustService::mode())->required(),
+                    Forms\Components\Placeholder::make('google')->label('Google Play Integrity')
+                        ->content(fn () => DeviceTrustService::integrityConfigured()
+                            ? 'Key on file — project ' . config('services.google_play.cloud_project_number')
+                            : 'No Google key on file (Website → Testimonials → Play Store key)'),
+                ])
+                ->action(function (array $data) {
+                    DeviceTrustService::setMode($data['mode']);
+                    Notification::make()->success()->title('Device checks: ' . DeviceTrustService::MODES[$data['mode']])->send();
+                }),
             // Board 2026-12-03: every app older than this is signed out and must update before
             // it can sign in again. Empty = no minimum.
             Actions\Action::make('minVersion')

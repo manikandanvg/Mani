@@ -200,6 +200,9 @@ return [
     'google_play' => [
         'package' => env('GOOGLE_PLAY_PACKAGE', 'com.app.lordicl'),
         'service_account_json' => env('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON'),
+        // Play Integrity (trusted device, board 2026-12-03): the Google Cloud project NUMBER the
+        // service-account key belongs to — it must be linked under Play Console → App integrity.
+        'cloud_project_number' => env('GOOGLE_CLOUD_PROJECT_NUMBER', '647631310388'),
     ],
 
 ];

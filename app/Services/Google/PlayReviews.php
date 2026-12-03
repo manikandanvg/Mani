@@ -192,9 +192,11 @@ class PlayReviews
     }
 
     /** OAuth2 access token for the service account (cached for 50 minutes). */
-    protected function accessToken(): string
+    public function accessToken(string $scope = 'https://www.googleapis.com/auth/androidpublisher'): string
     {
-        return Cache::remember('google-play-token', 3000, function () {
+        $cacheKey = $scope === 'https://www.googleapis.com/auth/androidpublisher' ? 'google-play-token' : 'google-play-token:' . md5($scope);
+
+        return Cache::remember($cacheKey, 3000, function () use ($scope) {
             $sa = json_decode((string) file_get_contents((string) self::keyPath()), true);
             abort_unless(is_array($sa) && ! empty($sa['client_email']) && ! empty($sa['private_key']), 500, 'Service-account JSON is not valid.');
 
@@ -203,7 +205,7 @@ class PlayReviews
                 $this->b64(json_encode(['alg' => 'RS256', 'typ' => 'JWT'])),
                 $this->b64(json_encode([
                     'iss' => $sa['client_email'],
-                    'scope' => 'https://www.googleapis.com/auth/androidpublisher',
+                    'scope' => $scope,
                     'aud' => 'https://oauth2.googleapis.com/token',
                     'iat' => $now,
                     'exp' => $now + 3600,

@@ -246,6 +246,9 @@ Route::prefix('v1')->group(function () {
         Route::post('member/profile', [\App\Http\Controllers\Api\V1\ProfileController::class, 'update']);
         Route::post('member/profile/photo', [\App\Http\Controllers\Api\V1\ProfileController::class, 'photo']);
         Route::post('device-registry', [\App\Http\Controllers\Api\V1\ProfileController::class, 'registerDevice']);
+        // Trusted device (board 2026-12-03): the check the app runs on every open.
+        Route::post('device-trust/challenge', [\App\Http\Controllers\Api\V1\DeviceTrustController::class, 'challenge']);
+        Route::post('device-trust/report', [\App\Http\Controllers\Api\V1\DeviceTrustController::class, 'report']);
 
         // Re-KYC (item 18): PAN digital, Aadhaar upload → manual approval.
         Route::get('member/kyc', [\App\Http\Controllers\Api\V1\KycController::class, 'status']);
