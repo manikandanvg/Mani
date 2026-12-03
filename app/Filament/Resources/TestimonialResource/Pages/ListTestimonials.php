@@ -62,9 +62,20 @@ class ListTestimonials extends ListRecords
                     try {
                         $r = $play->import($play->fetch(), (int) $data['min_rating'], (bool) ($data['publish'] ?? false));
                     } catch (\Throwable $e) {
+                        // Google's own sentence in full (Laravel's exception text cuts it short), then
+                        // the one thing that is missing.
+                        $said = $e instanceof \Illuminate\Http\Client\RequestException
+                            ? (string) ($e->response->json('error.message') ?? $e->response->json('error_description') ?? $e->getMessage())
+                            : $e->getMessage();
+                        $account = PlayReviews::keyAccount() ?: 'the key\'s account';
+                        $hint = match (true) {
+                            (bool) preg_match('/has not been used in project|is disabled/i', $said) => 'Open the link above with the Google account that owns that project, click Enable, wait a few minutes and import again.',
+                            (bool) preg_match('/caller does not have permission|insufficient permissions/i', $said) => 'Invite ' . $account . ' in Play Console → Users and permissions with access to reviews (a new invitation can take up to a day).',
+                            (bool) preg_match('/invalid_grant|invalid jwt|account not found/i', $said) => 'The key is no longer valid — create a new key for ' . $account . ' and upload it with "Play Store key".',
+                            default => 'Check that the Google Play Android Developer API is enabled and that ' . $account . ' is invited in Play Console with access to reviews.',
+                        };
                         Notification::make()->danger()->title('Google refused the request')
-                            ->body(mb_substr($e->getMessage(), 0, 400) . ' — check that the Google Play Android Developer API is enabled and that '
-                                . (PlayReviews::keyAccount() ?: 'the key\'s account') . ' is invited in Play Console with access to reviews.')
+                            ->body(mb_substr($said, 0, 600) . ' — ' . $hint)
                             ->persistent()->send();
 
                         return;
