@@ -23,6 +23,9 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->append(DeviceApiResponse::class);
         // Mobile app language: X-Locale header → app locale for every API response.
         $middleware->api(append: [SetApiLocale::class, LogApiActivity::class]);
+        // Minimum app version (board 2026-12-03): an app older than Head Office allows is signed
+        // out and told to update. Off until a minimum is set in admin → Mobile Registry.
+        $middleware->api(prepend: [\App\Http\Middleware\EnforceMinAppVersion::class]);
         // Guests hitting an auth-guarded admin route (receipt / PDF streams) go to the
         // panel login — there is no plain "login" route, so the default would throw.
         $middleware->redirectGuestsTo(fn () => route('filament.admin.auth.login'));
