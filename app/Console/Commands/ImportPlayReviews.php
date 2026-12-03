@@ -2,7 +2,6 @@
 
 namespace App\Console\Commands;
 
-use App\Models\Testimonial;
 use App\Services\Google\PlayReviews;
 use Illuminate\Console\Command;
 
@@ -27,7 +26,7 @@ class ImportPlayReviews extends Command
     public function handle(PlayReviews $play): int
     {
         if (! $play->configured()) {
-            $this->warn('Google Play is not configured: set GOOGLE_PLAY_PACKAGE and GOOGLE_PLAY_SERVICE_ACCOUNT_JSON (path to the service-account key) in .env.');
+            $this->warn('Google Play is not configured: upload the key on admin → Website → Testimonials → "Play Store key", or set GOOGLE_PLAY_SERVICE_ACCOUNT_JSON (path to the service-account key) in .env.');
 
             return self::SUCCESS;   // scheduled run must not fail while unconfigured
         }
@@ -41,30 +40,9 @@ class ImportPlayReviews extends Command
         }
 
         $min = (int) $this->option('min-rating');
-        [$new, $updated, $skipped] = [0, 0, 0];
-        foreach ($reviews as $r) {
-            if ($r['rating'] < $min || $r['text'] === '' || $r['id'] === '') {
-                $skipped++;
-                continue;
-            }
-            $t = Testimonial::firstOrNew(['source' => 'google_play', 'source_ref' => $r['id']]);
-            $isNew = ! $t->exists;
-            $t->fill([
-                'name' => mb_substr($r['author'], 0, 150),
-                'location' => 'Google Play' . ($r['device'] ? ' · ' . mb_substr($r['device'], 0, 120) : ''),
-                'rating' => max(1, min(5, $r['rating'])),
-                'body' => ['en' => $r['text']] + (array) ($t->body ?? []),
-                'is_published' => $isNew ? (bool) $this->option('publish') : (bool) $t->is_published,
-                'sort' => $t->sort ?: 100,
-            ]);
-            if (! $t->created_at) {
-                $t->created_at = $r['at'];
-            }
-            $t->save();
-            $isNew ? $new++ : $updated++;
-        }
+        $r = $play->import($reviews, $min, (bool) $this->option('publish'));
 
-        $this->info("Play reviews fetched: " . count($reviews) . " · new: {$new} · updated: {$updated} · skipped (below {$min}★ / empty): {$skipped}");
+        $this->info("Play reviews fetched: {$r['fetched']} · new: {$r['new']} · updated: {$r['updated']} · skipped (below {$min}★ / empty): {$r['skipped']}");
 
         return self::SUCCESS;
     }

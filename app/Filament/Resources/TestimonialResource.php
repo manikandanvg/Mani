@@ -45,12 +45,28 @@ class TestimonialResource extends BaseResource
             Tables\Columns\TextColumn::make('location'),
             Tables\Columns\TextColumn::make('rating')->badge(),
             Tables\Columns\TextColumn::make('source')->label('Source')->badge()
-                ->formatStateUsing(fn (?string $s) => $s === 'google_play' ? 'Google Play' : 'Manual')
-                ->color(fn (?string $s) => $s === 'google_play' ? 'success' : 'gray'),
+                // Filament passes closure arguments by NAME: it must be $state
+                ->formatStateUsing(fn (?string $state) => $state === 'google_play' ? 'Google Play' : 'Manual')
+                ->color(fn (?string $state) => $state === 'google_play' ? 'success' : 'gray'),
             Tables\Columns\IconColumn::make('is_published')->boolean(),
             Tables\Columns\TextColumn::make('sort')->sortable(),
         ])->actions([Tables\Actions\EditAction::make()])
-          ->bulkActions([Tables\Actions\BulkActionGroup::make([Tables\Actions\DeleteBulkAction::make()])]);
+          ->filters([
+              Tables\Filters\SelectFilter::make('source')->label('Source')
+                  ->options(['google_play' => 'Google Play'])->placeholder('All'),
+              Tables\Filters\TernaryFilter::make('is_published')->label('Published'),
+          ])
+          ->defaultSort('created_at', 'desc')
+          // board 2026-12-03: an import arrives unpublished — publish the chosen ones in one go
+          ->bulkActions([Tables\Actions\BulkActionGroup::make([
+              Tables\Actions\BulkAction::make('publish')->label('Publish')->icon('heroicon-o-eye')->color('success')
+                  ->action(fn (\Illuminate\Support\Collection $records) => $records->each->update(['is_published' => true]))
+                  ->deselectRecordsAfterCompletion(),
+              Tables\Actions\BulkAction::make('unpublish')->label('Unpublish')->icon('heroicon-o-eye-slash')->color('gray')
+                  ->action(fn (\Illuminate\Support\Collection $records) => $records->each->update(['is_published' => false]))
+                  ->deselectRecordsAfterCompletion(),
+              Tables\Actions\DeleteBulkAction::make(),
+          ])]);
     }
 
     public static function getPages(): array

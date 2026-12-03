@@ -3,16 +3,118 @@
 namespace App\Filament\Resources\TestimonialResource\Pages;
 
 use App\Filament\Resources\TestimonialResource;
+use App\Services\Google\PlayReviews;
 use Filament\Actions;
+use Filament\Forms;
+use Filament\Notifications\Notification;
 use Filament\Resources\Pages\ListRecords;
 
+/**
+ * Website → Testimonials. Board 2026-12-03: Play Store reviews are imported from here —
+ *
+ *   · "Import from Play Store"   asks Google directly (needs the key; last 7 days only);
+ *   · "Import Play Console file" reads the monthly reviews .csv downloaded from Play Console
+ *                                (every review, no key needed, no reviewer names);
+ *   · "Play Store key"           uploads the Google service-account key the first one uses.
+ *
+ * Imported reviews arrive unpublished unless told otherwise; the app and the website show only
+ * published ones.
+ */
 class ListTestimonials extends ListRecords
 {
     protected static string $resource = TestimonialResource::class;
 
+    /** Lowest rating + publish switch, shared by both imports. */
+    protected function importOptions(): array
+    {
+        return [
+            Forms\Components\Select::make('min_rating')->label('Lowest rating to import')
+                ->options([5 => '5 ★ only', 4 => '4 ★ and above', 3 => '3 ★ and above', 1 => 'All ratings'])
+                ->default(4)->required()->native(false),
+            Forms\Components\Toggle::make('publish')->label('Publish them straight away')->default(false),
+        ];
+    }
+
+    protected function report(array $r, int $min): void
+    {
+        Notification::make()->success()
+            ->title("Imported: {$r['new']} new · {$r['updated']} updated")
+            ->body("{$r['fetched']} review(s) read · {$r['skipped']} left out (below {$min} ★ or without text).")
+            ->persistent()->send();
+    }
+
     protected function getHeaderActions(): array
     {
         return [
+            Actions\Action::make('importPlay')->label('Import from Play Store')->icon('heroicon-o-arrow-down-tray')->color('success')
+                ->modalHeading('Import from Play Store')->modalWidth('md')->modalSubmitActionLabel('Import')
+                ->form(fn () => app(PlayReviews::class)->configured()
+                    ? $this->importOptions()
+                    : [Forms\Components\Placeholder::make('need_key')->label('')
+                        ->content('No Play Store key is on file yet. Upload it with the "Play Store key" button first, or use "Import Play Console file".')])
+                ->action(function (array $data) {
+                    $play = app(PlayReviews::class);
+                    if (! $play->configured()) {
+                        Notification::make()->warning()->title('Upload the Play Store key first')->send();
+
+                        return;
+                    }
+                    try {
+                        $r = $play->import($play->fetch(), (int) $data['min_rating'], (bool) ($data['publish'] ?? false));
+                    } catch (\Throwable $e) {
+                        Notification::make()->danger()->title('Google refused the request')
+                            ->body(mb_substr($e->getMessage(), 0, 400) . ' — check that the Google Play Android Developer API is enabled and that '
+                                . (PlayReviews::keyAccount() ?: 'the key\'s account') . ' is invited in Play Console with access to reviews.')
+                            ->persistent()->send();
+
+                        return;
+                    }
+                    $this->report($r, (int) $data['min_rating']);
+                }),
+
+            Actions\Action::make('importCsv')->label('Import Play Console file')->icon('heroicon-o-document-arrow-up')->color('gray')
+                ->modalHeading('Import Play Console file')->modalWidth('md')->modalSubmitActionLabel('Import')
+                ->form(fn () => array_merge([
+                    Forms\Components\FileUpload::make('file')->label('Reviews file (.csv) from Play Console')
+                        ->storeFiles(false)->required()->maxSize(20480)
+                        ->acceptedFileTypes(['text/csv', 'text/plain', 'application/vnd.ms-excel', 'application/octet-stream', 'application/csv']),
+                ], $this->importOptions()))
+                ->action(function (array $data) {
+                    $file = is_array($data['file']) ? reset($data['file']) : $data['file'];
+                    try {
+                        $reviews = PlayReviews::parseCsv((string) file_get_contents($file->getRealPath()));
+                        $r = app(PlayReviews::class)->import($reviews, (int) $data['min_rating'], (bool) ($data['publish'] ?? false));
+                    } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                        Notification::make()->danger()->title('Could not read the file')->body($e->getMessage())->persistent()->send();
+
+                        return;
+                    }
+                    $this->report($r, (int) $data['min_rating']);
+                }),
+
+            Actions\Action::make('playKey')->label('Play Store key')->icon('heroicon-o-key')->color('gray')
+                ->modalHeading('Play Store key')->modalWidth('md')->modalSubmitActionLabel('Save key')
+                ->form([
+                    Forms\Components\Placeholder::make('current')->label('Key on file')
+                        ->content(fn () => PlayReviews::keyAccount() ?: 'None'),
+                    Forms\Components\FileUpload::make('key')->label('Google service-account key (.json)')
+                        ->storeFiles(false)->required()->maxSize(64)
+                        ->acceptedFileTypes(['application/json', 'text/plain', 'application/octet-stream']),
+                ])
+                ->action(function (array $data) {
+                    $file = is_array($data['key']) ? reset($data['key']) : $data['key'];
+                    try {
+                        $account = PlayReviews::saveKey((string) file_get_contents($file->getRealPath()));
+                    } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                        Notification::make()->danger()->title('Key not saved')->body($e->getMessage())->persistent()->send();
+
+                        return;
+                    }
+                    Notification::make()->success()->title('Key saved')
+                        ->body('Invite ' . $account . ' in Play Console → Users and permissions, with access to reviews.')
+                        ->persistent()->send();
+                }),
+
             Actions\CreateAction::make(),
         ];
     }
