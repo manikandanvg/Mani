@@ -35,8 +35,17 @@ class ListTestimonials extends ListRecords
         ];
     }
 
-    protected function report(array $r, int $min): void
+    protected function report(array $r, int $min, bool $fromGoogle = false): void
     {
+        // nothing came back from Google: say why, so it does not read as a failure
+        if ($fromGoogle && $r['fetched'] === 0) {
+            Notification::make()->info()
+                ->title('No new reviews in the last 7 days')
+                ->body('The key works. Google only gives reviews written or edited in the last 7 days. For older reviews, download the reviews file from Play Console and use "Import Play Console file".')
+                ->persistent()->send();
+
+            return;
+        }
         Notification::make()->success()
             ->title("Imported: {$r['new']} new · {$r['updated']} updated")
             ->body("{$r['fetched']} review(s) read · {$r['skipped']} left out (below {$min} ★ or without text).")
@@ -80,7 +89,7 @@ class ListTestimonials extends ListRecords
 
                         return;
                     }
-                    $this->report($r, (int) $data['min_rating']);
+                    $this->report($r, (int) $data['min_rating'], fromGoogle: true);
                 }),
 
             Actions\Action::make('importCsv')->label('Import Play Console file')->icon('heroicon-o-document-arrow-up')->color('gray')
