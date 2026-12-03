@@ -167,7 +167,7 @@ class PlayReviews
         $out = [];
         $token = null;
         do {
-            $res = Http::withToken($this->accessToken())
+            $res = Http::withOptions(['verify' => app_ca()])->withToken($this->accessToken())
                 ->get("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{$package}/reviews", array_filter([
                     'maxResults' => 100,
                     'token' => $token,
@@ -213,7 +213,7 @@ class PlayReviews
             openssl_sign(implode('.', $segments), $signature, $sa['private_key'], OPENSSL_ALGO_SHA256);
             $jwt = implode('.', $segments) . '.' . $this->b64($signature);
 
-            $res = Http::asForm()->post('https://oauth2.googleapis.com/token', [
+            $res = Http::withOptions(['verify' => app_ca()])->asForm()->post('https://oauth2.googleapis.com/token', [
                 'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
                 'assertion' => $jwt,
             ])->throw()->json();
