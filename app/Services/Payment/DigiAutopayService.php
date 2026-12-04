@@ -39,6 +39,25 @@ class DigiAutopayService
 
     public const MANDATE_YEARS = 10;
 
+    /**
+     * The day a new plan ends, and the goal that set it (board 2026-12-04): the date of the
+     * saver's active goal for that metal; without a goal the mandate runs its full ten years.
+     * The UPI mandate ends that day too.
+     *
+     * @return array{0: Carbon, 1: ?int}
+     */
+    public function endFor(Member $member, string $metal): array
+    {
+        $goal = \App\Models\SavingGoal::where('member_id', $member->id)->where('metal', $metal)
+            ->where('status', \App\Models\SavingGoal::ACTIVE)->whereDate('target_date', '>', Carbon::today()->toDateString())
+            ->latest('id')->first();
+        if ($goal) {
+            return [$goal->target_date->copy()->min(Carbon::today()->addYears(self::MANDATE_YEARS)), $goal->id];
+        }
+
+        return [Carbon::today()->addYears(self::MANDATE_YEARS), null];
+    }
+
     public function __construct(protected RazorpayService $razorpay, protected DigiMarketService $market)
     {
     }
@@ -67,6 +86,8 @@ class DigiAutopayService
         ]));
         abort_unless(! empty($customer['id']), 422, 'Could not start AutoPay — please try again.');
 
+        [$endsOn, $goalId] = $this->endFor($member, $metal);
+
         $order = $this->call('post', '/orders', [
             'amount' => (int) round($amount * 100),
             'currency' => 'INR',
@@ -75,7 +96,7 @@ class DigiAutopayService
             'payment_capture' => true,
             'token' => [
                 'max_amount' => (int) round($amount * 100),
-                'expire_at' => Carbon::now()->addYears(self::MANDATE_YEARS)->timestamp,
+                'expire_at' => $endsOn->copy()->endOfDay()->timestamp,   // the end date the UPI app shows
                 'frequency' => 'daily',
             ],
             'receipt' => 'DGA-' . $member->id . '-' . Carbon::now()->format('ymdHis'),
@@ -93,6 +114,8 @@ class DigiAutopayService
             'status' => DigiAutopay::STATUS_CREATED,
             'razorpay_customer_id' => $customer['id'],
             'razorpay_order_id' => $order['id'],
+            'ends_on' => $endsOn->toDateString(),
+            'saving_goal_id' => $goalId,
         ]);
         // the amount paid while approving the mandate is the first day's investment
         DigiAutopayCharge::create([
@@ -176,8 +199,11 @@ class DigiAutopayService
         $today ??= Carbon::today();
         $raised = $failed = 0;
         $this->syncOpen();
+        $this->finishEnded($today);
 
         DigiAutopay::where('status', DigiAutopay::STATUS_ACTIVE)->whereNotNull('razorpay_token_id')
+            // a debit raised today is taken by the bank tomorrow: none on the end date itself
+            ->where(fn ($q) => $q->whereNull('ends_on')->orWhereDate('ends_on', '>', $today->toDateString()))
             ->where(fn ($q) => $q->whereNull('last_raised_on')->orWhereDate('last_raised_on', '<', $today->toDateString()))
             ->with('member')->orderBy('id')
             ->each(function (DigiAutopay $autopay) use ($today, &$raised, &$failed) {
@@ -189,6 +215,26 @@ class DigiAutopayService
             });
 
         return ['raised' => $raised, 'failed' => $failed];
+    }
+
+    /** Plans whose end date has come: closed, and the saver is told (board 2026-12-04). */
+    public function finishEnded(?Carbon $today = null): int
+    {
+        $today ??= Carbon::today();
+        $n = 0;
+        DigiAutopay::whereIn('status', DigiAutopay::LIVE)->whereNotNull('ends_on')->whereDate('ends_on', '<=', $today->toDateString())
+            ->with('member')->orderBy('id')
+            ->each(function (DigiAutopay $autopay) use (&$n) {
+                $autopay->update(['status' => DigiAutopay::STATUS_CANCELLED, 'ended_at' => now(), 'ended_reason' => 'Plan period completed']);
+                if ($autopay->member) {
+                    Notifier::to($autopay->member, 'wallet', 'AutoPay completed',
+                        'Your daily Digi ' . ucfirst($autopay->metal) . ' AutoPay of ₹' . Money::group((float) $autopay->amount)
+                            . ' has reached its end date. Start a new one from Digi Market to keep saving.', route: '/digimarket');
+                }
+                $n++;
+            });
+
+        return $n;
     }
 
     protected function raise(DigiAutopay $autopay, Carbon $today): bool

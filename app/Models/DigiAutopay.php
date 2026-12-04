@@ -30,6 +30,7 @@ class DigiAutopay extends Model
     protected $casts = [
         'amount' => 'decimal:2',
         'last_raised_on' => 'date',
+        'ends_on' => 'date',
         'activated_at' => 'datetime',
         'ended_at' => 'datetime',
     ];

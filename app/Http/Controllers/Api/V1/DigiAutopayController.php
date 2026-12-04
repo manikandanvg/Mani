@@ -91,6 +91,7 @@ class DigiAutopayController extends Controller
             'amount' => (float) $a->amount,
             'status' => $a->status,
             'started_on' => optional($a->activated_at ?? $a->created_at)->toDateString(),
+            'ends_on' => optional($a->ends_on)->toDateString(),          // the plan's own end date (goal date, else ten years)
             'ended_on' => optional($a->ended_at)->toDateString(),
             'ended_reason' => $a->ended_reason,
         ] + ($withCharges ? [

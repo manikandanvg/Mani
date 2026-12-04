@@ -95,6 +95,54 @@ class DigiAutopayTest extends TestCase
         Carbon::setTestNow();
     }
 
+    /** Board 2026-12-04: a plan for a goal ends on the goal's date; without a goal it runs ten years. */
+    public function test_a_plan_for_a_goal_ends_on_the_goal_date_and_others_run_ten_years(): void
+    {
+        Carbon::setTestNow('2026-12-04 10:00:00');
+        Sanctum::actingAs($this->member, ['*']);
+
+        // silver has no goal: the mandate runs its ten years
+        $res = $this->postJson('/api/v1/digimarket/autopay', ['metal' => 'silver', 'amount' => 200])->assertCreated();
+        $this->assertSame('2036-12-04', $res->json('autopay.ends_on'));
+        Http::assertSent(fn ($req) => str_ends_with($req->url(), '/orders') && isset($req['token'])
+            && $req['token']['expire_at'] === Carbon::parse('2036-12-04')->endOfDay()->timestamp);
+
+        // gold has a goal: the mandate ends on the goal's date
+        $goal = \App\Models\SavingGoal::create(['member_id' => $this->member->id, 'title' => 'Wedding', 'metal' => 'gold',
+            'target_grams' => 40, 'start_grams' => 0, 'target_date' => '2027-03-14', 'status' => 'active']);
+        $gold = DigiAutopay::findOrFail($this->postJson('/api/v1/digimarket/autopay', ['metal' => 'gold', 'amount' => 500])->json('autopay.id'));
+        $this->assertSame('2027-03-14', $gold->ends_on->toDateString());
+        $this->assertSame($goal->id, (int) $gold->saving_goal_id);
+        Http::assertSent(fn ($req) => str_ends_with($req->url(), '/orders') && isset($req['token'])
+            && $req['token']['expire_at'] === Carbon::parse('2027-03-14')->endOfDay()->timestamp);
+        $gold->update(['status' => DigiAutopay::STATUS_ACTIVE, 'razorpay_token_id' => 'token_g']);
+        $this->tokens = [['id' => 'token_g', 'method' => 'upi', 'max_amount' => 50000, 'recurring_details' => ['status' => 'confirmed']]];
+
+        // the day before the end: still debited
+        Carbon::setTestNow('2027-03-13 08:00:00');
+        $this->artisan('digi:autopay-raise')->assertSuccessful();
+        $this->assertTrue(DigiAutopayCharge::where('digi_autopay_id', $gold->id)->whereDate('raised_on', '2027-03-13')->exists());
+
+        // the end date: closed, told once, nothing more raised
+        Carbon::setTestNow('2027-03-14 08:00:00');
+        $this->artisan('digi:autopay-raise')->assertSuccessful();
+        $gold->refresh();
+        $this->assertSame(DigiAutopay::STATUS_CANCELLED, $gold->status);
+        $this->assertSame('Plan period completed', $gold->ended_reason);
+        $this->assertFalse(DigiAutopayCharge::where('digi_autopay_id', $gold->id)->whereDate('raised_on', '2027-03-14')->exists());
+        $this->assertSame(1, \Illuminate\Support\Facades\DB::table('notifications')->where('data', 'like', '%AutoPay completed%')->count());
+
+        // a plan from before this rule (no end date) runs on
+        $old = DigiAutopay::create(['member_id' => $this->member->id, 'metal' => 'gold', 'amount' => 100, 'status' => DigiAutopay::STATUS_ACTIVE,
+            'razorpay_customer_id' => 'cust_1', 'razorpay_token_id' => 'token_old']);
+        $this->tokens = [['id' => 'token_old', 'method' => 'upi', 'max_amount' => 10000, 'recurring_details' => ['status' => 'confirmed']]];
+        Carbon::setTestNow('2027-03-15 08:00:00');
+        $this->artisan('digi:autopay-raise')->assertSuccessful();
+        $this->assertSame(DigiAutopay::STATUS_ACTIVE, $old->fresh()->status);
+        $this->assertTrue(DigiAutopayCharge::where('digi_autopay_id', $old->id)->exists());
+        Carbon::setTestNow();
+    }
+
     protected function webhook(array $payload)
     {
         $raw = json_encode($payload);
