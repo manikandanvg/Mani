@@ -29,6 +29,19 @@ class DigiAutopayController extends Controller
     {
         $member = $this->member($request);
 
+        // A plan still waiting for the bank is checked with Razorpay as the screen opens (board
+        // 2026-12-04), so the app shows the real state even when a webhook went missing.
+        DigiAutopay::where('member_id', $member->id)
+            ->whereIn('status', [DigiAutopay::STATUS_CREATED, DigiAutopay::STATUS_PENDING])
+            ->where('created_at', '>', now()->subDays(7))->latest('id')->limit(3)->get()
+            ->each(function (DigiAutopay $a) {
+                try {
+                    $this->autopay->sync($a);
+                } catch (\Throwable) {
+                    // the list is still shown; the daily job tries again
+                }
+            });
+
         return response()->json([
             'limits' => ['min' => DigiAutopayService::MIN_AMOUNT, 'max' => DigiAutopayService::MAX_AMOUNT],
             'data' => DigiAutopay::where('member_id', $member->id)->where('status', '<>', DigiAutopay::STATUS_CREATED)
