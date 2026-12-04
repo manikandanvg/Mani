@@ -87,7 +87,9 @@ class DigiAutopayResource extends BaseResource
                     ->description(fn (DigiAutopay $r) => $r->ended_reason),
                 Tables\Columns\TextColumn::make('last_raised_on')->label('Last debit raised')->date('d M Y')->placeholder('—')->sortable(),
                 Tables\Columns\TextColumn::make('debits')->label('Debits')
-                    ->state(fn (DigiAutopay $r) => $r->charges->where('status', DigiAutopayCharge::STATUS_CAPTURED)->count() . ' received · '
+                    // a plan the saver never approved has no debit at all — its unpaid first order is not "on the way"
+                    ->state(fn (DigiAutopay $r) => $r->status === DigiAutopay::STATUS_CREATED ? 'Approval not completed'
+                        : $r->charges->where('status', DigiAutopayCharge::STATUS_CAPTURED)->count() . ' received · '
                         . $r->charges->where('status', DigiAutopayCharge::STATUS_RAISED)->count() . ' on the way · '
                         . $r->charges->where('status', DigiAutopayCharge::STATUS_FAILED)->count() . ' failed'),
                 Tables\Columns\TextColumn::make('invested')->label('Received')->alignEnd()
