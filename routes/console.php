@@ -57,6 +57,12 @@ Schedule::command('digi:autopay-raise')->dailyAt('08:00')->withoutOverlapping();
 // and once more the next day, never at night.
 Schedule::command('digi:autopay-remind')->everyTenMinutes()->withoutOverlapping();
 
+// Birthday greetings and "your next TBP stage is near" (80 % or more done) — board 2026-12-04.
+Schedule::command('notify:birthdays')->dailyAt('08:30')->withoutOverlapping();
+Schedule::command('notify:tbp-near')->dailyAt('10:00')->withoutOverlapping();
+// "EP fall down": 90 % or more of today's earning potential used — looked at through the day.
+Schedule::command('notify:ep-near')->everyThirtyMinutes()->between('8:00', '21:00')->withoutOverlapping();
+
 // Maturity + Gold Saving instalment reminders (board 2026-12-02). Each is sent once.
 Schedule::command('notify:contract-reminders')->dailyAt('09:30')->withoutOverlapping();
 

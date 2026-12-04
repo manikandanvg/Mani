@@ -477,7 +477,10 @@ class NetworkService
      * "arrange ₹X more to reach District Admin". Uses the exact same maths as
      * the promotion engine so the coaching never disagrees with the promotion.
      *
-     * @return ?array{current: string, next: string, needed_bv: float, requirements: string[]}
+     * `required_bv` / `progress_pct` (board 2026-12-04): how much the next stage asks in all and
+     * how far the member is — the "next stage is near" reminder reads them.
+     *
+     * @return ?array{current: string, next: string, next_depth: int, needed_bv: float, required_bv: float, progress_pct: int, requirements: string[]}
      */
     public function nextStage(Member $member): ?array
     {
@@ -508,8 +511,10 @@ class NetworkService
 
         $requirements = [];
         $neededBv = 0.0;
+        $requiredBv = 0.0;
 
         if ($depth === 0) {
+            $requiredBv = 2 * $cfg['entry'];   // own business + one direct at the entry BV
             // Entry gate: own ₹entry BV + one direct who also holds ₹entry BV.
             $ownGap = max(0.0, $cfg['entry'] - $self);
             if ($ownGap > 0) {
@@ -532,6 +537,7 @@ class NetworkService
                 ->sortDesc()->values();
 
             foreach ($template as $i => $req) {
+                $requiredBv += $req;
                 $legVal = $legs[$i] ?? 0.0;
                 if ($legVal < $req) {
                     $gap = $req - $legVal;
@@ -545,7 +551,10 @@ class NetworkService
         return [
             'current' => \App\Support\Translatable::pick($current?->name) ?: 'Distributor',
             'next' => \App\Support\Translatable::pick($next->name) ?: ('Stage ' . ($depth + 1)),
+            'next_depth' => $depth + 1,
             'needed_bv' => round($neededBv, 2),
+            'required_bv' => round($requiredBv, 2),
+            'progress_pct' => $requiredBv > 0 ? (int) max(0, min(100, floor(($requiredBv - $neededBv) / $requiredBv * 100))) : 0,
             'requirements' => $requirements,
         ];
     }

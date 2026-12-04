@@ -48,6 +48,8 @@ class CronTick extends Command
         foreach ([
             ['memo:send', []],                                                   // memos waiting to go out
             ['notify:contract-reminders', []],                                   // maturity + Gold Saving instalments
+            ['notify:birthdays', []],                                            // today's birthdays (once a year each)
+            ['notify:tbp-near', []],                                             // next TBP stage 80 % or more done
             ['digi:autopay-remind', []],                                         // AutoPay approvals not completed
             ['digi:autopay-raise', []],                                          // today's Daily AutoPay debits
             ['attendance:auto-close', ['--date' => now()->subDay()->toDateString()]],   // yesterday's open check-ins
@@ -62,7 +64,6 @@ class CronTick extends Command
         }
         \Illuminate\Support\Facades\Cache::forever('cron:last-run', now()->toIso8601String());
 
-        $this->birthdayGreetings();
         $this->call('notify:meeting-reminders');   // fallback sweep for hosts with daily-only cron
 
         if (now()->day === 1) {
@@ -85,25 +86,7 @@ class CronTick extends Command
     // Gold Saving instalment reminders moved to notify:contract-reminders (2026-12-04) so both
     // the every-minute scheduler and this daily tick send them, once each.
 
-    /** Birthday greetings — a jeweller never forgets a birthday (board 2026-08-11). */
-    protected function birthdayGreetings(): void
-    {
-        $sent = 0;
-        \App\Models\Member::where('status', 'active')
-            ->whereNotNull('dob')
-            ->whereMonth('dob', now()->month)
-            ->whereDay('dob', now()->day)
-            ->chunkById(200, function ($members) use (&$sent) {
-                foreach ($members as $member) {
-                    \App\Services\Push\Notifier::to($member, 'news',
-                        'Happy birthday, ' . ($member->name ?: 'from Lord Jeweller') . '! 🎉',
-                        'The whole Lord Jeweller family wishes you a golden year ahead. Visit your branch for a special birthday welcome.',
-                    );
-                    $sent++;
-                }
-            });
-        $this->line("  birthday greetings: {$sent}");
-    }
+    // Birthday greetings moved to notify:birthdays (2026-12-04): on the scheduler, once a year each.
 
     /** Monthly cutoff notice (board 2026-08-11): tell earners their month has been processed. */
     protected function monthlyCutoffNotices(): void
