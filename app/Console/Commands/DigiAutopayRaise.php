@@ -19,6 +19,7 @@ class DigiAutopayRaise extends Command
     public function handle(DigiAutopayService $autopay): int
     {
         $r = $autopay->raiseDue();
+        \Illuminate\Support\Facades\Cache::forever('digi-autopay:last-run', ['at' => now()->toIso8601String()] + $r);
         $this->info("AutoPay debits raised: {$r['raised']} · could not be raised: {$r['failed']}");
 
         return self::SUCCESS;

@@ -43,7 +43,23 @@ class CronTick extends Command
             $this->warn('rates:fetch failed: ' . $e->getMessage());
         }
 
-        $this->rdRenewalReminders();
+        // Board 2026-12-02/03: the jobs added to the every-minute scheduler run here too, so a
+        // server on this once-a-day cron misses none of them. Each is safe to run again.
+        foreach ([
+            ['notify:contract-reminders', []],                                   // maturity + Gold Saving instalments
+            ['digi:autopay-raise', []],                                          // today's Daily AutoPay debits
+            ['attendance:auto-close', ['--date' => now()->subDay()->toDateString()]],   // yesterday's open check-ins
+            ['branches:geocode', ['--limit' => 300]],                            // store-locator pins from pincodes
+            ['testimonials:import-play-reviews', []],                            // Play Store reviews
+        ] as [$command, $arguments]) {
+            try {
+                $this->call($command, $arguments);
+            } catch (\Throwable $e) {
+                $this->warn($command . ' failed: ' . $e->getMessage());
+            }
+        }
+        \Illuminate\Support\Facades\Cache::forever('cron:last-run', now()->toIso8601String());
+
         $this->birthdayGreetings();
         $this->call('notify:meeting-reminders');   // fallback sweep for hosts with daily-only cron
 
@@ -64,53 +80,8 @@ class CronTick extends Command
         return self::SUCCESS;
     }
 
-    /**
-     * RD renewal reminder, 10 days ahead (board 2026-08-11). The contract chart puts
-     * renewals on the 10th of each month; the next unpaid month = dues covered + 2
-     * (month 1 was the joining payment). Runs daily, fires only on the exact
-     * 10-days-before date, so each due is reminded exactly once.
-     */
-    protected function rdRenewalReminders(): void
-    {
-        $sent = 0;
-        \App\Models\Bond::with('plan', 'member')
-            ->where('status', 'active')
-            ->whereHas('plan', fn ($q) => $q->where('type', 'rd'))
-            ->chunkById(200, function ($bonds) use (&$sent) {
-                foreach ($bonds as $bond) {
-                    $validity = (int) ($bond->plan->validity_months ?: 11);
-                    $covered = \App\Services\RdCollectionService::duesCovered($bond);
-                    $nextMonthNo = $covered + 2;               // month 1 = joining
-                    if ($nextMonthNo > $validity || ! $bond->bond_date) {
-                        continue;                              // fully paid or no anchor
-                    }
-                    $dueDate = $bond->bond_date->copy()
-                        ->addMonthsNoOverflow($nextMonthNo - 1)->startOfMonth()->day(10);
-
-                    if (now()->addDays(10)->isSameDay($dueDate)) {
-                        \App\Services\Push\Notifier::to($bond->member, 'rd',
-                            'Gold Saving renewal due on ' . $dueDate->format('d M Y'),
-                            'Your ' . ($bond->plan->code ?? 'savings') . ' instalment (due #' . $nextMonthNo
-                                . ') is due in 10 days. Pay at your branch or via auto-debit to keep your gold growing.',
-                            route: '/contracts/' . $bond->id,
-                        );
-                        $sent++;
-                    }
-
-                    // Missed-instalment follow-up, exactly 3 days past the due date.
-                    if (now()->subDays(3)->isSameDay($dueDate)) {
-                        \App\Services\Push\Notifier::to($bond->member, 'rd',
-                            'Gold Saving instalment missed — due was ' . $dueDate->format('d M Y'),
-                            'We haven\'t received due #' . ($nextMonthNo - 1) . ' of your '
-                                . ($bond->plan->code ?? 'savings scheme') . '. Pay at your branch to keep your benefits on track.',
-                            route: '/contracts/' . $bond->id,
-                        );
-                        $sent++;
-                    }
-                }
-            });
-        $this->line("  Gold Saving reminders sent: {$sent}");
-    }
+    // Gold Saving instalment reminders moved to notify:contract-reminders (2026-12-04) so both
+    // the every-minute scheduler and this daily tick send them, once each.
 
     /** Birthday greetings — a jeweller never forgets a birthday (board 2026-08-11). */
     protected function birthdayGreetings(): void

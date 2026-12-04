@@ -144,4 +144,44 @@ class DigiAutopayTest extends TestCase
         Sanctum::actingAs($other, ['*']);
         $this->postJson("/api/v1/digimarket/autopay/{$id}/cancel")->assertNotFound();
     }
+
+    /** Board 2026-12-04: Head Office sees the plans and whether the server's timer runs. */
+    public function test_admin_page_lists_plans_and_tells_whether_the_timer_runs(): void
+    {
+        Sanctum::actingAs($this->member, ['*']);
+        $id = $this->postJson('/api/v1/digimarket/autopay', ['metal' => 'gold', 'amount' => 500])->json('autopay.id');
+        $this->webhook(['event' => 'token.confirmed', 'payload' => ['token' => ['entity' => ['id' => 'token_1', 'customer_id' => 'cust_1']]]]);
+
+        $page = \App\Filament\Resources\DigiAutopayResource\Pages\ListDigiAutopays::class;
+        \Illuminate\Support\Facades\Cache::forget('scheduler:last-run');
+        \Illuminate\Support\Facades\Cache::forget('cron:last-run');
+        $this->assertFalse($page::timer()['ok']);
+        $this->assertStringContainsString('NOT running', $page::timer()['label']);
+
+        // the every-minute scheduler stamps its heartbeat
+        \Illuminate\Support\Facades\Cache::forever('scheduler:last-run', now()->toIso8601String());
+        $this->assertTrue($page::timer()['ok']);
+        // …and a stale one is not mistaken for a running timer
+        \Illuminate\Support\Facades\Cache::forever('scheduler:last-run', now()->subHours(3)->toIso8601String());
+        $this->assertFalse($page::timer()['ok']);
+        // the once-a-day cron counts too
+        \Illuminate\Support\Facades\Cache::forever('cron:last-run', now()->subHours(5)->toIso8601String());
+        $this->assertTrue($page::timer()['ok']);
+
+        // the job remembers what it did
+        Carbon::setTestNow(now()->addDay());
+        $before = DigiAutopayCharge::count();
+        $this->artisan('digi:autopay-raise')->assertSuccessful();
+        $this->assertSame($before + 1, DigiAutopayCharge::count());
+        $this->assertSame(1, \Illuminate\Support\Facades\Cache::get('digi-autopay:last-run')['raised']);
+        Carbon::setTestNow();
+
+        $this->actingAs(\App\Models\User::forceCreate(['name' => 'Admin', 'email' => 'hq@example.test', 'password' => bcrypt('x'), 'status' => 'active']));
+        $plan = DigiAutopay::findOrFail($id);
+        \Livewire\Livewire::test($page)->assertOk()
+            ->assertCanSeeTableRecords([$plan])
+            ->assertTableActionVisible('cancel', $plan)
+            ->callTableAction('cancel', $plan);
+        $this->assertSame(DigiAutopay::STATUS_CANCELLED, $plan->fresh()->status);
+    }
 }

@@ -5,9 +5,7 @@ namespace App\Console\Commands;
 use App\Models\Bond;
 use App\Models\MemberContract;
 use App\Services\Push\Notifier;
-use App\Services\Rd\GoldSavingRules;
 use App\Services\RdCollectionService;
-use App\Support\Money;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
@@ -16,7 +14,7 @@ use Illuminate\Support\Facades\DB;
  * Board 2026-12-02 — reminders the system already has the dates for:
  *
  *   · a contract that matures in 7 days / tomorrow;
- *   · a Gold Saving instalment that falls due in 3 days / today.
+ *   · a Gold Saving instalment (due on the 10th): 10 days ahead, on the day, 3 days after a miss.
  *
  * Push + inbox to the distributor. Each reminder is sent once (reminder_log).
  *
@@ -30,8 +28,6 @@ class NotifyContractReminders extends Command
     protected $description = 'Remind distributors of contracts about to mature and Gold Saving instalments falling due';
 
     public const MATURITY_DAYS = [7, 1];
-
-    public const DUE_DAYS = [3, 0];
 
     public function handle(): int
     {
@@ -60,39 +56,46 @@ class NotifyContractReminders extends Command
                 });
         }
 
-        // Gold Saving: instalment n falls n − 1 months after the bond date.
-        foreach (self::DUE_DAYS as $days) {
+        // Gold Saving instalments. The contract chart puts renewals on the 10TH of each month
+        // (board 2026-08-11); the next unpaid month = dues covered + 2 (month 1 was the joining
+        // payment). Told 10 days ahead, on the day, and 3 days after a missed one. These used to
+        // live in cron:run only, so a server on the every-minute scheduler never sent them.
+        foreach ([10 => 'ahead', 0 => 'today', -3 => 'missed'] as $days => $kind) {
             $target = $today->copy()->addDays($days);
+            if ($target->day !== 10) {
+                continue;   // a due date is always a 10th: nothing to look up on other days
+            }
             Bond::query()->where('status', 'active')
-                ->whereHas('plan', fn ($q) => $q->where('validity_months', '>', 0))
-                ->where(fn ($q) => $target->isSameDay($target->copy()->endOfMonth())
-                    ? $q->whereDay('bond_date', '>=', $target->day)      // 31st-of-the-month bonds fall on a shorter month's last day
-                    : $q->whereDay('bond_date', $target->day))
-                ->whereDate('bond_date', '<', $target->toDateString())
+                ->whereHas('plan', fn ($q) => $q->where('type', 'rd'))
                 ->with(['member', 'plan'])
-                ->chunkById(300, function ($bonds) use ($days, $target, $dry, &$sent) {
+                ->chunkById(300, function ($bonds) use ($days, $kind, $target, $dry, &$sent) {
                     foreach ($bonds as $bond) {
-                        if (! $bond->member || ! $bond->plan || GoldSavingRules::variant($bond->plan) === null) {
+                        if (! $bond->member || ! $bond->plan || ! $bond->bond_date) {
                             continue;
                         }
-                        $next = RdCollectionService::nextDueNumber($bond);
-                        if ($next > (int) $bond->plan->validity_months) {
+                        $validity = (int) ($bond->plan->validity_months ?: 11);
+                        $next = RdCollectionService::duesCovered($bond) + 2;
+                        if ($next > $validity) {
                             continue;   // every instalment is paid
                         }
-                        $dueOn = Carbon::parse($bond->bond_date)->addMonthsNoOverflow($next - 1);
-                        if (! $dueOn->isSameDay($target) || ! $this->once("gs-due:{$bond->id}:{$next}:{$days}", $bond->member_id, $dry)) {
+                        $dueOn = Carbon::parse($bond->bond_date)->addMonthsNoOverflow($next - 1)->startOfMonth()->day(10);
+                        if (! $dueOn->isSameDay($target) || ! $this->once("gs-due:{$bond->id}:{$next}:{$kind}", $bond->member_id, $dry)) {
                             continue;
                         }
                         $sent['instalment']++;
-                        if (! $dry) {
-                            $amount = (float) $bond->value;
-                            Notifier::to($bond->member, 'rd',
-                                $days === 0 ? 'Gold Saving instalment due today' : 'Gold Saving instalment due in ' . $days . ' days',
-                                'Instalment ' . $next . ' of ' . (int) $bond->plan->validity_months . ' on ' . ($bond->invoice_no ?: 'your Gold Saving')
-                                    . ($amount > 0 ? ' (₹' . Money::group($amount) . ')' : '') . ' is due on ' . $dueOn->format('d M Y')
-                                    . '. Pay it at your branch.',
-                                route: '/business/bonds');
+                        if ($dry) {
+                            continue;
                         }
+                        $code = $bond->plan->code ?? 'Gold Saving';
+                        [$title, $body] = match ($kind) {
+                            'ahead' => ['Gold Saving renewal due on ' . $dueOn->format('d M Y'),
+                                'Your ' . $code . ' instalment (due #' . $next . ') is due in 10 days. Pay at your branch to keep your gold growing.'],
+                            'today' => ['Gold Saving instalment due today',
+                                'Instalment ' . $next . ' of ' . $validity . ' of your ' . $code . ' is due today. Pay it at your branch.'],
+                            default => ['Gold Saving instalment missed — due was ' . $dueOn->format('d M Y'),
+                                'We haven\'t received due #' . $next . ' of your ' . $code . '. Pay at your branch to keep your benefits on track.'],
+                        };
+                        Notifier::to($bond->member, 'rd', $title, $body, route: '/business/bonds');
                     }
                 });
         }

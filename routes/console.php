@@ -8,6 +8,11 @@ Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
 
+// Heartbeat (board 2026-12-04): proof that the server's cron really calls `schedule:run` every
+// minute. Shown on admin → L-BOX → Daily AutoPay; a stale time means the timed jobs are not running.
+Schedule::call(fn () => \Illuminate\Support\Facades\Cache::forever('scheduler:last-run', now()->toIso8601String()))
+    ->everyMinute()->name('scheduler-heartbeat');
+
 // Nightly MLM engine (replaces the legacy URL/CLI cron chain; not web-reachable).
 Schedule::command('engine:run --only=recompute')->dailyAt('02:00')->withoutOverlapping();
 // Monthly cut-off (board 2026-10-31, legacy Ascript parity): the bond's stored GAP level
