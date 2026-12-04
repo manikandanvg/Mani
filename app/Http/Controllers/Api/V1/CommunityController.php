@@ -275,6 +275,8 @@ class CommunityController extends Controller
      * current stage was reached (newest first). No business value is sent. Open to members and
      * customers alike — a showcase, like the champions list.
      */
+    public const PROMOTED_LIMIT = 50;
+
     public function promotions(Request $request): JsonResponse
     {
         $period = in_array($request->query('period'), ['recent', 'month', 'all'], true) ? $request->query('period') : 'recent';
@@ -295,10 +297,19 @@ class CommunityController extends Controller
             ->whereHas('member', fn ($q) => $q->where('status', 'active'))
             ->with(['member', 'fromRank', 'toRank'])
             ->orderByDesc('changed_at')->orderByDesc('id')
-            ->limit($period === 'all' ? 200 : 60)
+            ->limit($period === 'all' ? 200 : 3000)
             ->get()
             // one card a distributor: their latest promotion of the period
             ->unique('member_id')->values();
+
+        // Board 2026-12-04: the home lists ("recent", "month") run by HIERARCHY — the highest
+        // stage first, down to the lowest, the newest first within a stage — and show 50.
+        // ("all", the board's Promotion tab, stays by date.)
+        if ($period !== 'all') {
+            $rows = $rows->sort(fn (\App\Models\RankChange $a, \App\Models\RankChange $b) => [(int) ($b->toRank?->depth ?? 0), $b->changed_at?->timestamp ?? 0, $b->id]
+                <=> [(int) ($a->toRank?->depth ?? 0), $a->changed_at?->timestamp ?? 0, $a->id])
+                ->take(self::PROMOTED_LIMIT)->values();
+        }
 
         $label = fn (?\App\Models\Rank $r) => $r ? (Translatable::pick($r->name) ?: $r->code) : null;
 

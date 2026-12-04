@@ -316,6 +316,27 @@ class Board20261202Test extends TestCase
         // "all" = holders of a stage, by the date the stage still held was reached
         $all = $this->getJson('/api/v1/community/promotions?period=all')->assertOk()->json('data');
         $this->assertSame(now()->subDays(3)->toDateString(), $all[0]['achieved_on']);
+
+        // Board 2026-12-04: the home lists run by hierarchy — the highest stage first, the newest
+        // first within a stage — and show 50.
+        $zonal = Rank::where('code', 'ZONAL_DIRECTOR')->value('id');
+        $make = fn (string $code, int $toRank, int $daysAgo) => \App\Models\RankChange::create([
+            'member_id' => Member::forceCreate(['member_code' => $code, 'name' => $code, 'phone' => '9' . str_pad((string) crc32($code), 9, '0', STR_PAD_LEFT),
+                'branch_id' => $this->branch->id, 'joined_on' => '2026-01-01', 'placement' => 'level', 'status' => 'active', 'rank_id' => $toRank])->id,
+            'from_rank_id' => $taluk, 'to_rank_id' => $toRank, 'direction' => 'up', 'changed_at' => now()->subDays($daysAgo), 'source' => 'billing']);
+        $make('TALUK-NEW', $taluk, 1);      // the newest promotion, but the lowest stage
+        $make('ZONAL-OLD', $zonal, 20);     // the oldest, but the highest stage
+        $make('DIST-NEW', $district, 2);
+
+        $recent = collect($this->getJson('/api/v1/community/promotions?period=recent')->assertOk()->json('data'));
+        $this->assertSame(['ZONAL-OLD', 'DIST-NEW', 'LJT01', 'TALUK-NEW'], $recent->pluck('member_code')->all());
+
+        foreach (range(1, 60) as $i) {
+            $make('TK' . $i, $taluk, 5);
+        }
+        $recent = collect($this->getJson('/api/v1/community/promotions?period=recent')->assertOk()->json('data'));
+        $this->assertCount(50, $recent);
+        $this->assertSame('ZONAL-OLD', $recent[0]['member_code']);   // the top of the hierarchy is never pushed out by numbers
     }
 
     public function test_attendance_is_open_ten_to_seven_and_closes_open_check_ins_as_improper(): void
