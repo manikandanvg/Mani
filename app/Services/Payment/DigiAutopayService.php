@@ -147,6 +147,7 @@ class DigiAutopayService
         if (($payment['status'] ?? null) === 'captured') {
             $this->captured($payment);
         }
+        $this->sync($autopay->fresh());
 
         return $autopay->fresh();
     }
@@ -174,6 +175,7 @@ class DigiAutopayService
     {
         $today ??= Carbon::today();
         $raised = $failed = 0;
+        $this->syncOpen();
 
         DigiAutopay::where('status', DigiAutopay::STATUS_ACTIVE)->whereNotNull('razorpay_token_id')
             ->where(fn ($q) => $q->whereNull('last_raised_on')->orWhereDate('last_raised_on', '<', $today->toDateString()))
@@ -233,6 +235,83 @@ class DigiAutopayService
         $charge->update(['razorpay_payment_id' => $payment['razorpay_payment_id']]);
 
         return true;
+    }
+
+    /**
+     * Ask Razorpay for the truth (board 2026-12-04). The webhooks are the fast path, but a plan
+     * must never hang on one that did not arrive: this reads the mandate's state and the state
+     * of every debit still "on the way", and applies them exactly as the webhooks would.
+     * Safe to call any number of times.
+     *
+     * @return array{mandate: ?string, settled: int}
+     */
+    public function sync(DigiAutopay $autopay): array
+    {
+        $mandate = null;
+        $settled = 0;
+
+        if ($autopay->razorpay_customer_id && ! in_array($autopay->status, [DigiAutopay::STATUS_CANCELLED, DigiAutopay::STATUS_REJECTED], true)) {
+            $tokens = (array) ($this->call('get', '/customers/' . $autopay->razorpay_customer_id . '/tokens')['items'] ?? []);
+            // the plan's own mandate; before the app told us its id, the customer's UPI mandate of that ceiling
+            $token = collect($tokens)->first(fn ($t) => $autopay->razorpay_token_id
+                ? ($t['id'] ?? null) === $autopay->razorpay_token_id
+                : ($t['method'] ?? null) === 'upi' && (int) ($t['max_amount'] ?? 0) === (int) round((float) $autopay->amount * 100));
+            if ($token) {
+                $mandate = (string) ($token['recurring_details']['status'] ?? $token['status'] ?? '');
+                $event = match ($mandate) {
+                    'confirmed' => in_array($autopay->status, [DigiAutopay::STATUS_ACTIVE], true) ? null : 'token.confirmed',
+                    'paused' => $autopay->status === DigiAutopay::STATUS_PAUSED ? null : 'token.paused',
+                    'rejected' => 'token.rejected',
+                    'cancelled' => 'token.cancelled',
+                    default => null,   // initiated / cancellation_initiated: nothing final yet
+                };
+                if ($event) {
+                    if (blank($autopay->razorpay_token_id)) {
+                        $autopay->update(['razorpay_token_id' => $token['id']]);
+                    }
+                    $this->tokenEvent($event, ['id' => $token['id'], 'customer_id' => $autopay->razorpay_customer_id]);
+                }
+            }
+        }
+
+        foreach (DigiAutopayCharge::where('digi_autopay_id', $autopay->id)->where('status', DigiAutopayCharge::STATUS_RAISED)->get() as $charge) {
+            $payment = $charge->razorpay_payment_id
+                ? $this->call('get', '/payments/' . $charge->razorpay_payment_id)
+                : collect((array) ($this->call('get', '/orders/' . $charge->razorpay_order_id . '/payments')['items'] ?? []))
+                    ->sortByDesc(fn ($p) => ($p['status'] ?? '') === 'captured' ? 1 : 0)->first();
+            if (! is_array($payment) || empty($payment['id'])) {
+                continue;
+            }
+            $payment['order_id'] = $payment['order_id'] ?? $charge->razorpay_order_id;
+            if (($payment['status'] ?? null) === 'captured') {
+                $this->captured($payment);
+                $settled++;
+            } elseif (($payment['status'] ?? null) === 'failed') {
+                $this->failed($payment);
+                $settled++;
+            }
+        }
+
+        return ['mandate' => $mandate, 'settled' => $settled];
+    }
+
+    /** Bring every plan that is not finished up to date (the daily job; also "Check with Razorpay"). */
+    public function syncOpen(int $limit = 500): int
+    {
+        $n = 0;
+        DigiAutopay::whereNotIn('status', [DigiAutopay::STATUS_CANCELLED, DigiAutopay::STATUS_REJECTED])
+            ->where(fn ($q) => $q->where('status', '<>', DigiAutopay::STATUS_CREATED)->orWhere('created_at', '>', now()->subDays(2)))
+            ->orderBy('id')->limit($limit)->get()
+            ->each(function (DigiAutopay $a) use (&$n) {
+                try {
+                    $this->sync($a);
+                    $n++;
+                } catch (\Throwable $e) {
+                    Log::warning('AutoPay sync failed for plan ' . $a->id . ': ' . $e->getMessage());
+                }
+            });
+
+        return $n;
     }
 
     /** Is this gateway order one of ours? (webhook routing) */

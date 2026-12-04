@@ -43,7 +43,56 @@ class DigiAutopayTest extends TestCase
             'api.razorpay.com/v1/payments/create/recurring' => Http::response(['razorpay_payment_id' => 'pay_daily']),
             'api.razorpay.com/v1/payments/*' => Http::response(['id' => 'pay_auth', 'order_id' => 'order_1', 'status' => 'authorized', 'token_id' => 'token_1']),
             'api.razorpay.com/v1/customers/*/tokens/*/cancel' => Http::response(['status' => 'cancellation_initiated']),
+            // what Razorpay answers when asked directly (the check that does not wait for a webhook)
+            'api.razorpay.com/v1/customers/*/tokens' => fn () => Http::response(['items' => $this->tokens]),
+            'api.razorpay.com/v1/orders/*/payments' => fn () => Http::response(['items' => $this->orderPayments]),
         ]);
+    }
+
+    /** Mandates Razorpay reports for the customer, and payments it reports for an order. */
+    protected array $tokens = [];
+
+    protected array $orderPayments = [];
+
+    /** The case seen on live on 2026-12-03: mandate confirmed and ₹ captured at Razorpay, no webhook reached us. */
+    public function test_a_plan_whose_webhooks_never_arrived_is_brought_up_to_date_by_asking_razorpay(): void
+    {
+        Sanctum::actingAs($this->member, ['*']);
+        $id = $this->postJson('/api/v1/digimarket/autopay', ['metal' => 'gold', 'amount' => 500])->json('autopay.id');
+        $plan = DigiAutopay::findOrFail($id);
+        $this->assertSame(DigiAutopay::STATUS_CREATED, $plan->status);
+        $this->assertNull($plan->razorpay_token_id);
+
+        // Razorpay knows the mandate is confirmed and the first payment captured
+        $this->tokens = [
+            ['id' => 'token_other', 'method' => 'card', 'max_amount' => 50000],
+            ['id' => 'token_live', 'method' => 'upi', 'max_amount' => 50000, 'recurring_details' => ['status' => 'confirmed']],
+        ];
+        $this->orderPayments = [['id' => 'pay_first', 'status' => 'captured', 'amount' => 50000, 'token_id' => 'token_live']];
+
+        $res = app(\App\Services\Payment\DigiAutopayService::class)->sync($plan);
+        $this->assertSame('confirmed', $res['mandate']);
+        $this->assertSame(1, $res['settled']);
+
+        $plan->refresh();
+        $this->assertSame(DigiAutopay::STATUS_ACTIVE, $plan->status);
+        $this->assertSame('token_live', $plan->razorpay_token_id);
+        $this->assertNotNull($plan->activated_at);
+        $this->assertSame(DigiAutopayCharge::STATUS_CAPTURED, $plan->charges()->first()->status);
+        $this->assertEquals(0.05, (float) MemberWallet::find($this->member->id)->digi_gold_grams);
+
+        // asking again changes nothing and credits nothing more
+        app(\App\Services\Payment\DigiAutopayService::class)->sync($plan);
+        $this->assertEquals(0.05, (float) MemberWallet::find($this->member->id)->digi_gold_grams);
+        $this->assertSame(1, DigiGoldPurchase::count());
+
+        // the customer cancels in their UPI app and that webhook is missed too: the daily job notices
+        $this->tokens = [['id' => 'token_live', 'method' => 'upi', 'max_amount' => 50000, 'recurring_details' => ['status' => 'cancelled']]];
+        Carbon::setTestNow(now()->addDay());
+        $this->artisan('digi:autopay-raise')->assertSuccessful();
+        $this->assertSame(DigiAutopay::STATUS_CANCELLED, $plan->fresh()->status);
+        $this->assertSame(1, DigiAutopayCharge::count());   // and no debit was raised on a cancelled mandate
+        Carbon::setTestNow();
     }
 
     protected function webhook(array $payload)

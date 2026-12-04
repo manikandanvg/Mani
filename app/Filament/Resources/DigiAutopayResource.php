@@ -103,6 +103,15 @@ class DigiAutopayResource extends BaseResource
             ])
             ->actions([
                 Tables\Actions\ViewAction::make()->modalWidth('3xl'),
+                Tables\Actions\Action::make('sync')->label('Check with Razorpay')->icon('heroicon-o-arrow-path')->color('gray')
+                    ->visible(fn (DigiAutopay $r) => ! in_array($r->status, [DigiAutopay::STATUS_CANCELLED, DigiAutopay::STATUS_REJECTED], true))
+                    ->action(function (DigiAutopay $r) {
+                        $res = app(DigiAutopayService::class)->sync($r);
+                        Notification::make()->success()
+                            ->title('Razorpay says: mandate ' . ($res['mandate'] ?: 'not found'))
+                            ->body($res['settled'] . ' debit(s) brought up to date. Plan is now: ' . (static::STATUS[$r->fresh()->status] ?? $r->fresh()->status) . '.')
+                            ->send();
+                    }),
                 Tables\Actions\Action::make('cancel')->label('Cancel plan')->icon('heroicon-o-x-circle')->color('danger')
                     ->requiresConfirmation()
                     ->modalDescription('The mandate is cancelled at the bank and no further amount is debited. Metal already bought stays with the distributor.')

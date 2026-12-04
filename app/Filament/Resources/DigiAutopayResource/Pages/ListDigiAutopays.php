@@ -56,6 +56,12 @@ class ListDigiAutopays extends ListRecords
                 })
                 ->modalSubmitAction(false)->modalCancelActionLabel('Close'),
 
+            Actions\Action::make('syncAll')->label('Check all with Razorpay')->icon('heroicon-o-arrow-path')->color('gray')
+                ->action(function () {
+                    $n = app(DigiAutopayService::class)->syncOpen();
+                    Notification::make()->success()->title($n . ' plan(s) checked with Razorpay')->send();
+                }),
+
             Actions\Action::make('raiseNow')->label('Raise today\'s debits now')->icon('heroicon-o-play')->color('warning')
                 ->requiresConfirmation()
                 ->modalDescription('Raises today\'s debit for every active plan that does not have one yet. The bank debits about a day later. Running it twice the same day raises nothing new.')
