@@ -65,7 +65,7 @@ class PlayReviewImportTest extends TestCase
         $file = UploadedFile::fake()->createWithContent('reviews_com.app.lordicl_202611.csv', $this->csv());
 
         Livewire::test(ListTestimonials::class)
-            ->callAction('importCsv', data: ['file' => $file, 'min_rating' => 4, 'publish' => false])
+            ->callAction('importCsv', data: ['file' => [$file], 'min_rating' => 4, 'publish' => false])
             ->assertHasNoActionErrors();
 
         // 5★ with text and 4★ with only a title come in; 2★ and the empty 5★ are left out
@@ -79,7 +79,7 @@ class PlayReviewImportTest extends TestCase
         // published by Head Office, then the same file again: nothing doubles, nothing is unpublished
         $first->update(['is_published' => true]);
         Livewire::test(ListTestimonials::class)
-            ->callAction('importCsv', data: ['file' => UploadedFile::fake()->createWithContent('again.csv', $this->csv()), 'min_rating' => 4, 'publish' => false]);
+            ->callAction('importCsv', data: ['file' => [UploadedFile::fake()->createWithContent('again.csv', $this->csv()), UploadedFile::fake()->createWithContent('again2.csv', $this->csv())], 'min_rating' => 4, 'publish' => false]);
         $this->assertSame(2, Testimonial::where('source', 'google_play')->count());
         $this->assertTrue($first->fresh()->is_published);
     }

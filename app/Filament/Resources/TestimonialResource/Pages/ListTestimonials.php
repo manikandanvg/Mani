@@ -134,14 +134,17 @@ class ListTestimonials extends ListRecords
             Actions\Action::make('importCsv')->label('Import Play Console file')->icon('heroicon-o-document-arrow-up')->color('gray')
                 ->modalHeading('Import Play Console file')->modalWidth('md')->modalSubmitActionLabel('Import')
                 ->form(fn () => array_merge([
-                    Forms\Components\FileUpload::make('file')->label('Reviews file (.csv) from Play Console')
-                        ->storeFiles(false)->required()->maxSize(20480)
+                    // several months at once (board 2026-12-04): one file per month from Play Console
+                    Forms\Components\FileUpload::make('file')->label('Reviews files (.csv) from Play Console')
+                        ->multiple()->maxFiles(36)->storeFiles(false)->required()->maxSize(20480)
                         ->acceptedFileTypes(['text/csv', 'text/plain', 'application/vnd.ms-excel', 'application/octet-stream', 'application/csv']),
                 ], $this->importOptions()))
                 ->action(function (array $data) {
-                    $file = is_array($data['file']) ? reset($data['file']) : $data['file'];
                     try {
-                        $reviews = PlayReviews::parseCsv((string) file_get_contents($file->getRealPath()));
+                        $reviews = [];
+                        foreach (\Illuminate\Support\Arr::wrap($data['file']) as $file) {
+                            array_push($reviews, ...PlayReviews::parseCsv((string) file_get_contents($file->getRealPath())));
+                        }
                         $r = app(PlayReviews::class)->import($reviews, (int) $data['min_rating'], (bool) ($data['publish'] ?? false));
                     } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
                         Notification::make()->danger()->title('Could not read the file')->body($e->getMessage())->persistent()->send();
