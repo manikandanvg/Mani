@@ -13,6 +13,10 @@ Artisan::command('inspire', function () {
 Schedule::call(fn () => \Illuminate\Support\Facades\Cache::forever('scheduler:last-run', now()->toIso8601String()))
     ->everyMinute()->name('scheduler-heartbeat');
 
+// Memos (board 2026-12-04): a memo to thousands of phones is sent here, in the background, a
+// minute's worth at a time; it carries on from where it stopped.
+Schedule::command('memo:send --max-time=50')->everyMinute()->withoutOverlapping();
+
 // Nightly MLM engine (replaces the legacy URL/CLI cron chain; not web-reachable).
 Schedule::command('engine:run --only=recompute')->dailyAt('02:00')->withoutOverlapping();
 // Monthly cut-off (board 2026-10-31, legacy Ascript parity): the bond's stored GAP level

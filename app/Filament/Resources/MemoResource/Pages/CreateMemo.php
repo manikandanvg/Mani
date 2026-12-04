@@ -20,12 +20,10 @@ class CreateMemo extends CreateRecord
     /** Saving IS sending: push + inbox to every app-registered distributor. */
     protected function afterCreate(): void
     {
-        $n = MemoResource::broadcast($this->getRecord());
+        MemoResource::broadcast($this->getRecord());
+        [$title, $body] = MemoResource::sendSummary($this->getRecord());
 
-        Notification::make()->success()
-            ->title("Memo sent — {$n} member(s) notified")
-            ->body($n === 0 ? 'No distributor has registered an app device yet.' : null)
-            ->send();
+        Notification::make()->success()->title($title)->body($body)->send();
     }
 
     protected function getCreatedNotification(): ?Notification

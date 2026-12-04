@@ -46,6 +46,7 @@ class CronTick extends Command
         // Board 2026-12-02/03: the jobs added to the every-minute scheduler run here too, so a
         // server on this once-a-day cron misses none of them. Each is safe to run again.
         foreach ([
+            ['memo:send', []],                                                   // memos waiting to go out
             ['notify:contract-reminders', []],                                   // maturity + Gold Saving instalments
             ['digi:autopay-raise', []],                                          // today's Daily AutoPay debits
             ['attendance:auto-close', ['--date' => now()->subDay()->toDateString()]],   // yesterday's open check-ins

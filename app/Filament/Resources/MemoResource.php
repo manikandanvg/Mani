@@ -45,7 +45,7 @@ class MemoResource extends BaseResource
         return $form->schema([
             Forms\Components\TextInput::make('title')->required()->maxLength(200)->columnSpanFull(),
             Forms\Components\Textarea::make('body')->label('Memo')->required()->rows(6)->columnSpanFull()
-                ->helperText('Sent as a push notification + inbox message the moment you save.'),
+                ->helperText('Sent as a push notification + inbox message when you save.'),
             // User 2026-11-15: who gets it — everyone, dealers only, chosen ranks (like a Zoom
             // meeting) or particular distributors.
             Forms\Components\Radio::make('audience')
@@ -86,13 +86,19 @@ class MemoResource extends BaseResource
     {
         return $table
             ->defaultSort('created_at', 'desc')
+            ->poll(fn () => Memo::whereIn('send_status', ['queued', 'sending'])->exists() ? '10s' : null)   // live progress while a memo goes out
             ->columns([
                 Tables\Columns\TextColumn::make('title')->searchable()->wrap()->weight('semibold'),
                 Tables\Columns\TextColumn::make('body')->limit(80)->wrap()->searchable(),
                 Tables\Columns\TextColumn::make('audience')->label('Sent to')->badge()->color('gray')
                     ->formatStateUsing(fn ($state, Memo $r) => $r->audienceLabel())->wrap(),
                 Tables\Columns\TextColumn::make('sent_count')->label('Reached')->numeric()
-                    ->description(fn (Memo $r) => $r->sent_at ? __('members') : null),
+                    ->description(fn (Memo $r) => match ($r->send_status) {
+                        'queued' => 'Queued',
+                        'sending' => 'Sending…',
+                        default => $r->sent_at ? __('members') : null,
+                    })
+                    ->color(fn (Memo $r) => $r->send_status === 'sent' ? null : 'warning'),
                 Tables\Columns\TextColumn::make('creator.name')->label('By')->toggleable(),
                 Tables\Columns\TextColumn::make('sent_at')->label('Sent')->dateTime('d M Y H:i')->sortable()
                     ->placeholder('—'),
@@ -109,10 +115,11 @@ class MemoResource extends BaseResource
                     ->icon('heroicon-o-paper-airplane')
                     ->requiresConfirmation()
                     ->modalDescription(fn (Memo $record) => 'Push this memo again to: ' . $record->audienceLabel() . '?')
+                    ->visible(fn (Memo $record) => $record->send_status === 'sent')
                     ->action(function (Memo $record) {
-                        $n = static::broadcast($record);
-                        \Filament\Notifications\Notification::make()->success()
-                            ->title("Memo sent — {$n} member(s) notified")->send();
+                        static::broadcast($record);
+                        [$title, $body] = static::sendSummary($record);
+                        \Filament\Notifications\Notification::make()->success()->title($title)->body($body)->send();
                     }),
             ])
             ->bulkActions([
@@ -125,12 +132,28 @@ class MemoResource extends BaseResource
     /** Push + inbox to the memo's audience (active, app-registered members); stamps the memo. */
     public static function broadcast(Memo $memo): int
     {
-        $n = ($memo->audience ?: 'all') === 'all'
-            ? \App\Services\Push\Notifier::broadcast('memo', $memo->title, $memo->body, route: '/inbox')
-            : \App\Services\Push\Notifier::toQuery($memo->audienceQuery(), 'memo', $memo->title, $memo->body, route: '/inbox');
-        $memo->update(['sent_count' => $n, 'sent_at' => now()]);
+        // Board 2026-12-04: a memo to thousands of phones cannot be sent inside this page request.
+        // It is QUEUED; the server's timer (memo:send, every minute) sends it in the background.
+        // A small audience is still sent at once.
+        \App\Services\Push\MemoSender::queue($memo);
+        if (\App\Services\Push\MemoSender::recipients($memo)->count() <= \App\Services\Push\MemoSender::INSTANT_LIMIT) {
+            app(\App\Services\Push\MemoSender::class)->send($memo);
+        }
 
-        return $n;
+        return (int) $memo->fresh()->sent_count;
+    }
+
+    /** "Sent to 312" / "Queued — 5,185 to go" for the toast after saving. */
+    public static function sendSummary(Memo $memo): array
+    {
+        $memo->refresh();
+        if ($memo->send_status === 'sent') {
+            return ['Memo sent — ' . number_format((int) $memo->sent_count) . ' member(s) notified',
+                (int) $memo->sent_count === 0 ? 'No distributor in this audience has the app yet.' : null];
+        }
+
+        return ['Memo queued — ' . number_format(\App\Services\Push\MemoSender::recipients($memo)->count()) . ' phone(s) to reach',
+            'It is being sent in the background. The Reached column shows the progress.'];
     }
 
     /** "1,240 distributors in this audience · 312 of them use the app (they receive it)". */
