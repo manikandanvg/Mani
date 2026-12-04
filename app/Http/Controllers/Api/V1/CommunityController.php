@@ -277,9 +277,121 @@ class CommunityController extends Controller
      */
     public const PROMOTED_LIMIT = 50;
 
+    /** "Company Promoted" on the home screen: these stages, the highest first (board 2026-12-04). */
+    public const PROMOTED_CATEGORIES = ['CORPORATE_DIRECTOR' => 'Corporate', 'STATE_DIRECTOR' => 'State', 'ZONAL_DIRECTOR' => 'Zonal', 'DISTRICT_DIRECTOR' => 'District'];
+
+    /** How many of one category the home row carries. */
+    public const PROMOTED_PER_CATEGORY = 50;
+
+    public const TOP_DEALERS = 20;
+
+    /** Never in "Dealers Based on Monthly Score": Head Office, Area Distributor, Sub Dealer, Retailer. */
+    public const NOT_TOP_DEALER_LEVELS = ['hq', 'area_dealer', 'sub_dealer', 'reseller'];
+
+    /**
+     * "Company Promoted" (management 2026-12-04): the holders of Corporate, State, Zonal and
+     * District, in that order; within a category the EARLIER holders first, then the newer ones,
+     * by the date the stage was reached (a holder from before the register has no date and
+     * leads). No business value is sent.
+     */
+    protected function promotedHolders(): \Illuminate\Support\Collection
+    {
+        $ranks = \App\Models\Rank::whereIn('code', array_keys(self::PROMOTED_CATEGORIES))->get()->keyBy('code');
+        $label = fn (\App\Models\Rank $r) => Translatable::pick($r->name) ?: $r->code;
+        $out = collect();
+
+        foreach (self::PROMOTED_CATEGORIES as $code => $category) {
+            if (! $rank = $ranks->get($code)) {
+                continue;
+            }
+            $holders = Member::query()->where('members.status', 'active')->where('members.rank_id', $rank->id)
+                ->select('members.*')
+                ->selectSub(\App\Models\RankChange::query()->selectRaw('MAX(changed_at)')->whereColumn('member_id', 'members.id')
+                    ->where('direction', 'up')->where('to_rank_id', $rank->id), 'stage_reached_at')
+                ->orderByRaw('stage_reached_at is not null')->orderBy('stage_reached_at')->orderBy('members.id')
+                ->limit(self::PROMOTED_PER_CATEGORY)->get();
+
+            foreach ($holders as $m) {
+                $out->push([
+                    'member_code' => $m->member_code,
+                    'name' => $m->name,
+                    'city' => $m->city,
+                    'photo_url' => \App\Http\Resources\ProductResource::imageUrl($m->photo_path),
+                    'from_rank' => null,
+                    'to_rank' => $label($rank),
+                    'depth' => (int) $rank->depth,
+                    'achieved_on' => $m->stage_reached_at ? \Illuminate\Support\Carbon::parse($m->stage_reached_at)->toDateString() : null,
+                    'category' => $category,
+                ]);
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * GET /community/top-dealers — "Dealers Based on Monthly Score" (management 2026-12-04): the
+     * 20 DEALERS that billed the most this month — the order of admin → Report → Branch Scorecard.
+     * Head Office is never shown, nor an Area Distributor, Sub Dealer or Retailer (user, the same day). While the new month has no bill yet, last month's order
+     * stands. Who they are and how to reach them; never an amount.
+     */
+    public function topDealers(): JsonResponse
+    {
+        $rank = function (\Illuminate\Support\Carbon $month) {
+            return \App\Models\Branch::query()->where('branches.is_active', true)
+                ->whereNotIn('branches.level', self::NOT_TOP_DEALER_LEVELS)
+                ->select('branches.*')
+                ->selectRaw("(select coalesce(sum(s.grand_total), 0) from sales_invoices s where s.branch_id = branches.id and s.date between ? and ?
+                    and s.cancelled_at is null and (s.status is null or s.status <> 'cancelled')) as sales_value",
+                    [$month->copy()->startOfMonth()->toDateString(), $month->copy()->endOfMonth()->toDateString()])
+                // only a dealer with a bill in the month
+                ->whereRaw("exists (select 1 from sales_invoices s where s.branch_id = branches.id and s.date between ? and ? and s.grand_total > 0
+                    and s.cancelled_at is null and (s.status is null or s.status <> 'cancelled'))",
+                    [$month->copy()->startOfMonth()->toDateString(), $month->copy()->endOfMonth()->toDateString()])
+                ->orderByDesc('sales_value')->orderBy('branches.id')
+                ->limit(self::TOP_DEALERS)->with('distributorUser')->get();
+        };
+        $month = now()->startOfMonth();
+        $branches = $rank($month);
+        if ($branches->isEmpty()) {
+            $month = now()->subMonthNoOverflow()->startOfMonth();
+            $branches = $rank($month);
+        }
+
+        // the person in charge = the dealership's own login; their photo is the distributor's
+        $codes = $branches->map(fn ($b) => $b->distributorUser?->member_code)->filter()->unique()->values();
+        $photos = $codes->isEmpty() ? collect() : Member::whereIn('member_code', $codes)->pluck('photo_path', 'member_code');
+
+        return response()->json([
+            'month' => $month->format('Y-m'),
+            'data' => $branches->values()->map(fn (\App\Models\Branch $b, int $i) => [
+                'id' => $b->id,
+                'position' => $i + 1,
+                'name' => $b->name,
+                'city' => $b->city,
+                'level' => ucfirst(str_replace('_', ' ', (string) $b->level)),
+                'incharge' => $b->incharge ?: $b->distributorUser?->name,
+                'photo_url' => \App\Http\Resources\ProductResource::imageUrl($photos[$b->distributorUser?->member_code] ?? null),
+                'map_id' => $b->distributorUser?->member_code,
+                'address' => $b->address,
+                'pincode' => $b->pincode,
+                'phone' => $b->distributorUser?->phone ?: $b->phone,
+            ]),
+        ]);
+    }
+
     public function promotions(Request $request): JsonResponse
     {
-        $period = in_array($request->query('period'), ['recent', 'month', 'all'], true) ? $request->query('period') : 'recent';
+        $period = in_array($request->query('period'), ['recent', 'month', 'all', 'holders'], true) ? $request->query('period') : 'recent';
+
+        // Management 2026-12-04: the home's "Company Promoted" row lists the holders by category.
+        // A build up to 3.11.17 asks for that row as `recent`, so it gets the new list at once,
+        // without an update; later builds ask for `holders` and keep `recent` = the last 30 days.
+        $sent = trim((string) $request->header('X-App-Version'));
+        $oldBuild = ! preg_match('/^\d+(\.\d+){1,3}$/', $sent) || version_compare($sent, '3.11.18', '<');
+        if ($period === 'holders' || ($period === 'recent' && $oldBuild)) {
+            return response()->json(['period' => $period, 'data' => $this->promotedHolders()->values()]);
+        }
         $since = match ($period) {
             'recent' => now()->subDays(30)->startOfDay(),
             'month' => now()->startOfMonth(),

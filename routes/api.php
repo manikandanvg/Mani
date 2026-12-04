@@ -188,6 +188,7 @@ Route::prefix('v1')->group(function () {
         Route::get('community/leaderboard', [CommunityController::class, 'leaderboard']);
         Route::get('community/champions', [CommunityController::class, 'champions']);   // item 19
         Route::get('community/promotions', [CommunityController::class, 'promotions']); // board 2026-12-02
+        Route::get('community/top-dealers', [CommunityController::class, 'topDealers']); // management 2026-12-04
         Route::post('community/posts', [CommunityController::class, 'store']);          // member posts
         Route::get('community/posts/{post}', [CommunityController::class, 'show']);
         Route::delete('community/posts/{post}', [CommunityController::class, 'destroy']); // own post

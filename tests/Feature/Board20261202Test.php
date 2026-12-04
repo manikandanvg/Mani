@@ -306,7 +306,7 @@ class Board20261202Test extends TestCase
             'to_rank_id' => $taluk, 'direction' => 'up', 'changed_at' => now()->subDays(90), 'source' => 'billing']);
         \Laravel\Sanctum\Sanctum::actingAs($this->member, ['*']);
 
-        $recent = $this->getJson('/api/v1/community/promotions?period=recent')->assertOk()->json('data');
+        $recent = $this->getJson('/api/v1/community/promotions?period=recent', ['X-App-Version' => '3.11.18'])->assertOk()->json('data');
         $this->assertCount(1, $recent);   // one card a distributor: the latest promotion
         $this->assertSame('LJT01', $recent[0]['member_code']);
         $this->assertSame('TALUK_DIRECTOR', $recent[0]['from_rank']);
@@ -328,13 +328,13 @@ class Board20261202Test extends TestCase
         $make('ZONAL-OLD', $zonal, 20);     // the oldest, but the highest stage
         $make('DIST-NEW', $district, 2);
 
-        $recent = collect($this->getJson('/api/v1/community/promotions?period=recent')->assertOk()->json('data'));
+        $recent = collect($this->getJson('/api/v1/community/promotions?period=recent', ['X-App-Version' => '3.11.18'])->assertOk()->json('data'));
         $this->assertSame(['ZONAL-OLD', 'DIST-NEW', 'LJT01', 'TALUK-NEW'], $recent->pluck('member_code')->all());
 
         foreach (range(1, 60) as $i) {
             $make('TK' . $i, $taluk, 5);
         }
-        $recent = collect($this->getJson('/api/v1/community/promotions?period=recent')->assertOk()->json('data'));
+        $recent = collect($this->getJson('/api/v1/community/promotions?period=recent', ['X-App-Version' => '3.11.18'])->assertOk()->json('data'));
         $this->assertCount(50, $recent);
         $this->assertSame('ZONAL-OLD', $recent[0]['member_code']);   // the top of the hierarchy is never pushed out by numbers
     }
