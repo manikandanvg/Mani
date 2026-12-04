@@ -48,6 +48,7 @@ class CronTick extends Command
         foreach ([
             ['memo:send', []],                                                   // memos waiting to go out
             ['notify:contract-reminders', []],                                   // maturity + Gold Saving instalments
+            ['digi:autopay-remind', []],                                         // AutoPay approvals not completed
             ['digi:autopay-raise', []],                                          // today's Daily AutoPay debits
             ['attendance:auto-close', ['--date' => now()->subDay()->toDateString()]],   // yesterday's open check-ins
             ['branches:geocode', ['--limit' => 300]],                            // store-locator pins from pincodes

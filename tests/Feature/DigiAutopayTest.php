@@ -143,6 +143,50 @@ class DigiAutopayTest extends TestCase
         Carbon::setTestNow();
     }
 
+    /** Board 2026-12-04: started but never approved → reminded after half an hour and once more, never at night. */
+    public function test_an_approval_that_was_not_completed_is_reminded_twice_and_no_more(): void
+    {
+        $count = fn () => \Illuminate\Support\Facades\DB::table('notifications')->where('data', 'like', '%not active yet%')->count();
+        Carbon::setTestNow('2026-12-04 20:58:00');
+        Sanctum::actingAs($this->member, ['*']);
+        $plan = DigiAutopay::findOrFail($this->postJson('/api/v1/digimarket/autopay', ['metal' => 'gold', 'amount' => 500])->json('autopay.id'));
+
+        // too soon
+        Carbon::setTestNow('2026-12-04 21:10:00');
+        $this->artisan('digi:autopay-remind')->assertSuccessful();
+        $this->assertSame(0, $count());
+
+        // half an hour has passed, but it is night: it waits for the morning
+        Carbon::setTestNow('2026-12-04 21:40:00');
+        $this->artisan('digi:autopay-remind')->assertSuccessful();
+        $this->assertSame(0, $count());
+
+        Carbon::setTestNow('2026-12-05 08:05:00');
+        $this->artisan('digi:autopay-remind')->expectsOutputToContain('reminders sent: 1')->assertSuccessful();
+        $this->assertSame(1, $count());
+        $this->artisan('digi:autopay-remind')->assertSuccessful();   // ten minutes later: not again
+        $this->assertSame(1, $count());
+
+        // the next day once more, then never again
+        Carbon::setTestNow('2026-12-06 09:00:00');
+        $this->artisan('digi:autopay-remind')->assertSuccessful();
+        $this->assertSame(2, $count());
+        Carbon::setTestNow('2026-12-07 07:30:00');
+        $this->artisan('digi:autopay-remind')->assertSuccessful();
+        $this->assertSame(2, $count());
+        $this->assertSame(2, (int) $plan->fresh()->approval_reminders);
+
+        // a plan Razorpay shows as approved (the webhook was missed) is made active, not reminded
+        Carbon::setTestNow('2026-12-08 10:00:00');
+        $silver = DigiAutopay::findOrFail($this->postJson('/api/v1/digimarket/autopay', ['metal' => 'silver', 'amount' => 200])->json('autopay.id'));
+        $this->tokens = [['id' => 'token_s', 'method' => 'upi', 'max_amount' => 20000, 'recurring_details' => ['status' => 'confirmed']]];
+        Carbon::setTestNow('2026-12-08 11:00:00');
+        $this->artisan('digi:autopay-remind')->assertSuccessful();
+        $this->assertSame(DigiAutopay::STATUS_ACTIVE, $silver->fresh()->status);
+        $this->assertSame(2, $count());
+        Carbon::setTestNow();
+    }
+
     protected function webhook(array $payload)
     {
         $raw = json_encode($payload);

@@ -31,6 +31,7 @@ class DigiAutopay extends Model
         'amount' => 'decimal:2',
         'last_raised_on' => 'date',
         'ends_on' => 'date',
+        'approval_reminded_at' => 'datetime',
         'activated_at' => 'datetime',
         'ended_at' => 'datetime',
     ];

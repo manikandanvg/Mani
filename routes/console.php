@@ -53,6 +53,10 @@ Schedule::command('attendance:auto-close')->dailyAt('19:01')->withoutOverlapping
 // Digi Market AutoPay (board 2026-12-02): raise the day's UPI debits; the bank debits a day later.
 Schedule::command('digi:autopay-raise')->dailyAt('08:00')->withoutOverlapping();
 
+// AutoPay started but not approved in the UPI app (board 2026-12-04): reminded after half an hour
+// and once more the next day, never at night.
+Schedule::command('digi:autopay-remind')->everyTenMinutes()->withoutOverlapping();
+
 // Maturity + Gold Saving instalment reminders (board 2026-12-02). Each is sent once.
 Schedule::command('notify:contract-reminders')->dailyAt('09:30')->withoutOverlapping();
 
