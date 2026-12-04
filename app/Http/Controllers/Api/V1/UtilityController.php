@@ -214,19 +214,19 @@ class UtilityController extends Controller
     public function testimonials(): JsonResponse
     {
         // What customers say (board 2026-10-31 item 14; shown in the app's Info screen since
-        // 2026-12-02). Board 2026-12-04: up to 60, the LONGEST text first — a review with
-        // something to say leads the carousel; equal lengths go by rating, then newest. Public.
-        $all = \App\Models\Testimonial::published()->orderByDesc('id')->limit(1000)->get()
+        // 2026-12-02). Board 2026-12-04 (final): up to 60, the MOST RECENT review first. A Play
+        // Store review keeps its own review date in created_at when imported. Public.
+        $all = \App\Models\Testimonial::published()->orderByDesc('created_at')->orderByDesc('id')->limit(1000)->get()
             ->map(fn (\App\Models\Testimonial $t) => [
                 'id' => $t->id,
                 'name' => $t->name,
                 'text' => trim((string) Translatable::pick($t->body)),
                 'rating' => $t->rating !== null ? (int) $t->rating : null,
                 'from_play_store' => $t->source === 'google_play',
+                'date' => $t->created_at?->toDateString(),
             ])->filter(fn ($t) => $t['text'] !== '');
 
-        $rows = $all->sort(fn ($a, $b) => [mb_strlen($b['text']), (int) $b['rating'], $b['id']] <=> [mb_strlen($a['text']), (int) $a['rating'], $a['id']])
-            ->take(self::TESTIMONIAL_LIMIT)->values();
+        $rows = $all->take(self::TESTIMONIAL_LIMIT)->values();
         $rated = $all->whereNotNull('rating');
 
         return response()->json([
