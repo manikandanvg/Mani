@@ -203,6 +203,9 @@ return [
         // Play Integrity (trusted device, board 2026-12-03): the Google Cloud project NUMBER the
         // service-account key belongs to — it must be linked under Play Console → App integrity.
         'cloud_project_number' => env('GOOGLE_CLOUD_PROJECT_NUMBER', '647631310388'),
+        // Play Console → Download reports → Reviews → "Copy Cloud Storage URI" (the part after
+        // gs://): the folder holding one reviews file per month, the app's whole review history.
+        'reports_bucket' => env('GOOGLE_PLAY_REPORTS_BUCKET', 'pubsite_prod_6144195598367984827'),
     ],
 
 ];

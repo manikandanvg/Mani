@@ -24,6 +24,12 @@ class ListTestimonials extends ListRecords
 {
     protected static string $resource = TestimonialResource::class;
 
+    /** Board 2026-12-04: cards for the Play Store reviews that still have no reply. */
+    protected function getHeaderWidgets(): array
+    {
+        return [\App\Filament\Resources\TestimonialResource\Widgets\PlayReviewsToReply::class];
+    }
+
     /** Lowest rating + publish switch, shared by both imports. */
     protected function importOptions(): array
     {
@@ -90,6 +96,39 @@ class ListTestimonials extends ListRecords
                         return;
                     }
                     $this->report($r, (int) $data['min_rating'], fromGoogle: true);
+                }),
+
+            // Board 2026-12-04: the whole review history, from the monthly files Play Console keeps.
+            Actions\Action::make('importHistory')->label('Import all past reviews')->icon('heroicon-o-archive-box-arrow-down')->color('success')
+                ->modalHeading('Import all past reviews')->modalWidth('md')->modalSubmitActionLabel('Import')
+                ->visible(fn () => app(PlayReviews::class)->configured())
+                ->form(fn () => $this->importOptions())
+                ->action(function (array $data) {
+                    $play = app(PlayReviews::class);
+                    try {
+                        $got = $play->fetchReports();
+                        $r = $play->import($got['reviews'], (int) $data['min_rating'], (bool) ($data['publish'] ?? false));
+                    } catch (\Throwable $e) {
+                        $said = $e instanceof \Illuminate\Http\Client\RequestException
+                            ? (string) ($e->response->json('error.message') ?? $e->getMessage())
+                            : $e->getMessage();
+                        Notification::make()->danger()->title('Google refused the request')
+                            ->body(mb_substr($said, 0, 500) . ' — In Play Console → Users and permissions, give ' . (PlayReviews::keyAccount() ?: 'the key\'s account')
+                                . ' the permission "View app information and download bulk reports" (account level). A new permission can take up to a day.')
+                            ->persistent()->send();
+
+                        return;
+                    }
+                    if ($got['files'] === 0) {
+                        Notification::make()->info()->title('No review files yet')
+                            ->body('Play Console has not written a monthly reviews file for this app.')->persistent()->send();
+
+                        return;
+                    }
+                    Notification::make()->success()
+                        ->title("Imported: {$r['new']} new · {$r['updated']} updated")
+                        ->body("{$got['files']} monthly file(s) · {$r['fetched']} review(s) read · {$r['skipped']} left out (below {$data['min_rating']} ★ or without text).")
+                        ->persistent()->send();
                 }),
 
             Actions\Action::make('importCsv')->label('Import Play Console file')->icon('heroicon-o-document-arrow-up')->color('gray')

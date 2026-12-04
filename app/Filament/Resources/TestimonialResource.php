@@ -50,7 +50,32 @@ class TestimonialResource extends BaseResource
                 ->color(fn (?string $state) => $state === 'google_play' ? 'success' : 'gray'),
             Tables\Columns\IconColumn::make('is_published')->boolean(),
             Tables\Columns\TextColumn::make('sort')->sortable(),
-        ])->actions([Tables\Actions\EditAction::make()])
+        ])->actions([
+            // board 2026-12-04: answer a Play Store review from here (Google lists only the last
+            // 7 days as cards above; an older one is answered from its row)
+            Tables\Actions\Action::make('reply')->label('Reply')->icon('heroicon-o-chat-bubble-left-ellipsis')->color('success')
+                ->visible(fn (Testimonial $record) => $record->source === 'google_play' && filled($record->source_ref)
+                    && ! str_starts_with((string) $record->source_ref, 'csv-') && app(\App\Services\Google\PlayReviews::class)->configured())
+                ->modalHeading(fn (Testimonial $record) => 'Reply to ' . $record->name)->modalWidth('md')->modalSubmitActionLabel('Send reply')
+                ->form(fn (Testimonial $record) => [
+                    Forms\Components\Placeholder::make('review')->label($record->rating . ' ★')
+                        ->content(Translatable::pick($record->body)),
+                    Forms\Components\Textarea::make('text')->label('Reply')->rows(4)->required()
+                        ->maxLength(\App\Services\Google\PlayReviews::REPLY_MAX),
+                ])
+                ->action(function (Testimonial $record, array $data) {
+                    try {
+                        app(\App\Services\Google\PlayReviews::class)->reply((string) $record->source_ref, (string) $data['text']);
+                    } catch (\Throwable $e) {
+                        \Filament\Notifications\Notification::make()->danger()->title('Google refused the reply')
+                            ->body(mb_substr(\App\Services\Google\PlayReviews::said($e), 0, 400))->persistent()->send();
+
+                        return;
+                    }
+                    \Filament\Notifications\Notification::make()->success()->title('Reply published on the Play Store')->send();
+                }),
+            Tables\Actions\EditAction::make(),
+        ])
           ->filters([
               Tables\Filters\SelectFilter::make('source')->label('Source')
                   ->options(['google_play' => 'Google Play'])->placeholder('All'),

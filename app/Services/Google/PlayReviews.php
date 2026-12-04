@@ -90,7 +90,8 @@ class PlayReviews
             $t = \App\Models\Testimonial::firstOrNew(['source' => 'google_play', 'source_ref' => $r['id']]);
             $isNew = ! $t->exists;
             $t->fill([
-                'name' => mb_substr($r['author'], 0, 150),
+                // a monthly report has no reviewer names: keep the name Google gave earlier
+                'name' => ! $isNew && $r['author'] === 'Play Store user' ? $t->name : mb_substr($r['author'], 0, 150),
                 'location' => 'Google Play' . (! empty($r['device']) ? ' · ' . mb_substr((string) $r['device'], 0, 120) : ''),
                 'rating' => max(1, min(5, $r['rating'])),
                 'body' => ['en' => $r['text']] + (array) ($t->body ?? []),
@@ -183,12 +184,103 @@ class PlayReviews
                     'language' => $c['reviewerLanguage'] ?? null,
                     'device' => $c['deviceMetadata']['productName'] ?? null,
                     'at' => \Illuminate\Support\Carbon::createFromTimestamp((int) ($c['lastModified']['seconds'] ?? time())),
+                    // our own answer on the Play Store, when there is one
+                    'reply' => trim((string) (collect($r['comments'] ?? [])->pluck('developerComment.text')->filter()->first() ?? '')) ?: null,
                 ];
             }
             $token = $res['tokenPagination']['nextPageToken'] ?? null;
         } while ($token && count($out) < $max);
 
         return $out;
+    }
+
+    /** Google's limit for a reply on the Play Store. */
+    public const REPLY_MAX = 350;
+
+    /**
+     * Reviews of the last 7 days (every rating) that nobody has answered yet — the cards on
+     * admin → Website → Testimonials (board 2026-12-04). One we have just answered is left out
+     * at once, even while Google still lists it as open.
+     *
+     * @return array<int, array{id:string, author:string, rating:int, text:string, device:?string, date:string}>
+     */
+    public function unreplied(): array
+    {
+        $answered = (array) Cache::get('google-play-replied', []);
+
+        return collect($this->fetch())
+            ->filter(fn ($r) => $r['id'] !== '' && $r['reply'] === null && ! in_array($r['id'], $answered, true))
+            ->sortByDesc(fn ($r) => $r['at']->timestamp)
+            ->map(fn ($r) => ['id' => $r['id'], 'author' => $r['author'], 'rating' => $r['rating'], 'text' => $r['text'],
+                'device' => $r['device'], 'date' => $r['at']->timezone(config('app.timezone'))->format('d M Y, h:i A')])
+            ->values()->all();
+    }
+
+    /** Publish our answer under a review on the Play Store (it replaces an earlier answer). */
+    public function reply(string $reviewId, string $text): void
+    {
+        $text = trim($text);
+        abort_if($text === '', 422, 'Write the reply first.');
+        abort_if(mb_strlen($text) > self::REPLY_MAX, 422, 'A Play Store reply can have at most ' . self::REPLY_MAX . ' characters.');
+        $package = (string) config('services.google_play.package');
+
+        Http::withOptions(['verify' => app_ca()])->withToken($this->accessToken())
+            ->post("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{$package}/reviews/" . rawurlencode($reviewId) . ':reply',
+                ['replyText' => $text])->throw();
+
+        Cache::put('google-play-replied', array_values(array_unique([...(array) Cache::get('google-play-replied', []), $reviewId])), now()->addDays(8));
+    }
+
+    /** Google's own sentence when it refuses a call (Laravel's exception text cuts it short). */
+    public static function said(\Throwable $e): string
+    {
+        return $e instanceof \Illuminate\Http\Client\RequestException
+            ? (string) ($e->response->json('error.message') ?? $e->response->json('error_description') ?? $e->getMessage())
+            : $e->getMessage();
+    }
+
+    /**
+     * EVERY review the app ever got (board 2026-12-04): Play Console keeps a reviews file per month
+     * in a Google Cloud Storage folder (Download reports → Reviews → "Copy Cloud Storage URI",
+     * gs://pubsite_prod_…/reviews/). The key's account reads them when it is invited in Play
+     * Console with "View app information and download bulk reports". No reviewer names in these.
+     *
+     * @param  int|null  $months  only the newest N monthly files (null = all)
+     * @return array{files:int, reviews:array<int, array{id:string, author:string, rating:int, text:string, device:?string, at:\Illuminate\Support\Carbon}>}
+     */
+    public function fetchReports(?int $months = null): array
+    {
+        $bucket = (string) config('services.google_play.reports_bucket');
+        abort_if($bucket === '', 422, 'The Play Console reports folder is not set (GOOGLE_PLAY_REPORTS_BUCKET).');
+        $package = (string) config('services.google_play.package');
+        $http = fn () => Http::withOptions(['verify' => app_ca()])->timeout(60)
+            ->withToken($this->accessToken('https://www.googleapis.com/auth/devstorage.read_only'));
+
+        [$names, $page] = [[], null];
+        do {
+            $res = $http()->get("https://storage.googleapis.com/storage/v1/b/{$bucket}/o", array_filter([
+                'prefix' => "reviews/reviews_{$package}_", 'fields' => 'items(name),nextPageToken', 'pageToken' => $page,
+            ]))->throw()->json();
+            foreach ($res['items'] ?? [] as $item) {
+                if (str_ends_with((string) $item['name'], '.csv')) {
+                    $names[] = (string) $item['name'];
+                }
+            }
+            $page = $res['nextPageToken'] ?? null;
+        } while ($page);
+
+        rsort($names);   // …_202612.csv first
+        if ($months !== null) {
+            $names = array_slice($names, 0, max(1, $months));
+        }
+
+        $reviews = [];
+        foreach ($names as $name) {
+            $csv = $http()->get("https://storage.googleapis.com/storage/v1/b/{$bucket}/o/" . rawurlencode($name), ['alt' => 'media'])->throw()->body();
+            array_push($reviews, ...self::parseCsv($csv));
+        }
+
+        return ['files' => count($names), 'reviews' => $reviews];
     }
 
     /** OAuth2 access token for the service account (cached for 50 minutes). */

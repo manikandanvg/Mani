@@ -19,7 +19,9 @@ class ImportPlayReviews extends Command
 {
     protected $signature = 'testimonials:import-play-reviews
         {--min-rating=4 : Lowest star rating to import}
-        {--publish : Publish imported reviews immediately (default: unpublished, for HQ review)}';
+        {--publish : Publish imported reviews immediately (default: unpublished, for HQ review)}
+        {--history : Read the monthly report files Play Console keeps (every review, not only the last 7 days)}
+        {--months= : With --history: only the newest N monthly files}';
 
     protected $description = 'Import Google Play reviews of the app as testimonials';
 
@@ -32,7 +34,14 @@ class ImportPlayReviews extends Command
         }
 
         try {
-            $reviews = $play->fetch();
+            if ($this->option('history')) {
+                // the monthly files Play Console keeps: the whole history, or the newest N months
+                $got = $play->fetchReports($this->option('months') !== null ? (int) $this->option('months') : null);
+                $this->line("Monthly report files read: {$got['files']}");
+                $reviews = $got['reviews'];
+            } else {
+                $reviews = $play->fetch();
+            }
         } catch (\Throwable $e) {
             $this->error('Play API error: ' . $e->getMessage());
 

@@ -90,6 +90,82 @@ class PlayReviewImportTest extends TestCase
         PlayReviews::parseCsv("Name,Amount\nA,1\n");
     }
 
+    public function test_all_past_reviews_come_from_the_monthly_files_play_console_keeps(): void
+    {
+        file_put_contents($this->keyPath, json_encode(['client_email' => 'firebase-adminsdk@lord.iam.gserviceaccount.com', 'private_key' => 'not-a-real-key']));
+        config(['services.google_play.reports_bucket' => 'pubsite_prod_1']);
+        Cache::put('google-play-token:' . md5('https://www.googleapis.com/auth/devstorage.read_only'), 'tok', 600);
+        // Google gave this reviewer's name earlier; the monthly file has no names
+        Testimonial::forceCreate(['name' => 'Kumar', 'body' => ['en' => 'old text'], 'rating' => 5, 'is_published' => true,
+            'source' => 'google_play', 'source_ref' => 'gp:AAA111', 'sort' => 100]);
+
+        Http::fake([
+            'storage.googleapis.com/storage/v1/b/pubsite_prod_1/o?*' => Http::response(['items' => [
+                ['name' => 'reviews/reviews_com.app.lordicl_202610.csv'],
+                ['name' => 'reviews/reviews_com.app.lordicl_202611.csv'],
+            ]]),
+            'storage.googleapis.com/storage/v1/b/pubsite_prod_1/o/*' => Http::response($this->csv()),
+        ]);
+
+        Livewire::test(ListTestimonials::class)
+            ->callAction('importHistory', data: ['min_rating' => 4, 'publish' => true])
+            ->assertHasNoActionErrors();
+
+        Http::assertSent(fn ($req) => str_contains($req->url(), 'prefix=reviews%2Freviews_com.app.lordicl_'));
+        // two files with the same reviews: each review once, with its own review date
+        $this->assertSame(2, Testimonial::where('source', 'google_play')->count());
+        $kumar = Testimonial::where('source_ref', 'gp:AAA111')->first();
+        $this->assertSame('Kumar', $kumar->name);
+        $this->assertSame('Very useful app for gold saving', $kumar->body['en']);
+        $new = Testimonial::where('source_ref', 'gp:CCC333')->first();
+        $this->assertTrue($new->is_published);
+        $this->assertSame('2026-11-22', $new->created_at->utc()->toDateString());
+
+        $this->artisan('testimonials:import-play-reviews --history --months=1')
+            ->expectsOutputToContain('Monthly report files read: 1')->assertSuccessful();
+        $this->assertSame(2, Testimonial::where('source', 'google_play')->count());
+    }
+
+    public function test_reviews_without_a_reply_show_as_cards_and_are_answered_from_admin(): void
+    {
+        file_put_contents($this->keyPath, json_encode(['client_email' => 'firebase-adminsdk@lord.iam.gserviceaccount.com', 'private_key' => 'not-a-real-key']));
+        Cache::put('google-play-token', 'tok', 600);
+        Cache::forget('google-play-replied');
+        $user = fn (int $stars, string $text) => ['userComment' => ['starRating' => $stars, 'text' => $text, 'lastModified' => ['seconds' => time()]]];
+        Http::fake([
+            'androidpublisher.googleapis.com/*:reply' => Http::response(['result' => ['replyText' => 'x']]),
+            'androidpublisher.googleapis.com/*' => Http::response(['reviews' => [
+                ['reviewId' => 'gp:OPEN1', 'authorName' => 'Selvi', 'comments' => [$user(2, 'Login is slow')]],
+                ['reviewId' => 'gp:DONE1', 'authorName' => 'Arun', 'comments' => [$user(5, 'Super'), ['developerComment' => ['text' => 'Thank you']]]],
+                ['reviewId' => 'gp:OPEN2', 'authorName' => 'Mani', 'comments' => [$user(5, 'Good gold saving')]],
+            ]]),
+        ]);
+
+        $widget = Livewire::test(\App\Filament\Resources\TestimonialResource\Widgets\PlayReviewsToReply::class)
+            ->assertSee('Selvi')->assertSee('Login is slow')->assertSee('Mani')->assertDontSee('Arun');
+        $at = collect($widget->get('reviews'))->search(fn ($r) => $r['id'] === 'gp:OPEN1');
+
+        // an empty reply is not sent
+        $widget->call('send', $at);
+        Http::assertNotSent(fn ($req) => str_ends_with($req->url(), ':reply'));
+
+        $widget->set("replies.{$at}", 'Sorry for the trouble — please update the app.')->call('send', $at)
+            ->assertDontSee('Selvi')->assertSee('Mani');
+        Http::assertSent(fn ($req) => str_ends_with($req->url(), '/reviews/gp%3AOPEN1:reply')
+            && $req['replyText'] === 'Sorry for the trouble — please update the app.');
+
+        // Google may list it as open for a while yet: the card stays away
+        Livewire::test(\App\Filament\Resources\TestimonialResource\Widgets\PlayReviewsToReply::class)
+            ->assertDontSee('Selvi')->assertSee('Mani');
+
+        // an older, imported review is answered from its row
+        $row = Testimonial::forceCreate(['name' => 'Old reviewer', 'body' => ['en' => 'Nice'], 'rating' => 5, 'is_published' => true,
+            'source' => 'google_play', 'source_ref' => 'gp:OLD9', 'sort' => 100]);
+        Livewire::test(ListTestimonials::class)
+            ->callTableAction('reply', $row, data: ['text' => 'Thank you!'])->assertHasNoTableActionErrors();
+        Http::assertSent(fn ($req) => str_ends_with($req->url(), '/reviews/gp%3AOLD9:reply') && $req['replyText'] === 'Thank you!');
+    }
+
     public function test_key_upload_then_import_straight_from_google(): void
     {
         $this->assertFalse(app(PlayReviews::class)->configured());
