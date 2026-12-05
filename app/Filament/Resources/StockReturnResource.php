@@ -232,6 +232,7 @@ class StockReturnResource extends BaseResource
             ->columns([
                 Tables\Columns\TextColumn::make('return_no')->label('Voucher')->searchable()->sortable(),
                 Tables\Columns\TextColumn::make('branch.name')->label('Branch')->searchable(),
+                ...\App\Models\Branch::whoColumns(),
                 Tables\Columns\TextColumn::make('lines_count')->counts('lines')->label('Items'),
                 Tables\Columns\TextColumn::make('total_amount')->label('Voucher amount')->baseMoney()->sortable(),
                 Tables\Columns\TextColumn::make('status')->badge()

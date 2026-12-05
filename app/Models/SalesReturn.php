@@ -25,6 +25,9 @@ class SalesReturn extends Model
 
     public const STATUS_CANCELLED = 'cancelled';
 
+    /** Board 2026-12-05: a pending QR taken back without coins — its value went to the branch cash stock. */
+    public const STATUS_CASH_STOCK = 'cash_stock';
+
     protected $guarded = [];
 
     protected $casts = [
@@ -34,6 +37,7 @@ class SalesReturn extends Model
         'credit_value' => 'decimal:2',
         'convenience_charge' => 'decimal:2',   // the PCR amount: gold only, ₹50 a gram (board 2026-11-27)
         'total_value' => 'decimal:2',
+        'cash_stock_credit' => 'decimal:2',    // QR taken back: added to the branch cash stock
         'settled_amount' => 'decimal:2',       // credited to the branch's Digi cash on collection
         'settled_at' => 'datetime',
         'otp_verified_at' => 'datetime',      // the distributor's code was checked when the return was typed

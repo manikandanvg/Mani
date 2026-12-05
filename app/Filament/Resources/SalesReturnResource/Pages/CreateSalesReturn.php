@@ -24,6 +24,19 @@ class CreateSalesReturn extends CreateRecord
             $branchId = $user?->isDistributor() ? $user->branch_id : ($data['branch_id'] ?? $user?->branch_id);
             abort_unless($branchId, 422, 'Pick the branch this return belongs to.');
 
+            // Board 2026-12-05: a pending QR picked under "Branch bill number" — taken back for cash stock.
+            if ($qrId = SalesReturnService::qrIdFromBill($data['bill_no'] ?? null)) {
+                return app(SalesReturnService::class)->createFromQr([
+                    'branch_id' => $branchId,
+                    'member_id' => $data['member_id'] ?? null,
+                    'qr_id' => $qrId,
+                    'lines' => $data['qr_lines'] ?? [],
+                    'otp_code' => $data['otp_code'] ?? null,
+                    'notes' => $data['notes'] ?? null,
+                    'created_by' => auth()->id(),
+                ]);
+            }
+
             return app(SalesReturnService::class)->create([
                 'branch_id' => $branchId,
                 'member_id' => $data['member_id'] ?? null,

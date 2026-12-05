@@ -515,8 +515,15 @@ class RedeemQr extends Page implements HasForms
                 : 'Live price today — used for this cart: Gold ' . $price($used->gold) . ' · Silver ' . $price($used->silver) . '.<br>')
             . 'Total includes making, wastage and GST; the tax invoice will be this amount.</span>';
 
+        // Board 2026-12-05: what the bill comes to over the QR worth leaves the branch cash stock.
+        $over = round($total - $worth, 2);
+        $overNote = $worth > 0 && $over >= 0.01 && $this->redeemBranch()?->level !== 'hq'
+            ? '<br><span style="color:#b45309;font-weight:600">' . $sym . \App\Support\Money::group($over)
+                . ' over the QR worth — deducted from the branch cash stock.</span>'
+            : '';
+
         return '<span style="font-size:1.25rem;font-weight:700;color:' . $colour . '">' . $sym . \App\Support\Money::group($total) . '</span>'
-            . ' <span style="color:#6b7280">/ worth ' . $sym . \App\Support\Money::group($worth) . ' — ' . $note . '</span>' . $rateNote;
+            . ' <span style="color:#6b7280">/ worth ' . $sym . \App\Support\Money::group($worth) . ' — ' . $note . '</span>' . $overNote . $rateNote;
     }
 
     protected function renderModeACart(): string

@@ -396,7 +396,8 @@ class Sales extends Page implements HasForms
                     ->description('Schemes available for this cart value')
                     ->schema([
                         Select::make('plan_id')->label('Select Scheme')
-                            ->options(fn (Get $get) => self::planOptions($get('cart') ?? [], $get('branch_id')))
+                            ->options(fn (Get $get) => self::planOptions($get('cart') ?? [], $get('branch_id'),
+                                $get('mode') === 'existing' ? $get('customer.member_id') : null))
                             ->live()->required()
                             ->helperText(fn () => new \Illuminate\Support\HtmlString(
                                 e('Schemes are matched to your cart — Gold items → gold scheme, Silver → silver scheme, Cash → Digital/RD — and only those whose minimum value ≤ cart total.')
@@ -1139,8 +1140,13 @@ class Sales extends Page implements HasForms
         return $lines ? '<br><span style="color:#92400e">Gold Saving amounts today — ' . implode(' · ', $lines) . '</span>' : '';
     }
 
-    protected static function planOptions(array $cart, $branchId = null): array
+    protected static function planOptions(array $cart, $branchId = null, $memberId = null): array
     {
+        // Board 2026-12-05 — dealer top-up: an existing dealer's own dealer scheme is offered
+        // from 20 % of its minimum (an ordinary bill, a separate contract).
+        $topUp = $memberId ? app(\App\Services\DealershipService::class)->topUpPlan(Member::find($memberId)) : null;
+        $topUpMin = $topUp ? \App\Services\DealershipService::topUpMinimum($topUp) : 0.0;
+
         // Plan min/max ceilings are INR base; the cart totals are in the branch
         // currency — convert once so the filter agrees with assertPlanCaps.
         $branch = Branch::find($branchId);
@@ -1151,7 +1157,8 @@ class Sales extends Page implements HasForms
         // Board 2026-10-24: schemes limited to Lord's Branches / dealers never show for the other kind.
         return Plan::where('is_active', true)
             ->availableFor($branch?->kindForSchemes(), $branch?->level === 'hq')
-            ->where('min_value', '<=', $grand)
+            ->where(fn ($q) => $q->where('min_value', '<=', $grand)
+                ->when($topUp && $grand + 0.004 >= $topUpMin, fn ($w) => $w->orWhere('id', $topUp->id)))
             ->where(fn ($q) => $q->whereNull('max_value')->orWhere('max_value', '>=', $grand))
             ->when($types !== null, fn ($q) => $q->whereIn('type', $types))
             ->get()
@@ -1163,10 +1170,11 @@ class Sales extends Page implements HasForms
                     return false;   // no live gold rate — PLUS 1 cannot be priced
                 }
             })
-            ->mapWithKeys(function ($p) {
+            ->mapWithKeys(function ($p) use ($topUp, $topUpMin, $grand) {
                 $name = Translatable::pick($p->name) ?: $p->code;
+                $asTopUp = $topUp && $p->id === $topUp->id && $grand + 0.004 < (float) $p->min_value;
 
-                return [$p->id => "{$p->code} — {$name}"];
+                return [$p->id => "{$p->code} — {$name}" . ($asTopUp ? ' · Dealer top-up (from ₹' . \App\Support\Money::group($topUpMin) . ')' : '')];
             })->all();
     }
 

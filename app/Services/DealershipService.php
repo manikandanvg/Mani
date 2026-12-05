@@ -44,6 +44,61 @@ class DealershipService
         return $level;
     }
 
+    /** Board 2026-12-05: a dealer tops up from this share of the minimum of their current dealer scheme. */
+    public const TOP_UP_PCT = 20;
+
+    /**
+     * Dealer top-up (board 2026-12-05). An EXISTING dealer may bill their current dealer scheme
+     * again from 20 % of its minimum: an ordinary bill with its own contract, which raises the
+     * dealer's BV and so the branch's order limit. Any number of times; billed by Head Office or
+     * by the dealer. Returns the scheme the member may top up — null when they are not a dealer.
+     *
+     * "Current dealer scheme" = the dealership plan of the level their branch stands at; when no
+     * active plan sits at that level, the dealership plan of their latest contract.
+     */
+    public function topUpPlan(?Member $member): ?Plan
+    {
+        if (! $member) {
+            return null;
+        }
+        // a dealer RUNS a branch: only a member with a branch login counts (not members.branch_id,
+        // which every member billed at a branch carries)
+        $branchId = User::where('member_code', $member->member_code)->whereNotNull('branch_id')
+            ->orderByRaw("status = 'active' desc")->value('branch_id');
+        $branch = $branchId ? Branch::find($branchId) : null;
+        if ($branch && (! $branch->is_active || $branch->level === 'hq')) {
+            $branch = null;
+        }
+        $plans = Plan::where('is_active', true)->whereNotNull('hid')->orderBy('hid')->get();
+        // A dealer whose branch is not opened yet (it opens when the QR is redeemed) is known by
+        // the dealer contract they hold (user 2026-12-05: BALA-TEST LJW24796).
+        $plan = $branch ? $plans->first(fn (Plan $p) => $branch->level !== null && Branch::levelForHid($p->hid) === $branch->level) : null;
+        if (! $plan) {
+            $latest = \App\Models\Bond::where('member_id', $member->id)->whereIn('plan_id', $plans->pluck('id'))
+                ->orderByDesc('bond_date')->orderByDesc('id')->value('plan_id');
+            $plan = $latest ? $plans->firstWhere('id', $latest) : null;
+        }
+
+        return $plan;
+    }
+
+    /** The least a dealer top-up of this scheme may be billed for (INR base). */
+    public static function topUpMinimum(Plan $plan): float
+    {
+        return round((float) $plan->min_value * self::TOP_UP_PCT / 100, 2);
+    }
+
+    /**
+     * Is this bill a dealer top-up — the dealer's own current scheme, below its minimum but at
+     * least 20 % of it? $grandBase = the bill's grand total in INR base.
+     */
+    public function isTopUp(?Member $member, Plan $plan, float $grandBase): bool
+    {
+        return $plan->hid !== null && $grandBase + 0.004 < (float) $plan->min_value
+            && $grandBase + 0.004 >= self::topUpMinimum($plan)
+            && $this->topUpPlan($member)?->id === $plan->id;
+    }
+
     /** The branch a member operates (their dealer login's branch, else members.branch_id). */
     public function branchOf(Member $member): ?Branch
     {

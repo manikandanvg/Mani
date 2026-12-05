@@ -1,0 +1,383 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Bond;
+use App\Models\Branch;
+use App\Models\CatalogProduct;
+use App\Models\LiveRate;
+use App\Models\Member;
+use App\Models\Plan;
+use App\Models\Rank;
+use App\Models\RedeemableQr;
+use App\Models\RedemptionInvoice;
+use App\Models\ResellerCommission;
+use App\Models\SalesReturn;
+use App\Models\Stock;
+use App\Models\User;
+use App\Services\BranchOrderService;
+use App\Services\DealershipService;
+use App\Services\Redeem\RedemptionCancelService;
+use App\Services\Redeem\RedemptionService;
+use App\Services\SalesReturnService;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Spatie\Permission\Models\Role;
+use Symfony\Component\HttpKernel\Exception\HttpException;
+use Tests\TestCase;
+
+/**
+ * Board 2026-12-05 (file 05-12-2026.md): dealer top-up from 20 % of the scheme minimum, restock
+ * shut until the branch has billed 30 % of its limit, a pending QR taken back for cash stock,
+ * staff phone / MAP ID on the returns and payout tables, and the redemption amount over the QR
+ * worth deducted from the branch cash stock.
+ */
+class Board20261205Test extends TestCase
+{
+    use RefreshDatabase;
+
+    protected Branch $hq;
+
+    protected Branch $branch;
+
+    protected CatalogProduct $coin;
+
+    protected CatalogProduct $cash;
+
+    protected Member $member;
+
+    protected User $admin;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Role::firstOrCreate(['name' => 'distributor']);
+        $this->hq = Branch::create(['id' => 1, 'name' => 'HQ', 'country' => 'IN', 'level' => 'hq', 'is_active' => true]);
+        $this->branch = Branch::create(['name' => 'Taluka Branch', 'city' => 'Salem', 'incharge' => 'Ravi', 'phone' => '0427000000',
+            'country' => 'IN', 'level' => 'taluk', 'is_active' => true]);
+        // 1 g coin: 10,000 metal + 10 % making + 5 % wastage = 11,500, + 3 % GST 345 = 11,845
+        $this->coin = CatalogProduct::create(['code' => 'G1', 'name' => ['en' => '1 g Gold'], 'material' => 'gold', 'default_weight' => 1,
+            'gm_margin' => 50, 'making_charge_pct' => 10, 'wastage_charge_pct' => 5, 'hallmark_charge' => 0, 'gst_pct' => 3, 'is_active' => true]);
+        $this->cash = CatalogProduct::create(['code' => '3', 'name' => ['en' => 'CASH'], 'material' => 'cash', 'default_weight' => 0,
+            'gm_margin' => 0, 'gst_pct' => 0, 'is_active' => true]);
+        LiveRate::create(['country' => 'IN', 'gold' => 10000, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+        $rank = Rank::create(['code' => 'MEMBER', 'name' => ['en' => 'Member'], 'depth' => 0, 'is_active' => true]);
+        $this->member = Member::forceCreate(['member_code' => 'LJT01', 'name' => 'Buyer', 'phone' => '9000000001', 'branch_id' => $this->branch->id,
+            'joined_on' => '2026-01-01', 'placement' => 'level', 'status' => 'active', 'rank_id' => $rank->id]);
+        $this->admin = User::forceCreate(['name' => 'Admin', 'email' => 'hq@example.test', 'password' => bcrypt('x'), 'status' => 'active']);
+        $this->actingAs($this->admin);
+        BranchOrderService::forgetRestockHolds();
+    }
+
+    protected function qr(string $code, float $worth, array $extra = []): RedeemableQr
+    {
+        $plan = Plan::firstOrCreate(['code' => '500'], ['name' => ['en' => 'Plan 500'], 'plan_type' => 1, 'type' => 'digital', 'min_value' => 0, 'allocation_bv' => 100, 'is_active' => true]);
+        $bond = Bond::create(['member_id' => $this->member->id, 'plan_id' => $plan->id, 'branch_id' => $this->branch->id, 'bond_date' => now(),
+            'value' => $worth, 'invoice_no' => 'INV-' . $code, 'status' => 'active']);
+
+        return RedeemableQr::create(array_merge(['bond_id' => $bond->id, 'member_id' => $this->member->id, 'branch_id' => $this->branch->id,
+            'invoice_no' => 'INV-' . $code, 'qr_code' => $code, 'qr_mode' => 'cash', 'kind' => 'billing', 'cash_worth' => $worth, 'status' => 'pending'], $extra));
+    }
+
+    protected function cashStock(?int $branchId = null): float
+    {
+        return (float) Stock::where('branch_id', $branchId ?? $this->branch->id)->where('catalog_product_id', $this->cash->id)->sum('quantity');
+    }
+
+    protected function redeem(RedeemableQr $qr, int $pieces, ?int $branchId = null): RedemptionInvoice
+    {
+        $svc = app(RedemptionService::class);
+        $svc->generateOtp($qr);
+
+        return $svc->redeem(['qr_code' => $qr->qr_code, 'branch_id' => $branchId ?? $this->branch->id, 'otp' => $qr->fresh()->otp,
+            'lines' => [['catalog_product_id' => $this->coin->id, 'unit_weight' => 1, 'quantity' => $pieces]]]);
+    }
+
+    // ---- item 6 ----
+
+    public function test_a_redemption_over_the_qr_worth_is_deducted_from_the_branch_cash_stock(): void
+    {
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 10]);
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->cash->id, 'quantity' => 500]);
+
+        // QR worth 20,000; two coins bill 23,690 → 3,690 over, taken from a cash stock of 500 → −3,190
+        $invoice = $this->redeem($this->qr('QRX1', 20000), 2);
+        $this->assertEquals(23690.0, (float) $invoice->grand_total);
+        $this->assertEquals(3690.0, (float) $invoice->fresh()->excess_amount);
+        $this->assertEquals(-3190.0, $this->cashStock());
+        $this->assertSame(1, DB::table('stock_movements')->where('ref_type', RedemptionService::EXCESS_REF)->where('ref_id', $invoice->id)->count());
+
+        // cancelling the redemption puts the deduction back
+        app(RedemptionCancelService::class)->cancel($invoice, null, 'wrong items');
+        $this->assertEquals(500.0, $this->cashStock());
+    }
+
+    public function test_head_office_and_an_exact_redemption_deduct_nothing(): void
+    {
+        Stock::create(['branch_id' => $this->hq->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 10]);
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 10]);
+
+        $atHq = $this->redeem($this->qr('QRX2', 20000), 2, $this->hq->id);
+        $this->assertNull($atHq->fresh()->excess_amount);
+        $this->assertEquals(0.0, $this->cashStock($this->hq->id));
+
+        $exact = $this->redeem($this->qr('QRX3', 11845), 1);
+        $this->assertNull($exact->fresh()->excess_amount);
+        $this->assertEquals(0.0, $this->cashStock());
+    }
+
+    // ---- item 2 ----
+
+    public function test_restock_is_shut_until_the_branch_has_billed_thirty_percent_of_its_limit(): void
+    {
+        $this->branch->update(['order_limit' => 150000]);
+        $login = User::forceCreate(['name' => 'Dealer', 'email' => 'dealer@example.test', 'password' => bcrypt('x'), 'status' => 'active',
+            'branch_id' => $this->branch->id, 'member_code' => 'LJT01']);
+        $login->assignRole('distributor');
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 10]);
+        $invoice = $this->redeem($this->qr('QRR1', 11845), 1);
+
+        $bill = fn (string $no, float $amount) => DB::table('sales_invoices')->insert(['invoice_no' => $no, 'date' => now()->toDateString(),
+            'customer_member_id' => $this->member->id, 'customer_name' => 'Buyer', 'branch_id' => $this->branch->id, 'grand_total' => $amount,
+            'status' => 'paid', 'created_at' => now(), 'updated_at' => now()]);
+
+        $bill('INV-T-1', 15000);   // 15,000 of the 45,000 needed
+        BranchOrderService::forgetRestockHolds();
+        $hold = BranchOrderService::restockHold($this->branch->id);
+        $this->assertEquals(45000.0, $hold['need']);
+        $this->assertEquals(15000.0, $hold['billed']);
+        try {
+            app(BranchOrderService::class)->createFromRedemption($invoice, $this->admin->id);
+            $this->fail('restock raised below 30 %');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('Restock opens once this branch has billed', $e->getMessage());
+        }
+
+        $bill('INV-T-2', 30000);   // 45,000 reached
+        BranchOrderService::forgetRestockHolds();
+        $this->assertNull(BranchOrderService::restockHold($this->branch->id));
+        $order = app(BranchOrderService::class)->createFromRedemption($invoice, $this->admin->id);
+        $this->assertSame('pending', $order->status);
+
+        // Head Office and a branch with no limit on record are never held
+        $this->assertNull(BranchOrderService::restockHold($this->hq->id));
+        $free = Branch::create(['name' => 'No limit', 'country' => 'IN', 'level' => 'reseller', 'is_active' => true]);
+        $this->assertNull(BranchOrderService::restockHold($free->id));
+    }
+
+    // ---- item 3 ----
+
+    protected function plantQrCode(RedeemableQr $qr, int $pieces, string $code = '123456'): void
+    {
+        Cache::put('sales-return-code:' . $this->branch->id . ':' . $this->member->id, [
+            'hash' => Hash::make($code), 'for' => 'QR:' . $qr->id . '|' . $this->coin->id . 'x' . $pieces, 'attempts' => 0,
+        ], now()->addMinutes(10));
+    }
+
+    public function test_a_pending_qr_is_taken_back_for_cash_stock_without_coins(): void
+    {
+        $svc = app(SalesReturnService::class);
+        $qr = $this->qr('QRS1', 11000);
+        $key = 'QR:' . $qr->id;
+
+        // offered under "Branch bill number", and its holder is found by the distributor search
+        $this->assertArrayHasKey($key, $svc->pendingQrOptions($this->member->id, $this->branch->id));
+        $this->assertTrue($svc->billedMembers($this->branch->id)->whereKey($this->member->id)->exists());
+        $this->assertSame($qr->id, SalesReturnService::qrIdFromBill($key));
+        $this->assertNull(SalesReturnService::qrIdFromBill('INV-RB-0001'));
+
+        // invoice 11,845 − making + wastage 1,500 − GST 345 = 10,000 metal; 845 is over the QR worth → 9,155
+        $quote = $svc->quoteQr($qr->id, $this->branch->id, [['catalog_product_id' => $this->coin->id, 'quantity' => 1]]);
+        $this->assertTrue($quote['ok']);
+        $this->assertEquals([11845.0, 1500.0, 345.0, 845.0, 9155.0], [$quote['grand'], $quote['charges'], $quote['gst'], $quote['excess'], $quote['credit']]);
+
+        $data = ['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'qr_id' => $qr->id,
+            'lines' => [['catalog_product_id' => $this->coin->id, 'quantity' => 1]], 'otp_code' => '123456'];
+        try {
+            $svc->createFromQr($data);
+            $this->fail('saved without a code');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('send the code first', $e->getMessage());
+        }
+        $svc->sendQrCode($this->branch->id, $this->member->id, $qr->id, $data['lines']);
+        $this->assertSame(1, $this->member->notifications()->count());
+
+        $this->plantQrCode($qr, 1);
+        $return = $svc->createFromQr($data);
+
+        // the branch holds no coin at all — none was needed, none moved
+        $this->assertSame(0, Stock::where('catalog_product_id', $this->coin->id)->count());
+        $this->assertEquals(9155.0, $this->cashStock());
+        $this->assertSame(SalesReturn::STATUS_CASH_STOCK, $return->status);
+        $this->assertEquals(9155.0, (float) $return->cash_stock_credit);
+        $this->assertEquals(0.0, (float) $return->convenience_charge);      // no PCR amount on a QR
+        $this->assertFalse(SalesReturnService::awaitsDisbursal($return));
+
+        // the invoice is on record, cancelled; the QR is used; no margin was paid
+        $invoice = RedemptionInvoice::withTrashed()->findOrFail($return->redemption_invoice_id);
+        $this->assertTrue($invoice->trashed());
+        $this->assertSame($return->bill_no, $invoice->invoice_no);
+        $this->assertEquals(11845.0, (float) $invoice->grand_total);
+        $this->assertSame('redeemed', $qr->fresh()->status);
+        $this->assertSame(0, ResellerCommission::count());
+        $this->assertArrayNotHasKey($key, $svc->pendingQrOptions($this->member->id, $this->branch->id));
+
+        // it cannot be taken back, or redeemed, a second time
+        $this->plantQrCode($qr, 1);
+        try {
+            $svc->createFromQr($data);
+            $this->fail('taken back twice');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('only a pending QR', $e->getMessage());
+        }
+    }
+
+    public function test_the_coins_must_cover_the_qr_and_the_qr_must_be_the_distributors(): void
+    {
+        $svc = app(SalesReturnService::class);
+        $qr = $this->qr('QRS2', 20000);
+        $one = [['catalog_product_id' => $this->coin->id, 'quantity' => 1]];
+
+        $this->assertFalse($svc->quoteQr($qr->id, $this->branch->id, $one)['ok']);   // 11,845 < 20,000
+        $this->plantQrCode($qr, 1);
+        try {
+            $svc->createFromQr(['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'qr_id' => $qr->id, 'lines' => $one, 'otp_code' => '123456']);
+            $this->fail('saved below the QR worth');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('below the QR worth', $e->getMessage());
+        }
+
+        $other = Member::forceCreate(['member_code' => 'LJT02', 'name' => 'Other', 'phone' => '9000000002', 'joined_on' => '2026-01-01',
+            'placement' => 'level', 'status' => 'active', 'rank_id' => $this->member->rank_id]);
+        try {
+            $svc->createFromQr(['branch_id' => $this->branch->id, 'member_id' => $other->id, 'qr_id' => $qr->id, 'lines' => $one, 'otp_code' => '123456']);
+            $this->fail('another distributor\'s QR was taken back');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('does not belong', $e->getMessage());
+        }
+        $this->assertSame('pending', $qr->fresh()->status);
+        $this->assertSame(0, SalesReturn::count());
+    }
+
+    public function test_a_settlement_qr_is_priced_at_the_day_its_settlement_closed(): void
+    {
+        LiveRate::query()->delete();
+        LiveRate::create(['country' => 'IN', 'gold' => 8000, 'silver' => 90, 'diamond' => 0, 'source' => 'manual', 'effective_at' => '2026-10-10 10:00:00']);
+        LiveRate::create(['country' => 'IN', 'gold' => 10000, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+        $qr = $this->qr('QRS3', 9000, ['kind' => 'settlement']);
+        DB::table('redeemable_qrs')->where('id', $qr->id)->update(['created_at' => '2026-10-12 12:00:00']);
+
+        $rate = app(RedemptionService::class)->rateForCashReturn($qr->fresh(), 'IN');
+        $this->assertEquals(8000.0, (float) $rate->gold);
+        $this->assertEquals(10000.0, (float) app(RedemptionService::class)->rateFor($qr->fresh(), 'IN')->gold);   // Redeem QR itself is unchanged
+    }
+
+    // ---- item 1 ----
+
+    public function test_a_dealer_tops_up_from_twenty_percent_of_the_minimum_of_their_own_scheme(): void
+    {
+        $taluk = Plan::create(['code' => 'P203', 'name' => ['en' => 'Taluka Dealership'], 'plan_type' => 1, 'type' => 'digital', 'hid' => 4,
+            'min_value' => 500000, 'allocation_bv' => 100, 'is_active' => true]);
+        Plan::create(['code' => 'P204', 'name' => ['en' => 'District Dealership'], 'plan_type' => 1, 'type' => 'digital', 'hid' => 3,
+            'min_value' => 2500000, 'allocation_bv' => 100, 'is_active' => true]);
+        $svc = app(DealershipService::class);
+
+        // a member with no branch and no dealer contract is not a dealer
+        $this->assertNull($svc->topUpPlan($this->member));
+
+        $login = User::forceCreate(['name' => 'Dealer', 'email' => 'dealer@example.test', 'password' => bcrypt('x'), 'status' => 'active',
+            'branch_id' => $this->branch->id, 'member_code' => 'LJT01']);
+        $login->assignRole('distributor');
+        $this->assertSame($taluk->id, $svc->topUpPlan($this->member)?->id);
+        $this->assertEquals(100000.0, DealershipService::topUpMinimum($taluk));
+
+        $this->assertTrue($svc->isTopUp($this->member, $taluk, 100000));
+        $this->assertTrue($svc->isTopUp($this->member, $taluk, 250000));
+        $this->assertFalse($svc->isTopUp($this->member, $taluk, 99999));     // below 20 %
+        $this->assertFalse($svc->isTopUp($this->member, $taluk, 500000));    // a full bill is not a top-up
+
+        // the Sales page offers the scheme for a ₹1,00,000 cart to this dealer only
+        $options = new \ReflectionMethod(\App\Filament\Pages\Sales::class, 'planOptions');
+        $cart = [['catalog_product_id' => $this->cash->id, 'material' => 'cash', 'weight' => 100000, 'rate' => 1]];
+        $this->assertArrayHasKey($taluk->id, $options->invoke(null, $cart, $this->branch->id, $this->member->id));
+        $this->assertStringContainsString('Dealer top-up', $options->invoke(null, $cart, $this->branch->id, $this->member->id)[$taluk->id]);
+        $this->assertArrayNotHasKey($taluk->id, $options->invoke(null, $cart, $this->branch->id, null));
+    }
+
+    public function test_a_top_up_is_an_ordinary_bill_with_its_own_contract_and_raises_the_bv(): void
+    {
+        $this->seed(\Database\Seeders\DatabaseSeeder::class);
+        $plan = Plan::create(['code' => 'PTOPX', 'name' => ['en' => 'Taluka Dealership'], 'plan_type' => 1, 'type' => 'digital', 'hid' => 4,
+            'min_value' => 500000, 'allocation_bv' => 100, 'allocation' => 75, 'validity_months' => 24, 'cbc_value' => 0, 'cbc_count' => 0,
+            'ic_schedule' => [], 'level_schedule' => [], 'level_depth' => 0, 'level_com_duration' => 24, 'billing_margin' => 0, 'is_active' => true]);
+        Plan::where('hid', 4)->whereKeyNot($plan->id)->update(['is_active' => false]);
+        $login = User::forceCreate(['name' => 'Dealer', 'email' => 'dealer@example.test', 'password' => bcrypt('x'), 'status' => 'active',
+            'branch_id' => $this->branch->id, 'member_code' => 'LJT01']);
+        $login->assignRole('distributor');
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->cash->id, 'quantity' => 1000000]);
+        $bvBefore = (float) $this->member->fresh()->bv;
+
+        $bill = fn (float $amount) => app(\App\Services\SalesService::class)->generateInvoice([
+            'branch_id' => $this->branch->id, 'plan_id' => $plan->id, 'customer' => ['member_id' => $this->member->id],
+            'cart' => [['catalog_product_id' => $this->cash->id, 'material' => 'cash', 'weight' => $amount, 'rate' => 1, 'net_total' => $amount, 'grand_total' => $amount]],
+        ]);
+
+        $first = $bill(100000);
+        $second = $bill(150000);   // not once only
+        $this->assertSame(\App\Services\SalesService::REMARK_TOP_UP, $first->fresh()->remarks);
+        $this->assertSame(\App\Services\SalesService::REMARK_TOP_UP, $second->fresh()->remarks);
+        $this->assertSame(2, Bond::where('member_id', $this->member->id)->where('plan_id', $plan->id)->count());   // a contract each
+        $this->assertEquals($bvBefore + 250000, (float) $this->member->fresh()->bv);
+        $this->assertSame('taluk', $this->branch->fresh()->level);
+
+        $this->assertSame('SALES', $bill(500000)->fresh()->remarks);   // a full bill stays a sale
+    }
+
+    // ---- items 4 and 5 ----
+
+    public function test_the_returns_and_payout_tables_show_the_staff_phone_and_the_map_id(): void
+    {
+        $this->assertSame('0427000000', $this->branch->staffPhone());   // no staff record yet → the branch phone
+        $login = User::forceCreate(['name' => 'Dealer', 'email' => 'dealer@example.test', 'phone' => '9876543210', 'password' => bcrypt('x'),
+            'status' => 'active', 'branch_id' => $this->branch->id, 'member_code' => 'LJT01']);
+        $login->assignRole('distributor');
+        $branch = Branch::find($this->branch->id);
+        $fresh = new \ReflectionProperty(Branch::class, 'staffMemo');
+        $fresh->setValue(null, []);
+        $this->assertSame('9876543210', $branch->staffPhone());
+        $this->assertSame('LJT01', $branch->mapId());
+
+        $this->seed(\Database\Seeders\DatabaseSeeder::class);
+        $this->actingAs(User::where('email', 'admin@lordicl.com')->firstOrFail());
+        $return = SalesReturn::create(['return_no' => 'SR-000001', 'branch_id' => $this->branch->id, 'member_id' => $this->member->id,
+            'catalog_product_id' => $this->coin->id, 'material' => 'gold', 'quantity' => 1, 'grams' => 1, 'rate' => 10000, 'credit_value' => 10000,
+            'status' => SalesReturn::STATUS_PENDING]);
+        \Livewire\Livewire::test(\App\Filament\Resources\SalesReturnResource\Pages\ListSalesReturns::class)
+            ->assertCanSeeTableRecords([$return])
+            ->assertTableColumnStateSet('branch_staff_phone', '9876543210', $return)
+            ->assertTableColumnStateSet('branch_map_id', 'LJT01', $return)
+            ->assertTableColumnStateSet('branch_incharge', 'Ravi', $return)
+            ->assertTableColumnStateSet('branch_city', 'Salem', $return)
+            ->searchTable('9876543210')->assertCanSeeTableRecords([$return])
+            ->searchTable('LJT01')->assertCanSeeTableRecords([$return]);
+        \Livewire\Livewire::test(\App\Filament\Resources\StockReturnResource\Pages\ListStockReturns::class)->assertOk();
+
+        $payout = \App\Models\BranchPayoutRequest::forceCreate(['branch_id' => $this->branch->id, 'status' => 'requested', 'rows_count' => 1, 'amount' => 100]);
+        \Livewire\Livewire::test(\App\Filament\Resources\BranchPayoutRequestResource\Pages\ListBranchPayoutRequests::class)
+            ->assertTableColumnStateSet('branch.phone', '9876543210', $payout)
+            ->searchTable('9876543210')->assertCanSeeTableRecords([$payout]);
+
+        // the QR choice shows on the Sales Returns form
+        $qr = $this->qr('QRF1', 11000);
+        $this->plantQrCode($qr, 1);
+        \Livewire\Livewire::test(\App\Filament\Resources\SalesReturnResource\Pages\CreateSalesReturn::class)
+            ->fillForm(['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'bill_no' => 'QR:' . $qr->id])
+            ->assertFormFieldIsVisible('qr_lines')->assertFormFieldIsHidden('collect_on')
+            ->fillForm(['qr_lines' => [['catalog_product_id' => $this->coin->id, 'quantity' => 1]], 'otp_code' => '123456'])
+            ->call('create')->assertHasNoFormErrors();
+        $this->assertSame('redeemed', $qr->fresh()->status);
+        $this->assertEquals(9155.0, $this->cashStock());
+    }
+}

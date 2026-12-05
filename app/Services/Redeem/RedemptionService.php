@@ -285,8 +285,14 @@ class RedemptionService
             $plan = $ctx['plan'];
             $member = $ctx['member'];
             $modeA = $ctx['mode'] === 'A';
+            // Board 2026-12-05: a pending QR taken back on Sales Returns because the coins are not
+            // available. The invoice is raised (and cancelled by the caller) for the record only:
+            // no stock leaves, no margin is paid, no dealer account opens. The distributor's code
+            // was checked by SalesReturnService, so the QR's own OTP is not asked for.
+            $cashReturn = ! empty($data['cash_return']);
+            abort_if($cashReturn && $modeA, 422, 'This QR is a gold / silver purchase bill — take the return on its bill number.');
 
-            abort_unless($this->verifyOtp($qr, $data['otp'] ?? null), 422, 'Invalid or missing OTP.');
+            abort_unless($cashReturn || $this->verifyOtp($qr, $data['otp'] ?? null), 422, 'Invalid or missing OTP.');
 
             // Currency context: the redeeming branch's currency and its INR rate frozen
             // onto the invoice (same policy as SalesService — India = INR/1.0, unchanged).
@@ -300,7 +306,8 @@ class RedemptionService
             // request only in long-lived processes (tests) and would serve stale rows.
             // rateFor() is the ONE rate source — the redeem screen carts with it too, so the
             // invoice is exactly the cart the operator saw (user 2026-11-13, invoice 4598).
-            $rate = $this->rateFor($qr, $country = $branch?->country ?: 'IN');
+            $country = $branch?->country ?: 'IN';
+            $rate = $cashReturn ? $this->rateForCashReturn($qr, $country) : $this->rateFor($qr, $country);
             $market = $this->liveRate($country);
             // Mode B prices from this feed — refuse loudly when the region has no
             // rate row (the zero-rate stub would price every line at 0 and fail the
@@ -334,6 +341,7 @@ class RedemptionService
 
             // Worth gate (Mode B): the invoice must cover at least the QR's worth.
             // cash_worth is INR base; compare in the branch currency at the frozen rate.
+            $worthLocal = 0.0;
             if (! $modeA) {
                 $sym = $branch?->currencySymbol() ?: '₹';
                 $worthLocal = round((float) $qr->cash_worth / $fx, 2);
@@ -390,14 +398,28 @@ class RedemptionService
             }
 
             // Mode B only: move stock out of the redeeming branch + pay the GM margin.
-            if (! $modeA) {
+            if (! $modeA && ! $cashReturn) {
                 $this->deductStock($lines, $branchId, $invoice);
                 $this->payGmMargin($lines, $branchId, $invoice, $member);
+
+                // Board 2026-12-05: the bill came to more than the QR is worth (the price of gold
+                // moved, or the coins do not divide evenly). The dealer collects that difference
+                // from the customer, so it is taken out of the branch's cash stock — which may go
+                // below zero; the branch tops it up through an order request. Head Office excepted.
+                $excess = $worthLocal > 0 ? round($grand - $worthLocal, 2) : 0.0;
+                if ($excess >= 0.01 && $branch?->level !== 'hq') {
+                    $moved = \App\Services\CashStockService::adjust($branchId, -$excess, self::EXCESS_REF, $invoice->id,
+                        'Redemption ' . $invoice->invoice_no . ' billed over the QR worth — difference collected from the customer',
+                        $invoice->created_by);
+                    if ($moved) {
+                        $invoice->forceFill(['excess_amount' => $excess])->save();
+                    }
+                }
             }
 
             // Optional: turn the customer into a dealer seeded with the redeemed stock.
             // The dealer branch inherits the same GSTIN resolved for the buyer.
-            if (! empty($data['create_dealer']) && $ctx['dealer_eligible'] && $member) {
+            if (! $cashReturn && ! empty($data['create_dealer']) && $ctx['dealer_eligible'] && $member) {
                 $dealer = $data['dealer'] ?? [];
                 $dealer['gst_no'] = $buyerGst;
                 $this->openDealerAccount($member, $lines, $dealer, $invoice);
@@ -413,7 +435,8 @@ class RedemptionService
         });
 
         // Redemption acknowledgement (board 2026-08-11: push + inbox) — post-commit.
-        if (! app()->runningUnitTests()) {
+        // (A QR taken back for cash stock is announced by SalesReturnService instead.)
+        if (! app()->runningUnitTests() && empty($data['cash_return'])) {
             \App\Services\Push\Notifier::to($invoice->member, 'redeem',
                 'Gold redeemed — ' . $invoice->invoice_no,
                 'Your QR was redeemed at ' . ($invoice->branch?->name ?? 'the branch')
@@ -611,6 +634,38 @@ class RedemptionService
         foreach (['gold', 'silver'] as $metal) {
             if ($billed[$metal] > 0) {
                 $r->{$metal} = $billed[$metal];
+            }
+        }
+
+        return $r;
+    }
+
+    /** stock_movements.ref_type of the cash-stock deduction for a bill over the QR worth. */
+    public const EXCESS_REF = 'redemption_excess';
+
+    /**
+     * The price a pending QR is taken back at on Sales Returns (board 2026-12-05): a bill QR at
+     * the price of the day it was billed — rateFor() — and a SETTLEMENT QR at the price of the day
+     * its settlement was closed (the day the QR was issued). A settlement QR that carries its own
+     * frozen price keeps it; when no price of that day is on record the billed-date price stands.
+     */
+    public function rateForCashReturn(?RedeemableQr $qr, string $country = 'IN'): LiveRate
+    {
+        $rate = $this->rateFor($qr, $country);
+        if (! $qr || $qr->kind !== 'settlement' || (float) $qr->frozen_rate > 0 || ! $qr->created_at) {
+            return $rate;
+        }
+        $day = LiveRate::where('country', $country)
+            ->where('effective_at', '<=', $qr->created_at->copy()->endOfDay())
+            ->latest('effective_at')->first();
+        if (! $day) {
+            return $rate;
+        }
+        $r = $rate->replicate();
+        $r->exists = true;
+        foreach (['gold', 'silver'] as $metal) {
+            if ((float) $day->{$metal} > 0) {
+                $r->{$metal} = (float) $day->{$metal};
             }
         }
 

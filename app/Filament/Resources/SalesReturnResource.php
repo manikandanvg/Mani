@@ -54,7 +54,42 @@ class SalesReturnResource extends BaseResource
         SalesReturn::STATUS_COLLECTED => 'Collected',
         SalesReturn::STATUS_RELAYED => 'Relayed to supplier',
         SalesReturn::STATUS_CANCELLED => 'Cancelled',
+        SalesReturn::STATUS_CASH_STOCK => 'QR → cash stock',
     ];
+
+    /** Board 2026-12-05: is the "Branch bill number" picked a pending QR (not a bill)? Its id, or null. */
+    protected static function qrId(Get $get): ?int
+    {
+        return SalesReturnService::qrIdFromBill($get('bill_no'));
+    }
+
+    protected static function formBranchId(Get $get): ?int
+    {
+        $u = auth()->user();
+        $id = $u?->isDistributor() ? $u->branch_id : ($get('branch_id') ?: $u?->branch_id);
+
+        return $id ? (int) $id : null;
+    }
+
+    /** What the QR picked comes to with the coins added — shown on the form before saving. */
+    protected static function qrSummary(Get $get): HtmlString|string
+    {
+        $q = app(SalesReturnService::class)->quoteQr(static::qrId($get), static::formBranchId($get), (array) ($get('qr_lines') ?? []));
+        $money = fn (float $v) => '₹' . \App\Support\Money::group($v);
+        $price = '<span class="text-xs text-gray-500">Frozen price'
+            . ($q['date'] ? ' of ' . e(\Illuminate\Support\Carbon::parse($q['date'])->format('d M Y')) : '')
+            . ': Gold ' . $money($q['gold_rate']) . '/g · Silver ' . $money($q['silver_rate']) . '/g</span>';
+        if ($q['lines'] === []) {
+            return new HtmlString('QR worth <b>' . $money($q['worth']) . '</b><br>' . $price);
+        }
+
+        return new HtmlString(
+            'QR worth ' . $money($q['worth']) . ' · Invoice ' . $money($q['grand'])
+            . ($q['ok'] ? '' : ' <span style="color:#dc2626;font-weight:600">— ' . e((string) $q['message']) . '</span>')
+            . '<br>Less making + wastage ' . $money($q['charges']) . ' · GST ' . $money($q['gst'])
+            . ($q['excess'] > 0 ? ' · over the QR worth ' . $money($q['excess']) : '')
+            . '<br><b>Added to the branch cash stock ' . $money($q['credit']) . '</b><br>' . $price);
+    }
 
     protected static function isHq(): bool
     {
@@ -133,24 +168,51 @@ class SalesReturnResource extends BaseResource
                         $u = auth()->user();
                         $branchId = $u?->isDistributor() ? $u->branch_id : ($get('branch_id') ?: $u?->branch_id);
 
-                        return app(SalesReturnService::class)->billOptions($get('member_id') ? (int) $get('member_id') : null, $branchId ? (int) $branchId : null);
+                        $service = app(SalesReturnService::class);
+                        $memberId = $get('member_id') ? (int) $get('member_id') : null;
+                        $branchId = $branchId ? (int) $branchId : null;
+
+                        // Board 2026-12-05: the distributor's pending QRs are offered beside the bills
+                        return $service->billOptions($memberId, $branchId) + $service->pendingQrOptions($memberId, $branchId);
                     })
-                    ->placeholder(fn (Get $get) => $get('member_id') ? 'Pick the bill' : 'Pick the distributor first')
-                    ->noSearchResultsMessage('This distributor has no gold / silver bill at this branch.')
+                    ->placeholder(fn (Get $get) => $get('member_id') ? 'Pick the bill or the pending QR' : 'Pick the distributor first')
+                    ->noSearchResultsMessage('This distributor has no gold / silver bill at this branch and no pending QR.')
                     ->searchable()->native(false)->required()->live()
-                    ->afterStateUpdated(fn (Forms\Set $set) => $set('catalog_product_id', null))
+                    ->afterStateUpdated(function (Forms\Set $set) {
+                        $set('catalog_product_id', null);
+                        $set('qr_lines', []);
+                    })
                     ->rule(fn (Get $get) => function (string $attribute, $value, \Closure $fail) use ($get) {
+                        if (static::qrId($get)) {
+                            return;   // a QR is checked by the service when the return is saved
+                        }
                         $c = static::billCheck($get);
                         if (! $c['ok']) {
                             $fail($c['message']);
                         }
                     }),
+                // A pending QR: the coins it is taken back for — in stock or not (board 2026-12-05).
+                Forms\Components\Repeater::make('qr_lines')->label('Coins for this QR')
+                    ->visible(fn (Get $get) => static::qrId($get) !== null)
+                    ->addActionLabel('Add coin')->reorderable(false)->columns(4)->columnSpanFull()->live()->minItems(1)
+                    ->schema([
+                        Forms\Components\Select::make('catalog_product_id')->label('Coin / item')
+                            ->options(fn () => app(SalesReturnService::class)->qrCoinOptions())
+                            ->searchable()->required()->live()->columnSpan(3),
+                        Forms\Components\TextInput::make('quantity')->label('No. of pieces')
+                            ->numeric()->integer()->minValue(1)->step(1)->default(1)->required()->live(onBlur: true),
+                    ]),
+                Forms\Components\Placeholder::make('qr_summary')->label('QR taken back')
+                    ->visible(fn (Get $get) => static::qrId($get) !== null)->columnSpanFull()
+                    ->content(fn (Get $get) => static::qrSummary($get)),
                 // only the gold / silver items that bill sold — never its cash stock
                 Forms\Components\Select::make('catalog_product_id')->label('Coin / item returned')
+                    ->visible(fn (Get $get) => static::qrId($get) === null)
                     ->options(fn (Get $get) => collect(static::billItems($get))->map(fn ($i) => $i['label'])->all())
                     ->placeholder(fn (Get $get) => static::billItems($get) === [] ? 'Pick the distributor and the bill first' : 'Pick a billed item')
                     ->required()->live()->native(false),
                 Forms\Components\TextInput::make('quantity')->label('No. of coins / pieces')
+                    ->visible(fn (Get $get) => static::qrId($get) === null)
                     ->numeric()->integer()->minValue(1)->required()->live(onBlur: true)
                     ->rule(fn (Get $get) => function (string $attribute, $value, \Closure $fail) use ($get) {
                         $item = static::billItems($get)[(int) $get('catalog_product_id')] ?? null;
@@ -159,8 +221,10 @@ class SalesReturnResource extends BaseResource
                         }
                     }),
                 Forms\Components\DateTimePicker::make('collect_on')->label('Collect on (date & time)')
+                    ->visible(fn (Get $get) => static::qrId($get) === null)
                     ->seconds(false)->native(false),
                 Forms\Components\Placeholder::make('credit')->label('Return value (live rate)')
+                    ->visible(fn (Get $get) => static::qrId($get) === null)
                     ->content(function (Get $get) {
                         if (! $get('catalog_product_id')) {
                             return '—';
@@ -187,8 +251,12 @@ class SalesReturnResource extends BaseResource
                             $u = auth()->user();
                             $branchId = $u?->isDistributor() ? $u->branch_id : ($get('branch_id') ?: $u?->branch_id);
                             try {
-                                app(SalesReturnService::class)->sendCode((int) $branchId, (int) $get('member_id'), $get('bill_no'),
-                                    $get('catalog_product_id') ? (int) $get('catalog_product_id') : null, (float) $get('quantity'));
+                                if ($qrId = static::qrId($get)) {
+                                    app(SalesReturnService::class)->sendQrCode((int) $branchId, (int) $get('member_id'), $qrId, (array) ($get('qr_lines') ?? []));
+                                } else {
+                                    app(SalesReturnService::class)->sendCode((int) $branchId, (int) $get('member_id'), $get('bill_no'),
+                                        $get('catalog_product_id') ? (int) $get('catalog_product_id') : null, (float) $get('quantity'));
+                                }
                             } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
                                 Notification::make()->danger()->title($e->getMessage())->send();
 
@@ -209,6 +277,7 @@ class SalesReturnResource extends BaseResource
                 Tables\Columns\TextColumn::make('return_no')->label('Return #')->searchable()->sortable(),
                 Tables\Columns\TextColumn::make('created_at')->label('Raised')->dateTime()->sortable(),
                 Tables\Columns\TextColumn::make('branch.name')->label('Branch')->searchable()->toggleable(),
+                ...Branch::whoColumns(),
                 Tables\Columns\TextColumn::make('member.name')->label('Customer')
                     ->formatStateUsing(fn ($state, SalesReturn $r) => $r->member ? "{$r->member->name} ({$r->member->member_code})" : '—')
                     ->searchable(query: fn ($query, string $search) => $query->whereHas('member',
@@ -221,12 +290,13 @@ class SalesReturnResource extends BaseResource
                 Tables\Columns\TextColumn::make('convenience_charge')->label('Potential cost-reduction amount (PCR AMOUNT)')->baseMoney()->toggleable(),
                 Tables\Columns\TextColumn::make('total_value')->label('Total')->baseMoney()
                     ->state(fn (SalesReturn $r) => $r->total_value ?? $r->credit_value)->toggleable(),
+                Tables\Columns\TextColumn::make('cash_stock_credit')->label('Added to cash stock')->baseMoney()->placeholder('—')->toggleable(),
                 Tables\Columns\TextColumn::make('collect_on')->label('Collect on')->dateTime('d M Y H:i')->placeholder('—')->sortable(),
                 Tables\Columns\TextColumn::make('status')->badge()
                     ->formatStateUsing(fn ($state) => static::STATUS_LABELS[$state] ?? ucfirst((string) $state))
                     ->color(fn ($state) => match ($state) {
                         SalesReturn::STATUS_COLLECTED => 'info',
-                        SalesReturn::STATUS_RELAYED => 'success',
+                        SalesReturn::STATUS_RELAYED, SalesReturn::STATUS_CASH_STOCK => 'success',
                         SalesReturn::STATUS_CANCELLED => 'danger',
                         default => 'warning',
                     }),
@@ -315,8 +385,13 @@ class SalesReturnResource extends BaseResource
                 Infolists\Components\TextEntry::make('member.name')->label('Customer')
                     ->formatStateUsing(fn ($state, SalesReturn $r) => $r->member ? "{$r->member->name} ({$r->member->member_code})" : '—'),
                 Infolists\Components\TextEntry::make('bill_no')->label('Branch bill number')->copyable()->placeholder('— not given —')
-                    ->helperText(fn (SalesReturn $r) => $r->bill_no
-                        ? app(SalesReturnService::class)->checkBill($r->bill_no, $r->member_id, $r->branch_id)['message'] : null),
+                    ->helperText(fn (SalesReturn $r) => match (true) {
+                        $r->redeemable_qr_id !== null => 'Redemption invoice raised for the QR and cancelled',
+                        filled($r->bill_no) => app(SalesReturnService::class)->checkBill($r->bill_no, $r->member_id, $r->branch_id)['message'],
+                        default => null,
+                    }),
+                Infolists\Components\TextEntry::make('cash_stock_credit')->label('Added to the branch cash stock')->baseMoney()
+                    ->visible(fn (SalesReturn $r) => $r->redeemable_qr_id !== null),
                 Infolists\Components\TextEntry::make('orderRequest.request_no')->label('Applied to order')->placeholder('—'),
                 Infolists\Components\TextEntry::make('catalogProduct.code')->label('Item')->placeholder('—'),
                 Infolists\Components\TextEntry::make('quantity')->label('Coins')->numeric(decimalPlaces: 0),

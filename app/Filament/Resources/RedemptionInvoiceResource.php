@@ -110,6 +110,9 @@ class RedemptionInvoiceResource extends BaseResource
                     ->modalContent(fn (RedemptionInvoice $record) => static::restockPreview($record))
                     ->modalSubmitActionLabel('Confirm & raise order')
                     ->visible(fn (RedemptionInvoice $record) => static::canRestock($record))
+                    // Board 2026-12-05: shut until the branch has billed 30 % of its order limit.
+                    ->disabled(fn (RedemptionInvoice $record) => BranchOrderService::restockHold($record->branch_id) !== null)
+                    ->tooltip(fn (RedemptionInvoice $record) => BranchOrderService::restockHold($record->branch_id)['message'] ?? null)
                     ->action(function (RedemptionInvoice $record) {
                         try {
                             $request = app(BranchOrderService::class)->createFromRedemption($record, auth()->id());

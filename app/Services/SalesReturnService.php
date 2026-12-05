@@ -142,12 +142,18 @@ class SalesReturnService
     /** The code typed on the create form. Passes silently, or stops the save with the reason. */
     public function checkCode(int $branchId, int $memberId, string $billNo, int $catalogProductId, float $qty, string $code): void
     {
+        $this->checkCodeFor($branchId, $memberId, self::codeSubject($billNo, $catalogProductId, $qty), $code);
+    }
+
+    /** One code, one subject: the code is good only for exactly what it was sent for. */
+    protected function checkCodeFor(int $branchId, int $memberId, string $subject, string $code): void
+    {
         $key = self::codeKey($branchId, $memberId);
         $sent = \Illuminate\Support\Facades\Cache::get($key);
         abort_if(blank($code), 422, 'Enter the code sent to the distributor\'s app inbox.');
         abort_unless(is_array($sent), 422, 'No code is waiting for this distributor — send the code first (it is valid for ' . self::CODE_TTL_MINUTES . ' minutes).');
         abort_if(($sent['attempts'] ?? 0) >= self::CODE_MAX_ATTEMPTS, 422, 'Too many wrong tries — send a new code.');
-        abort_unless($sent['for'] === self::codeSubject($billNo, $catalogProductId, $qty), 422,
+        abort_unless($sent['for'] === $subject, 422,
             'The bill, item or pieces changed after the code was sent — send a new code.');
 
         if (! \Illuminate\Support\Facades\Hash::check(trim($code), $sent['hash'])) {
@@ -156,6 +162,301 @@ class SalesReturnService
             abort(422, 'Wrong code.');
         }
         \Illuminate\Support\Facades\Cache::forget($key);   // one code, one return
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Pending QR taken back for cash stock (board 2026-12-05)
+    //
+    // Production is behind and the coins (100 mg, 1 g …) are short. A distributor's PENDING QR —
+    // of a bill or of a settlement — is offered under "Branch bill number". Picking it works like
+    // Redeem QR: the coins the QR would buy are added, whether or not the branch holds them, and
+    // a redemption invoice is raised and at once CANCELLED (every transaction must be on record).
+    // The QR is used up; the invoice value LESS making, wastage and GST goes to the branch's cash
+    // stock (bill 12,850 − 1,580 − 780 = 10,490). Priced at the frozen rate: the bill date for a
+    // bill QR, the settlement's closing date for a settlement QR. Needs the distributor's code.
+    // No PCR amount — that belongs to a return on a bill number only.
+    // ------------------------------------------------------------------------------------------
+
+    /** "Branch bill number" value of a pending QR: QR:{redeemable_qrs.id}. */
+    public const QR_PREFIX = 'QR:';
+
+    public const QR_MOVEMENT_REF = 'qr_cash_return';
+
+    /** The QR id behind a "Branch bill number" value — null when the value is an ordinary bill number. */
+    public static function qrIdFromBill($billNo): ?int
+    {
+        $billNo = trim((string) $billNo);
+        $id = str_starts_with($billNo, self::QR_PREFIX) ? substr($billNo, strlen(self::QR_PREFIX)) : '';
+
+        return $id !== '' && ctype_digit($id) ? (int) $id : null;
+    }
+
+    /**
+     * The distributor's pending QRs this branch may take back — the ones Redeem QR itself would
+     * accept here (a settlement QR at its own branch or Head Office only). A QR of a gold / silver
+     * purchase bill is left out: its coins are on the bill, the return goes on the bill number.
+     *
+     * @return array<string, string> "QR:{id}" => label
+     */
+    public function pendingQrOptions(?int $memberId, ?int $branchId): array
+    {
+        if (! $memberId) {
+            return [];
+        }
+        $redeem = app(\App\Services\Redeem\RedemptionService::class);
+        $out = [];
+        foreach (\App\Models\RedeemableQr::where('member_id', $memberId)->where('status', 'pending')->where('cash_worth', '>', 0)
+            ->orderByDesc('id')->limit(200)->get() as $qr) {
+            try {
+                if ($redeem->lookup($qr->qr_code, $branchId)['mode'] !== 'B') {
+                    continue;
+                }
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException) {
+                continue;   // not redeemable at this branch (or redeemed before)
+            }
+            $kind = match (true) {
+                $qr->kind === 'settlement' => 'Settlement QR',
+                $qr->kind === 'renewal' => 'Gold Saving QR',
+                $qr->source === \App\Models\RedeemableQr::SOURCE_LEGACY => 'Pending QR (old system)',
+                default => 'Bill QR',
+            };
+            $date = $qr->kind === 'settlement' ? $qr->created_at : ($qr->priced_on ?: $qr->created_at);
+            $out[self::QR_PREFIX . $qr->id] = 'QR ' . $qr->qr_code . ' — ' . $kind
+                . (filled($qr->invoice_no) ? ' — bill ' . $qr->invoice_no : '')
+                . ($date ? ' — ' . Carbon::parse($date)->format('d M Y') : '')
+                . ' — ₹' . \App\Support\Money::group((float) $qr->cash_worth);
+        }
+
+        return $out;
+    }
+
+    /** The coins a QR may be taken back for: every active gold / silver coin of the catalogue, in stock or not. */
+    public function qrCoinOptions(): array
+    {
+        return CatalogProduct::where('is_active', true)->whereIn('material', \App\Services\Redeem\RedemptionService::REDEEMABLE_MATERIALS)
+            ->where('default_weight', '>', 0)->orderBy('material')->orderBy('default_weight')->get()
+            ->reject(fn (CatalogProduct $cp) => (bool) $cp->is_custom_order)
+            ->mapWithKeys(fn (CatalogProduct $cp) => [$cp->id => $cp->code . ' — ' . \App\Support\Translatable::pick($cp->name)
+                . ' (' . strtoupper((string) $cp->material) . ' · ' . self::num((float) $cp->default_weight) . ' g/pc)'])->all();
+    }
+
+    /** Form rows → [{catalog_product_id, unit_weight, quantity}], one row per coin, whole pieces. */
+    protected static function qrLines(array $rows): array
+    {
+        $pieces = [];
+        foreach ($rows as $row) {
+            $id = (int) ($row['catalog_product_id'] ?? 0);
+            $qty = (int) ($row['quantity'] ?? 0);
+            if ($id > 0 && $qty > 0) {
+                $pieces[$id] = ($pieces[$id] ?? 0) + $qty;
+            }
+        }
+        ksort($pieces);
+        $weights = CatalogProduct::whereIn('id', array_keys($pieces))->pluck('default_weight', 'id');
+
+        return collect($pieces)->map(fn ($qty, $id) => ['catalog_product_id' => $id, 'unit_weight' => (float) ($weights[$id] ?? 0), 'quantity' => $qty])->values()->all();
+    }
+
+    protected static function qrSubject(int $qrId, array $lines): string
+    {
+        return self::QR_PREFIX . $qrId . '|' . collect($lines)->map(fn ($l) => $l['catalog_product_id'] . 'x' . $l['quantity'])->implode(',');
+    }
+
+    /**
+     * What taking a QR back for these coins comes to, without saving anything.
+     *
+     * `credit` = metal value − what the bill is over the QR worth: coins do not divide a QR evenly,
+     * and the part above its worth is nobody's money (at Redeem QR that part is collected from the
+     * customer and deducted from the cash stock).
+     *
+     * @return array{ok: bool, message: ?string, lines: array, pieces: float, grams: float, metal: float, charges: float, gst: float, grand: float, worth: float, excess: float, credit: float, gold_rate: float, silver_rate: float, date: ?string}
+     */
+    public function quoteQr(?int $qrId, ?int $branchId, array $rows): array
+    {
+        $out = ['ok' => false, 'message' => null, 'lines' => [], 'pieces' => 0.0, 'grams' => 0.0, 'metal' => 0.0, 'charges' => 0.0, 'gst' => 0.0,
+            'grand' => 0.0, 'worth' => 0.0, 'excess' => 0.0, 'credit' => 0.0, 'gold_rate' => 0.0, 'silver_rate' => 0.0, 'date' => null];
+        $qr = $qrId ? \App\Models\RedeemableQr::find($qrId) : null;
+        if (! $qr) {
+            return ['message' => 'Pick the QR first.'] + $out;
+        }
+        $branch = $branchId ? Branch::find($branchId) : null;
+        $redeem = app(\App\Services\Redeem\RedemptionService::class);
+        $rate = $redeem->rateForCashReturn($qr, $branch?->country ?: 'IN');
+        try {
+            $fx = $branch?->fxRateToBase() ?? 1.0;
+        } catch (\RuntimeException) {
+            $fx = 1.0;
+        }
+        $out['worth'] = round((float) $qr->cash_worth / ($fx ?: 1.0), 2);
+        $out['gold_rate'] = (float) ($rate->gold ?? 0);
+        $out['silver_rate'] = (float) ($rate->silver ?? 0);
+        $out['date'] = $qr->kind === 'settlement' && (float) $qr->frozen_rate <= 0
+            ? $qr->created_at?->toDateString()
+            : $redeem->billedRates($qr, $rate)['date'];
+
+        $taxable = 0.0;
+        $gst = 0.0;
+        foreach (self::qrLines($rows) as $row) {
+            $cp = CatalogProduct::find($row['catalog_product_id']);
+            if (! $cp) {
+                continue;
+            }
+            try {
+                $line = $redeem->priceLine($cp, $row['unit_weight'], (float) $row['quantity'], $rate);
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                return ['message' => $e->getMessage()] + $out;
+            }
+            $out['lines'][] = $line;
+            $out['pieces'] += (float) $row['quantity'];
+            $out['grams'] += (float) $row['quantity'] * (float) $row['unit_weight'];
+            $out['metal'] += (float) $line['amount'];
+            $out['charges'] += (float) $line['making'] + (float) $line['wastage'];
+            $taxable += (float) $line['taxable'];
+            $gst += (float) $line['gst'];
+        }
+        if ($out['lines'] === []) {
+            return ['message' => 'Add the coins this QR is taken back for.'] + $out;
+        }
+        $out['gst'] = round($branch ? (float) $branch->taxOn(round($taxable, 2), round($gst, 2))['total'] : $gst, 2);
+        $out['grand'] = round($taxable + $out['gst'], 2);
+        $out['metal'] = round($out['metal'], 2);
+        $out['charges'] = round($out['charges'], 2);
+        $out['grams'] = round($out['grams'], 4);
+        $out['excess'] = max(0.0, round($out['grand'] - $out['worth'], 2));
+        $out['credit'] = max(0.0, round($out['metal'] - $out['excess'], 2));
+        if ($out['grand'] + 0.01 < $out['worth']) {
+            return ['message' => 'The coins come to ₹' . \App\Support\Money::group($out['grand']) . ' — below the QR worth of ₹'
+                . \App\Support\Money::group($out['worth']) . '. Add more.'] + $out;
+        }
+
+        return ['ok' => true] + $out;
+    }
+
+    /** Send the distributor's code for a QR taken back — good for exactly this QR and these coins. */
+    public function sendQrCode(int $branchId, int $memberId, ?int $qrId, array $rows): void
+    {
+        $member = \App\Models\Member::find($memberId);
+        abort_unless($member, 422, 'Pick the distributor first.');
+        $qr = $qrId ? \App\Models\RedeemableQr::find($qrId) : null;
+        abort_unless($qr && (int) $qr->member_id === $memberId && $qr->status === 'pending', 422, 'Pick one of the distributor\'s pending QRs first.');
+        $quote = $this->quoteQr($qrId, $branchId, $rows);
+        abort_unless($quote['ok'], 422, (string) $quote['message']);
+
+        $code = (string) random_int(100000, 999999);
+        \Illuminate\Support\Facades\Cache::put(self::codeKey($branchId, $memberId), [
+            'hash' => \Illuminate\Support\Facades\Hash::make($code),
+            'for' => self::qrSubject($qrId, self::qrLines($rows)),
+            'attempts' => 0,
+        ], now()->addMinutes(self::CODE_TTL_MINUTES));
+
+        \App\Services\Push\Notifier::to(
+            $member,
+            'system',
+            'Sales return code',
+            (Branch::find($branchId)?->name ?? 'Your branch') . ' is taking back your QR ' . $qr->qr_code . ' (₹'
+                . \App\Support\Money::group((float) $qr->cash_worth) . ') without handing over coins. Give the code ' . $code
+                . ' at the counter only if you agree. Valid for ' . self::CODE_TTL_MINUTES . ' minutes.',
+            route: '/inbox',
+            data: ['sensitive' => true],
+        );
+    }
+
+    /**
+     * Take a pending QR back for cash stock.
+     *
+     * @param  array  $data  keys: branch_id, member_id, qr_id, lines[{catalog_product_id, quantity}], otp_code, notes?, created_by?
+     */
+    public function createFromQr(array $data): SalesReturn
+    {
+        $branchId = (int) $data['branch_id'];
+        $memberId = (int) ($data['member_id'] ?? 0);
+        $userId = $data['created_by'] ?? auth()->id();
+        $qr = \App\Models\RedeemableQr::find((int) ($data['qr_id'] ?? 0));
+        abort_unless($qr && $memberId && (int) $qr->member_id === $memberId, 422, 'This QR does not belong to the distributor picked.');
+        abort_unless($qr->status === 'pending', 422, 'This QR is ' . $qr->status . ' — only a pending QR can be taken back.');
+
+        $lines = self::qrLines((array) ($data['lines'] ?? []));
+        $quote = $this->quoteQr($qr->id, $branchId, $lines);
+        abort_unless($quote['ok'], 422, (string) $quote['message']);
+        // everything else is checked before the code is spent — a code is good for one return
+        app(\App\Services\Redeem\RedemptionService::class)->lookup($qr->qr_code, $branchId);
+        $this->checkCodeFor($branchId, $memberId, self::qrSubject($qr->id, $lines), (string) ($data['otp_code'] ?? ''));
+
+        $return = DB::transaction(function () use ($qr, $branchId, $memberId, $userId, $lines, $data) {
+            // 1) the redemption invoice — on record, no stock out, no margin
+            $invoice = app(\App\Services\Redeem\RedemptionService::class)->redeem([
+                'qr_code' => $qr->qr_code, 'branch_id' => $branchId, 'lines' => $lines,
+                'cash_return' => true, 'created_by' => $userId,
+            ]);
+            $metal = round((float) $invoice->lines->sum('amount'), 2);
+            $charges = round((float) $invoice->lines->sum('making') + (float) $invoice->lines->sum('wastage'), 2);
+            $grand = round((float) $invoice->grand_total, 2);
+            $worth = round((float) $qr->cash_worth / (float) ($invoice->fx_rate ?: 1), 2);
+            $excess = max(0.0, round($grand - $worth, 2));
+            $credit = max(0.0, round($metal - $excess, 2));
+            $returnNo = $this->nextReturnNo();
+
+            // 2) … cancelled at once; the QR stays USED
+            if ($qr->kind === 'settlement' && (float) $qr->frozen_rate <= 0 && $qr->created_at) {
+                $invoice->forceFill(['frozen_on' => $qr->created_at->toDateString()]);
+            }
+            $invoice->forceFill([
+                'cancelled_by' => $userId,
+                'cancel_reason' => 'Coins not available — QR taken back on sales return ' . $returnNo . '; value added to the branch cash stock',
+            ])->save();
+            $invoice->delete();
+
+            // 3) the value, less making, wastage and GST, into the branch cash stock
+            $moved = CashStockService::adjust($branchId, $credit, self::QR_MOVEMENT_REF, $invoice->id,
+                'QR ' . $qr->qr_code . ' taken back (' . $returnNo . ', invoice ' . $invoice->invoice_no . ' cancelled) — value less making, wastage and GST',
+                $userId);
+            abort_if($credit > 0 && ! $moved, 422, 'No cash stock item is set up in the catalogue — the value cannot be added to the cash stock.');
+
+            $first = $invoice->lines->first();
+            $return = SalesReturn::create([
+                'return_no' => $returnNo,
+                'branch_id' => $branchId,
+                'bill_no' => $invoice->invoice_no,
+                'member_id' => $memberId,
+                'catalog_product_id' => $invoice->lines->count() === 1 ? $first?->catalog_product_id : null,
+                'material' => $first?->material ?: 'gold',
+                'quantity' => (float) $invoice->lines->sum('quantity'),
+                'grams' => round((float) $invoice->lines->sum(fn ($l) => (float) $l->quantity * (float) $l->unit_weight), 4),
+                'rate' => (float) ($first?->material === 'silver' ? $invoice->frozen_silver_rate : $invoice->frozen_gold_rate),
+                'credit_value' => $credit,
+                'convenience_charge' => 0,
+                'total_value' => $credit,
+                'status' => SalesReturn::STATUS_CASH_STOCK,
+                'redeemable_qr_id' => $qr->id,
+                'redemption_invoice_id' => $invoice->id,
+                'cash_stock_credit' => $credit,
+                'otp_verified_at' => Carbon::now(),
+                'notes' => $data['notes'] ?? null,
+                'created_by' => $userId,
+            ]);
+
+            \App\Services\Activity\ActivityLogger::log('redemption', 'qr_cash_return',
+                sprintf('QR %s taken back on sales return %s — invoice %s raised and cancelled; ₹%s added to the cash stock of branch #%d',
+                    $qr->qr_code, $returnNo, $invoice->invoice_no, \App\Support\Money::group($credit), $branchId),
+                ['subject' => $return, 'details' => ['qr' => $qr->qr_code, 'invoice' => $invoice->invoice_no, 'grand_total' => $grand,
+                    'metal' => $metal, 'making_wastage' => $charges, 'tax' => (float) $invoice->tax_total, 'qr_worth' => $worth,
+                    'over_worth' => $excess, 'cash_stock_credit' => $credit]]);
+
+            return $return;
+        });
+
+        if (! app()->runningUnitTests()) {
+            \App\Services\Push\Notifier::to(
+                $return->member,
+                'redeem',
+                'QR taken back — ' . $return->return_no,
+                'Your QR ' . $qr->qr_code . ' was taken back at ' . ($return->branch?->name ?? 'the branch')
+                    . ' without coins (invoice ' . $return->bill_no . ', cancelled). The QR is now used.',
+                route: '/documents',
+            );
+        }
+
+        return $return;
     }
 
     /** Collected and paid to the branch by Head Office, not yet passed on to the distributor. */
@@ -440,7 +741,10 @@ class SalesReturnService
                 ->whereIn('catalog_products.material', ['gold', 'silver'])
                 ->whereNotNull('redemption_invoices.member_id')
                 ->when($branchId, fn ($q) => $q->where('redemption_invoices.branch_id', $branchId))
-                ->whereNull('redemption_invoices.deleted_at')));
+                ->whereNull('redemption_invoices.deleted_at'))
+            // board 2026-12-05: … or who holds a pending QR that can be taken back for cash stock
+            ->orWhereIn('id', DB::table('redeemable_qrs')->select('member_id')->whereNotNull('member_id')
+                ->where('status', 'pending')->where('cash_worth', '>', 0)));
     }
 
     protected static function num(float $n): string

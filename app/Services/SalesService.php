@@ -38,6 +38,9 @@ class SalesService
     /** Headquarters branch id — bill-margin is not paid for HQ's own bills. */
     public const HQ_BRANCH_ID = 1;
 
+    /** sales_invoices.remarks of a dealer top-up bill (board 2026-12-05). */
+    public const REMARK_TOP_UP = 'TOPUP';   // sales_invoices.remarks is enum('SALES','TOPUP')
+
     /** Redeemable-stock-QR id minted in the current sale, delivered after commit. */
     protected ?int $pendingQr = null;
 
@@ -112,6 +115,11 @@ class SalesService
 
             $this->assertPlanCaps($plan, $member, $grandTotal, $fx, $billDate);
 
+            // Board 2026-12-05 — dealer top-up: the dealer's own dealer scheme billed below its
+            // minimum (from 20 % of it). An ordinary bill in every way — commissions, contract,
+            // BV — only marked, so it can be told apart on the registers.
+            $isTopUp = ! $isNew && app(\App\Services\DealershipService::class)->isTopUp($member, $plan, round($grandTotal * $fx, 2));
+
             // Lord's board 2026-11-13 — Gold Saving joining amounts: PLUS 1 in whole 100 mg
             // pieces at today's price, PLUS 2 in ₹1,500 multiples, PLUS 3 in ₹500 steps.
             $goldSaving = \App\Services\Rd\GoldSavingRules::joining($plan, round($grandTotal * $fx, 2));
@@ -151,7 +159,7 @@ class SalesService
                 'gold_rate' => $data['gold_rate'] ?? 0,
                 'silver_rate' => $data['silver_rate'] ?? 0,
                 'diamond_rate' => $data['diamond_rate'] ?? 0,
-                'remarks' => 'SALES',
+                'remarks' => $isTopUp ? self::REMARK_TOP_UP : 'SALES',
             ]);
 
             foreach ($cart as $line) {

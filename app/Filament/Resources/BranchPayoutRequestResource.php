@@ -88,7 +88,12 @@ class BranchPayoutRequestResource extends BaseResource
                         ->orWhereHas('distributorUser', fn ($u) => $u->where('member_code', 'like', "%{$search}%"))))
                     ->description(fn (BranchPayoutRequest $r) => trim(($r->branch?->city ?? '') . ($r->branch?->level ? ' · ' . (Branch::LEVEL_LABELS[$r->branch->level] ?? $r->branch->level) : ''))),
                 Tables\Columns\TextColumn::make('branch.city')->label('City')->sortable()->searchable()->toggleable(isToggledHiddenByDefault: true),
-                Tables\Columns\TextColumn::make('branch.phone')->label('Phone')->searchable()->copyable()->placeholder('—'),
+                // Board 2026-12-05: the phone of the branch's STAFF record, not the branch's own number.
+                Tables\Columns\TextColumn::make('branch.phone')->label('Phone')->copyable()->placeholder('—')
+                    ->state(fn (BranchPayoutRequest $r) => $r->branch?->staffPhone())
+                    ->searchable(query: fn ($query, string $search) => $query->where(fn ($w) => $w
+                        ->whereIn('branch_payout_requests.branch_id', Branch::idsMatchingStaff($search))
+                        ->orWhereHas('branch', fn ($b) => $b->where('phone', 'like', "%{$search}%")))),
                 Tables\Columns\TextColumn::make('bank')->label('Branch bank details')
                     // Complaint 2026-11-27: this column kept showing the dealer's OLD member bank after
                     // the branch updated its bank on My Bank Details. The branch's own bank account

@@ -215,6 +215,13 @@ class RedemptionCancelService
                 $row->delete();
             }
 
+            // --- what was taken from the cash stock for a bill over the QR worth goes back (2026-12-05) ---
+            if ((float) $invoice->excess_amount > 0) {
+                \App\Services\CashStockService::adjust((int) $invoice->branch_id, (float) $invoice->excess_amount,
+                    RedemptionService::EXCESS_REF, $invoice->id,
+                    'Redemption ' . $invoice->invoice_no . ' cancelled — cash stock deduction returned', $userId);
+            }
+
             // --- the QR is live again ---
             $invoice->qr->update(['status' => $reopenQr ? 'pending' : 'cancelled', 'redeem_branch_id' => null, 'redeemed_at' => null, 'otp' => null, 'otp_sent_at' => null]);
 

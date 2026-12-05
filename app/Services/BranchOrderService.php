@@ -134,8 +134,70 @@ class BranchOrderService
         return [$priced, $cross, $gst];
     }
 
+    /** Board 2026-12-05: share of its order limit a branch must have BILLED before it may restock a redemption. */
+    public const RESTOCK_MIN_BILLED_PCT = 30;
+
+    /** @var array<int, ?array> per-request memo of restockHold() */
+    protected static array $restockHolds = [];
+
+    /**
+     * Board 2026-12-05: branches were opened through Redeem QR and asked Head Office for the
+     * coins back the same day, having billed nothing. "Raise restock order" stays shut on EVERY
+     * redemption invoice of a branch until its own billing reaches 30 % of its order limit
+     * (limit ₹1,50,000 → ₹45,000 billed); from then on it is open.
+     *
+     * Limit = the branch's order limit (User::orderLimit: the one Head Office set, else
+     * max(BV, invested)). Billed = the branch's live sales bills. Head Office, and a branch with
+     * no limit on record, are never held.
+     *
+     * @return array{limit: float, need: float, billed: float, short: float, message: string}|null null = free to restock
+     */
+    public static function restockHold(?int $branchId): ?array
+    {
+        $branchId = (int) $branchId;
+        if ($branchId <= 0) {
+            return null;
+        }
+        if (array_key_exists($branchId, self::$restockHolds)) {
+            return self::$restockHolds[$branchId];
+        }
+        $branch = \App\Models\Branch::find($branchId);
+        if (! $branch || $branch->level === 'hq') {
+            return self::$restockHolds[$branchId] = null;
+        }
+        $login = $branch->distributorUser
+            ?? User::where('branch_id', $branchId)->whereNotNull('member_code')->orderByRaw("status = 'active' desc")->orderBy('id')->first();
+        $limit = $login ? (float) $login->orderLimit() : (float) ($branch->order_limit ?? 0);
+        if ($limit <= 0) {
+            return self::$restockHolds[$branchId] = null;
+        }
+        $need = round($limit * self::RESTOCK_MIN_BILLED_PCT / 100, 2);
+        $billed = round((float) \App\Models\SalesInvoice::where('branch_id', $branchId)
+            ->where(fn ($q) => $q->whereNull('status')->orWhere('status', '!=', 'cancelled'))
+            ->whereNull('cancelled_at')
+            ->selectRaw('COALESCE(SUM(grand_total * COALESCE(fx_rate, 1)), 0) AS billed')->value('billed'), 2);
+        if ($billed + 0.004 >= $need) {
+            return self::$restockHolds[$branchId] = null;
+        }
+
+        return self::$restockHolds[$branchId] = [
+            'limit' => $limit, 'need' => $need, 'billed' => $billed, 'short' => round($need - $billed, 2),
+            'message' => sprintf('Restock opens once this branch has billed ₹%s (%d%% of its limit of ₹%s) — billed so far ₹%s.',
+                \App\Support\Money::group($need), self::RESTOCK_MIN_BILLED_PCT, \App\Support\Money::group($limit), \App\Support\Money::group($billed)),
+        ];
+    }
+
+    /** Tests and long-lived workers: forget the memo. */
+    public static function forgetRestockHolds(): void
+    {
+        self::$restockHolds = [];
+    }
+
     public function createFromRedemption(RedemptionInvoice $invoice, ?int $userId = null): BranchOrderRequest
     {
+        self::forgetRestockHolds();
+        abort_if(($hold = self::restockHold($invoice->branch_id)) !== null, 422, (string) ($hold['message'] ?? ''));
+
         return DB::transaction(function () use ($invoice, $userId) {
             // one restock order per invoice — a new-system one or an old-system LEG- order
             $existing = BranchOrderRequest::where('redemption_invoice_id', $invoice->id)

@@ -363,6 +363,78 @@ class Branch extends Model
 
     public function users() { return $this->hasMany(User::class); }
 
+    /** @var array<int, array{phone: ?string, map: ?string}> per-request memo of staffPhone() / mapId() */
+    protected static array $staffMemo = [];
+
+    /** The branch's own login that the staff columns read: an active one first, the oldest of them. */
+    protected function staffInfo(): array
+    {
+        $id = (int) $this->getKey();
+        if (! isset(self::$staffMemo[$id])) {
+            $logins = User::where('branch_id', $id)->orderByRaw("status = 'active' desc")->orderBy('id')->get(['phone', 'member_code']);
+            self::$staffMemo[$id] = [
+                'phone' => $logins->first(fn ($u) => filled($u->phone))?->phone,
+                'map' => $logins->first(fn ($u) => filled($u->member_code))?->member_code,
+            ];
+        }
+
+        return self::$staffMemo[$id];
+    }
+
+    /**
+     * Board 2026-12-05: the phone shown for a branch is the one on its STAFF record (the branch's
+     * login) — the branch's own phone only when the staff record has none.
+     */
+    public function staffPhone(): ?string
+    {
+        return $this->staffInfo()['phone'] ?: (filled($this->phone) ? (string) $this->phone : null);
+    }
+
+    /** MAP ID = the distributor ID the branch's login is mapped to (legacy ci_users.mapid). */
+    public function mapId(): ?string
+    {
+        return $this->staffInfo()['map'];
+    }
+
+    /** Search helper for the staff-phone / MAP ID columns: branches whose login matches. */
+    public static function idsMatchingStaff(string $search): \Illuminate\Database\Query\Builder
+    {
+        return \Illuminate\Support\Facades\DB::table('users')->select('branch_id')->whereNotNull('branch_id')
+            ->where(fn ($q) => $q->where('phone', 'like', "%{$search}%")->orWhere('member_code', 'like', "%{$search}%"));
+    }
+
+    /**
+     * The four "who is this branch" columns every returns table carries (board 2026-12-05):
+     * Branch Incharge, Staff phone, City, MAP ID. $relation = the record's branch relation.
+     *
+     * @return array<int, \Filament\Tables\Columns\TextColumn>
+     */
+    public static function whoColumns(string $relation = 'branch'): array
+    {
+        $branchOf = fn ($record) => $record->{$relation};
+        $bySearch = fn (string $column) => fn ($query, string $search) => $query->whereHas($relation, fn ($b) => $b->where($column, 'like', "%{$search}%"));
+
+        return [
+            \Filament\Tables\Columns\TextColumn::make($relation . '_incharge')->label('Branch Incharge')
+                ->state(fn ($record) => $branchOf($record)?->incharge)->placeholder('—')->wrap()
+                ->searchable(query: $bySearch('incharge'))->toggleable(),
+            \Filament\Tables\Columns\TextColumn::make($relation . '_staff_phone')->label('Staff phone')
+                ->state(fn ($record) => $branchOf($record)?->staffPhone())->placeholder('—')->copyable()
+                ->searchable(query: fn ($query, string $search) => $query->where(fn ($w) => $w
+                    ->whereIn($query->getModel()->qualifyColumn($query->getModel()->{$relation}()->getForeignKeyName()), static::idsMatchingStaff($search))
+                    ->orWhereHas($relation, fn ($b) => $b->where('phone', 'like', "%{$search}%"))))
+                ->toggleable(),
+            \Filament\Tables\Columns\TextColumn::make($relation . '_city')->label('City')
+                ->state(fn ($record) => $branchOf($record)?->city)->placeholder('—')
+                ->searchable(query: $bySearch('city'))->toggleable(),
+            \Filament\Tables\Columns\TextColumn::make($relation . '_map_id')->label('MAP ID')
+                ->state(fn ($record) => $branchOf($record)?->mapId())->placeholder('—')->copyable()
+                ->searchable(query: fn ($query, string $search) => $query
+                    ->whereIn($query->getModel()->qualifyColumn($query->getModel()->{$relation}()->getForeignKeyName()), static::idsMatchingStaff($search)))
+                ->toggleable(),
+        ];
+    }
+
     /** The branch one hop up the chain that this branch orders stock from. */
     public function sourceBranch() { return $this->belongsTo(Branch::class, 'source_branch_id'); }
 
