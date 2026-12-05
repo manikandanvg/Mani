@@ -93,9 +93,10 @@ class RedemptionInvoiceResource extends BaseResource
             ])
             ->actions([
                 Tables\Actions\Action::make('pdf')
-                    ->label('Tax invoice')
+                    // a cancelled invoice opens too, stamped CANCELLED (user 2026-12-05)
+                    ->label(fn (RedemptionInvoice $record) => $record->trashed() ? 'Cancelled invoice' : 'Tax invoice')
+                    ->color(fn (RedemptionInvoice $record) => $record->trashed() ? 'gray' : 'primary')
                     ->icon('heroicon-o-printer')
-                    ->visible(fn (RedemptionInvoice $record) => ! $record->trashed())
                     ->url(fn (RedemptionInvoice $record) => route('redemption.pdf', $record), shouldOpenInNewTab: true),
                 // Restock: the branch gave out stock on this redemption — raise an order to
                 // its supplier (HQ) for the same items, which replenishes the branch on approval.

@@ -123,8 +123,31 @@ class Sales extends Page implements HasForms
                             ->helperText(fn (Get $get) => self::codeHint($get('referrer_code'))),
                         Hidden::make('upline_code'),
                         Select::make('payment_type')->label('Pay Mode')
-                            ->options(['cash' => 'Cash', 'cheque' => 'Cheque', 'upi' => 'UPI', 'fx' => 'FX'])
-                            ->default('cash')->required(),
+                            // user 2026-12-06: "Cash wallet" — an existing distributor pays the whole bill from their cash wallet
+                            ->options(fn (Get $get) => ['cash' => 'Cash', 'cheque' => 'Cheque', 'upi' => 'UPI', 'fx' => 'FX']
+                                + ($get('mode') === 'existing' ? [\App\Services\SalesService::PAY_WALLET => 'Cash wallet'] : []))
+                            ->default('cash')->required()->live()
+                            ->helperText(fn (Get $get) => $get('payment_type') === \App\Services\SalesService::PAY_WALLET && $get('customer.member_id')
+                                ? 'Cash wallet: ₹' . \App\Support\Money::group((float) (\App\Models\MemberWallet::where('member_id', $get('customer.member_id'))->value('cash_balance') ?? 0))
+                                : null),
+                        // The wallet is the distributor's money: the bill needs the code sent to their app inbox.
+                        TextInput::make('wallet_code')->label("Distributor's code (cash wallet)")
+                            ->visible(fn (Get $get) => $get('payment_type') === \App\Services\SalesService::PAY_WALLET)
+                            ->required()->numeric()->length(6)
+                            ->suffixAction(\Filament\Forms\Components\Actions\Action::make('sendWalletCode')
+                                ->label('Send code')->icon('heroicon-o-paper-airplane')
+                                ->action(function (Get $get) {
+                                    $branch = Branch::find($get('branch_id'));
+                                    try {
+                                        app(\App\Services\SalesService::class)->sendWalletCode((int) $get('branch_id'), (int) $get('customer.member_id'),
+                                            round(self::totals($get('cart') ?? [])['grand'] * ($branch?->fxRateToBase() ?? 1.0), 2));
+                                    } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                                        Notification::make()->danger()->title($e->getMessage())->send();
+
+                                        return;
+                                    }
+                                    Notification::make()->success()->title('Code sent to the distributor\'s app inbox')->send();
+                                })),
                         Textarea::make('payment_reference')->label('Payment Information')->rows(2),
                         // HQ super admin only (user 2026-11-01: the migration day stacked up bills that
                         // must carry that day's date). Everyone else bills on today's date — enforced

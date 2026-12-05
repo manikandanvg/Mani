@@ -161,6 +161,17 @@ class Board20261205Test extends TestCase
         $order = app(BranchOrderService::class)->createFromRedemption($invoice, $this->admin->id);
         $this->assertSame('pending', $order->status);
 
+        // 2026-12-06: the bill that opened the lock is cancelled after the order was raised →
+        // the rule is checked again at approval
+        DB::table('sales_invoices')->where('invoice_no', 'INV-T-2')->update(['status' => 'cancelled', 'cancelled_at' => now()]);
+        try {
+            app(BranchOrderService::class)->approve($order->fresh(), $this->admin->id);
+            $this->fail('restock approved after the bill was cancelled');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('Restock opens once this branch has billed', $e->getMessage());
+        }
+        $this->assertSame('pending', $order->fresh()->status);
+
         // Head Office and a branch with no limit on record are never held
         $this->assertNull(BranchOrderService::restockHold($this->hq->id));
         $free = Branch::create(['name' => 'No limit', 'country' => 'IN', 'level' => 'reseller', 'is_active' => true]);
@@ -209,11 +220,16 @@ class Board20261205Test extends TestCase
 
         // the branch holds no coin at all — none was needed, none moved
         $this->assertSame(0, Stock::where('catalog_product_id', $this->coin->id)->count());
-        $this->assertEquals(9155.0, $this->cashStock());
         $this->assertSame(SalesReturn::STATUS_CASH_STOCK, $return->status);
-        $this->assertEquals(9155.0, (float) $return->cash_stock_credit);
         $this->assertEquals(0.0, (float) $return->convenience_charge);      // no PCR amount on a QR
-        $this->assertFalse(SalesReturnService::awaitsDisbursal($return));
+        // 2026-12-06: the holder does not run this branch → straight into the holder's cash wallet;
+        // the branch gains no cash stock and has nobody left to pay
+        $this->assertEquals(0.0, $this->cashStock());
+        $this->assertNull($return->cash_stock_credit);
+        $this->assertEquals(9155.0, (float) \App\Models\MemberWallet::find($this->member->id)->cash_balance);
+        $this->assertEquals(9155.0, (float) $return->disbursed_amount);
+        $this->assertEquals(0.0, SalesReturnService::payable($return->fresh()));
+        $this->assertFalse(SalesReturnService::awaitsDisbursal($return->fresh()));
 
         // the invoice is on record, cancelled; the QR is used; no margin was paid
         $invoice = RedemptionInvoice::withTrashed()->findOrFail($return->redemption_invoice_id);
@@ -234,6 +250,145 @@ class Board20261205Test extends TestCase
         }
     }
 
+    protected function dealerLogin(string $memberCode = 'LJT01', string $email = 'dealer@example.test'): User
+    {
+        $login = User::forceCreate(['name' => 'Dealer', 'email' => $email, 'password' => bcrypt('x'), 'status' => 'active',
+            'branch_id' => $this->branch->id, 'member_code' => $memberCode]);
+        $login->assignRole('distributor');
+
+        return $login;
+    }
+
+    /** 2026-12-06: a dealer login cannot turn a QR into value on its own word — Head Office approves. */
+    public function test_a_dealers_qr_take_back_waits_for_head_office_and_his_own_qr_goes_to_cash_stock(): void
+    {
+        $svc = app(SalesReturnService::class);
+        $dealer = $this->dealerLogin();          // the QR's holder runs this branch
+        $qr = $this->qr('QRD1', 11000);
+        $data = ['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'qr_id' => $qr->id, 'otp_code' => '123456', 'created_by' => $dealer->id];
+
+        $this->plantQrCode($qr, 1);
+        $return = $svc->createFromQr($data);
+        $this->assertSame(SalesReturn::STATUS_QR_APPROVAL, $return->status);
+        $this->assertEquals(9155.0, (float) $return->total_value);
+        // nothing has happened yet
+        $this->assertSame('pending', $qr->fresh()->status);
+        $this->assertSame(0, RedemptionInvoice::withTrashed()->count());
+        $this->assertEquals(0.0, $this->cashStock());
+        $this->assertEquals(0.0, SalesReturnService::payable($return));
+
+        // not twice, and not approved by the dealer himself
+        $this->plantQrCode($qr, 1);
+        try {
+            $svc->createFromQr($data);
+            $this->fail('the same QR was put on a second return');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('awaiting Head Office approval', $e->getMessage());
+        }
+        try {
+            $svc->approveQr($return, $dealer->id);
+            $this->fail('a dealer approved his own take-back');
+        } catch (HttpException $e) {
+            $this->assertSame(403, $e->getStatusCode());
+        }
+        $this->assertSame('pending', $qr->fresh()->status);
+
+        $return = $svc->approveQr($return, $this->admin->id)->fresh();
+        $this->assertSame(SalesReturn::STATUS_CASH_STOCK, $return->status);
+        $this->assertSame('redeemed', $qr->fresh()->status);
+        $this->assertEquals(9155.0, $this->cashStock());
+        $this->assertEquals(9155.0, (float) $return->cash_stock_credit);
+        $this->assertTrue(RedemptionInvoice::withTrashed()->findOrFail($return->redemption_invoice_id)->trashed());
+        // his own QR: the cash stock is all he gets — "Pay distributor" is not offered on top
+        $this->assertEquals(0.0, SalesReturnService::payable($return));
+        $this->assertNull(\App\Models\MemberWallet::find($this->member->id));
+        try {
+            $svc->approveQr($return, $this->admin->id);
+            $this->fail('approved twice');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('not awaiting approval', $e->getMessage());
+        }
+    }
+
+    public function test_a_dealer_taking_back_another_distributors_qr_pays_that_distributor_and_a_rejection_moves_nothing(): void
+    {
+        $svc = app(SalesReturnService::class);
+        $dealer = $this->dealerLogin('LJT99');   // the dealer is somebody else
+        $qr = $this->qr('QRD2', 11000);
+        $data = ['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'qr_id' => $qr->id, 'otp_code' => '123456', 'created_by' => $dealer->id];
+
+        // rejected: the QR stays pending and can be put on a return again
+        $this->plantQrCode($qr, 1);
+        $rejected = $svc->createFromQr($data);
+        try {
+            $svc->rejectQr($rejected, $dealer->id, 'no');
+            $this->fail('a dealer rejected');
+        } catch (HttpException $e) {
+            $this->assertSame(403, $e->getStatusCode());
+        }
+        $svc->rejectQr($rejected, $this->admin->id, 'Not the holder');
+        $this->assertSame(SalesReturn::STATUS_CANCELLED, $rejected->fresh()->status);
+        $this->assertStringContainsString('Not the holder', $rejected->fresh()->notes);
+        $this->assertSame('pending', $qr->fresh()->status);
+        $this->assertSame(0, RedemptionInvoice::withTrashed()->count());
+
+        $this->plantQrCode($qr, 1);
+        $return = $svc->approveQr($svc->createFromQr($data), $this->admin->id)->fresh();
+        // the value never touches the branch: the distributor is paid, the dealer keeps nothing
+        $this->assertEquals(0.0, $this->cashStock());
+        $this->assertEquals(0.0, (float) $this->branch->fresh()->digi_cash_balance);
+        $this->assertEquals(9155.0, (float) \App\Models\MemberWallet::find($this->member->id)->cash_balance);
+        $this->assertEquals(0.0, SalesReturnService::payable($return));
+        $this->assertSame('redeemed', $qr->fresh()->status);
+
+        // a QR redeemed while the return waited cannot be approved any more
+        $qr2 = $this->qr('QRD3', 11000);
+        $this->plantQrCode($qr2, 1);
+        $late = $svc->createFromQr(['qr_id' => $qr2->id] + $data);
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 5]);
+        $this->redeem($qr2, 1);
+        try {
+            $svc->approveQr($late, $this->admin->id);
+            $this->fail('approved a QR that was redeemed meanwhile');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('no longer pending', $e->getMessage());
+        }
+    }
+
+    public function test_a_dealer_opens_only_his_own_branchs_redemption_invoice(): void
+    {
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 5]);
+        $invoice = $this->redeem($this->qr('QRP1', 11845), 1);
+        $elsewhere = Branch::create(['name' => 'Elsewhere', 'country' => 'IN', 'level' => 'taluk', 'is_active' => true]);
+        $stranger = User::forceCreate(['name' => 'Stranger', 'email' => 'stranger@example.test', 'password' => bcrypt('x'), 'status' => 'active',
+            'branch_id' => $elsewhere->id, 'member_code' => 'LJT77']);
+        $stranger->assignRole('distributor');
+
+        $this->actingAs($stranger)->get(route('redemption.pdf', $invoice))->assertForbidden();
+        $this->actingAs($this->dealerLogin('LJT55'))->get(route('redemption.pdf', $invoice))->assertOk();
+        $this->actingAs($this->admin)->get(route('redemption.pdf', $invoice))->assertOk();
+    }
+
+    public function test_auto_cart_covers_the_qr_with_the_biggest_coins_first(): void
+    {
+        $svc = app(SalesReturnService::class);
+        $mg = CatalogProduct::create(['code' => 'G100', 'name' => ['en' => '100 mg Gold'], 'material' => 'gold', 'default_weight' => 0.1,
+            'gm_margin' => 50, 'making_charge_pct' => 10, 'wastage_charge_pct' => 5, 'hallmark_charge' => 0, 'gst_pct' => 3, 'is_active' => true]);
+        CatalogProduct::create(['code' => 'S10', 'name' => ['en' => '10 g Silver'], 'material' => 'silver', 'default_weight' => 10,
+            'making_charge_pct' => 10, 'wastage_charge_pct' => 5, 'gst_pct' => 3, 'is_active' => true]);
+
+        // 1 g = 11,845 and 100 mg = 1,184.50: worth 30,000 → 2 × 1 g (23,690) + 6 × 100 mg (7,107) = 30,797
+        $qr = $this->qr('QRA1', 30000);
+        $cart = $svc->autoCart($qr->id, $this->branch->id);
+        $this->assertEquals([$this->coin->id => 2, $mg->id => 6], collect($cart)->pluck('quantity', 'catalog_product_id')->all());
+        $quote = $svc->quoteQr($qr->id, $this->branch->id, $cart);
+        $this->assertTrue($quote['ok']);
+        $this->assertLessThan(1184.5, $quote['excess']);   // never a whole small coin over
+
+        // an exact worth takes no extra coin
+        $this->assertEquals([$this->coin->id => 1], collect($svc->autoCart($this->qr('QRA2', 11845)->id, $this->branch->id))->pluck('quantity', 'catalog_product_id')->all());
+    }
+
     public function test_the_coins_must_cover_the_qr_and_the_qr_must_be_the_distributors(): void
     {
         $svc = app(SalesReturnService::class);
@@ -244,9 +399,10 @@ class Board20261205Test extends TestCase
         $this->plantQrCode($qr, 1);
         try {
             $svc->createFromQr(['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'qr_id' => $qr->id, 'lines' => $one, 'otp_code' => '123456']);
-            $this->fail('saved below the QR worth');
+            $this->fail('saved with the coins the form sent');
         } catch (HttpException $e) {
-            $this->assertStringContainsString('below the QR worth', $e->getMessage());
+            // the server bills the auto cart (2 coins), never what the form sent — a code for 1 coin does not fit
+            $this->assertStringContainsString('changed after the code was sent', $e->getMessage());
         }
 
         $other = Member::forceCreate(['member_code' => 'LJT02', 'name' => 'Other', 'phone' => '9000000002', 'joined_on' => '2026-01-01',
@@ -335,6 +491,77 @@ class Board20261205Test extends TestCase
         $this->assertSame('SALES', $bill(500000)->fresh()->remarks);   // a full bill stays a sale
     }
 
+    /** User 2026-12-06: pay mode "Cash wallet" — the whole bill out of the distributor's cash wallet. */
+    public function test_a_bill_is_paid_from_the_distributors_cash_wallet_and_returned_on_cancel(): void
+    {
+        $this->seed(\Database\Seeders\DatabaseSeeder::class);
+        $plan = Plan::create(['code' => 'PWALX', 'name' => ['en' => 'Wallet plan'], 'plan_type' => 1, 'type' => 'digital', 'min_value' => 0,
+            'allocation_bv' => 100, 'allocation' => 75, 'validity_months' => 24, 'cbc_value' => 0, 'cbc_count' => 0,
+            'ic_schedule' => [], 'level_schedule' => [], 'level_depth' => 0, 'level_com_duration' => 24, 'billing_margin' => 0, 'is_active' => true]);
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->cash->id, 'quantity' => 1000000]);
+        \App\Models\MemberWallet::create(['member_id' => $this->member->id, 'cash_balance' => 15000]);
+        $wallet = fn () => (float) \App\Models\MemberWallet::find($this->member->id)->cash_balance;
+        $digi = fn () => (float) $this->branch->fresh()->digi_cash_balance;
+
+        $plant = fn (float $amount) => Cache::put('wallet-pay-code:' . $this->branch->id . ':' . $this->member->id,
+            ['hash' => Hash::make('654321'), 'amount' => $amount, 'attempts' => 0], now()->addMinutes(10));
+        $bill = fn (float $amount, array $customer, ?string $code = '654321') => app(\App\Services\SalesService::class)->generateInvoice([
+            'branch_id' => $this->branch->id, 'plan_id' => $plan->id, 'customer' => $customer, 'payment_type' => 'wallet', 'wallet_code' => $code,
+            'cart' => [['catalog_product_id' => $this->cash->id, 'material' => 'cash', 'weight' => $amount, 'rate' => 1, 'net_total' => $amount, 'grand_total' => $amount]],
+        ]);
+        $refused = function (float $amount, array $customer, string $why) use ($bill) {
+            try {
+                $bill($amount, $customer);
+                $this->fail('billed: ' . $why);
+            } catch (HttpException $e) {
+                $this->assertStringContainsString($why, $e->getMessage());
+            }
+        };
+
+        // nothing leaves the wallet without the distributor's code, and the code is for ONE amount
+        $refused(10000, ['member_id' => $this->member->id], 'send the code first');
+        $plant(5000);
+        $refused(10000, ['member_id' => $this->member->id], 'amount changed after the code was sent');
+        $plant(10000);
+        try {
+            $bill(10000, ['member_id' => $this->member->id], '000000');
+            $this->fail('billed with a wrong code');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('Wrong cash wallet code', $e->getMessage());
+        }
+        app(\App\Services\SalesService::class)->sendWalletCode($this->branch->id, $this->member->id, 10000);
+        $this->assertSame(1, $this->member->notifications()->count());
+
+        $plant(20000);
+        $refused(20000, ['member_id' => $this->member->id], 'this bill needs');     // wallet too small — no part payment
+        $plant(10000);
+        $refused(1000, ['name' => 'New one', 'phone' => '9000000999', 'pan' => 'ABCDE1234F'], 'existing distributor only');
+        $this->assertEquals(15000.0, $wallet());
+        $this->assertSame(0, \App\Models\SalesInvoice::count());
+
+        $invoice = $bill(10000, ['member_id' => $this->member->id]);
+        $this->assertSame('wallet', $invoice->fresh()->payment_type);
+        $this->assertEquals(10000.0, (float) $invoice->fresh()->wallet_paid);
+        $this->assertEquals(5000.0, $wallet());
+        $this->assertEquals(10000.0, $digi());       // the counter took no cash: the branch is credited
+        $this->assertSame(1, Bond::where('invoice_no', $invoice->invoice_no)->count());   // an ordinary bill
+
+        // 2026-12-06: the branch spent the Digi cash it got for the bill → the bill is not cancelled into a minus
+        Branch::whereKey($this->branch->id)->update(['digi_cash_balance' => 4000]);
+        try {
+            app(\App\Services\SalesCancelService::class)->cancel($invoice->fresh(), $this->admin->id, 'test');
+            $this->fail('cancelled into a negative Digi cash');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('must be topped up before the bill can be cancelled', $e->getMessage());
+        }
+        $this->assertEquals(5000.0, $wallet());
+        Branch::whereKey($this->branch->id)->update(['digi_cash_balance' => 10000]);
+
+        app(\App\Services\SalesCancelService::class)->cancel($invoice->fresh(), $this->admin->id, 'test', false, ['force' => true]);
+        $this->assertEquals(15000.0, $wallet());
+        $this->assertEquals(0.0, $digi());
+    }
+
     // ---- items 4 and 5 ----
 
     public function test_the_returns_and_payout_tables_show_the_staff_phone_and_the_map_id(): void
@@ -375,7 +602,8 @@ class Board20261205Test extends TestCase
         \Livewire\Livewire::test(\App\Filament\Resources\SalesReturnResource\Pages\CreateSalesReturn::class)
             ->fillForm(['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'bill_no' => 'QR:' . $qr->id])
             ->assertFormFieldIsVisible('qr_lines')->assertFormFieldIsHidden('collect_on')
-            ->fillForm(['qr_lines' => [['catalog_product_id' => $this->coin->id, 'quantity' => 1]], 'otp_code' => '123456'])
+            // the cart is fixed: rows the browser sends are ignored, the auto cart (1 coin) is billed
+            ->fillForm(['qr_lines' => [['catalog_product_id' => $this->coin->id, 'quantity' => 5]], 'otp_code' => '123456'])
             ->call('create')->assertHasNoFormErrors();
         $this->assertSame('redeemed', $qr->fresh()->status);
         $this->assertEquals(9155.0, $this->cashStock());

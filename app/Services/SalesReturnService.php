@@ -240,6 +240,68 @@ class SalesReturnService
                 . ' (' . strtoupper((string) $cp->material) . ' · ' . self::num((float) $cp->default_weight) . ' g/pc)'])->all();
     }
 
+    /**
+     * Auto cart (user 2026-12-05): the coins that cover a QR's worth with the least over it —
+     * the biggest coins of the QR's metal first, the smallest coin to finish. What it comes to over
+     * the worth is always less than one smallest coin.
+     *
+     * @return array<int, array{catalog_product_id: int, quantity: int}>
+     */
+    public function autoCart(?int $qrId, ?int $branchId): array
+    {
+        $qr = $qrId ? \App\Models\RedeemableQr::find($qrId) : null;
+        if (! $qr) {
+            return [];
+        }
+        $branch = $branchId ? Branch::find($branchId) : null;
+        $redeem = app(\App\Services\Redeem\RedemptionService::class);
+        $rate = $redeem->rateForCashReturn($qr, $branch?->country ?: 'IN');
+        $metal = $qr->qr_mode === 'silver' ? 'silver' : 'gold';
+        try {
+            $fx = $branch?->fxRateToBase() ?? 1.0;
+        } catch (\RuntimeException) {
+            $fx = 1.0;
+        }
+        $left = round((float) $qr->cash_worth / ($fx ?: 1.0), 2);
+
+        // one piece of every coin of that metal, at the price the invoice will carry (charges + tax)
+        $coins = [];
+        foreach (CatalogProduct::whereIn('id', array_keys($this->qrCoinOptions()))->where('material', $metal)->get() as $cp) {
+            try {
+                $line = $redeem->priceLine($cp, (float) $cp->default_weight, 1, $rate);
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException) {
+                continue;   // no making / wastage set for it — cannot be billed
+            }
+            $price = $branch ? round((float) $line['taxable'] + (float) $branch->taxOn((float) $line['taxable'], (float) $line['gst'])['total'], 2) : (float) $line['line_total'];
+            if ($price > 0) {
+                $coins[] = ['id' => (int) $cp->id, 'price' => $price];
+            }
+        }
+        if ($coins === [] || $left <= 0) {
+            return [];
+        }
+        usort($coins, fn ($a, $b) => $b['price'] <=> $a['price']);
+        $smallest = array_pop($coins);
+        $rows = [];
+        foreach ($coins as $coin) {
+            $n = (int) floor(($left + 0.005) / $coin['price']);
+            if ($n > 0) {
+                $rows[$coin['id']] = $n;
+                $left = round($left - $n * $coin['price'], 2);
+            }
+        }
+        if ($left > 0.01) {
+            $rows[$smallest['id']] = (int) ceil(($left - 0.01) / $smallest['price']);
+        }
+        $out = fn () => collect($rows)->map(fn ($n, $id) => ['catalog_product_id' => $id, 'quantity' => $n])->values()->all();
+        // per-line rounding can leave the invoice a few paise short of the worth: one more small coin
+        for ($i = 0; $i < 3 && ! $this->quoteQr($qr->id, $branchId, $out())['ok']; $i++) {
+            $rows[$smallest['id']] = ($rows[$smallest['id']] ?? 0) + 1;
+        }
+
+        return $out();
+    }
+
     /** Form rows → [{catalog_product_id, unit_weight, quantity}], one row per coin, whole pieces. */
     protected static function qrLines(array $rows): array
     {
@@ -362,7 +424,25 @@ class SalesReturnService
     }
 
     /**
-     * Take a pending QR back for cash stock.
+     * Who gets the value of a QR taken back (2026-12-06):
+     *  - the QR's holder RUNS this branch (a dealer's own QR)  → the branch cash stock;
+     *  - anyone else's QR                                       → straight into that distributor's
+     *    cash wallet. The branch then neither gains cash stock nor has to pay anybody — a dealer
+     *    cannot keep the value and leave the distributor unpaid.
+     */
+    public static function qrGoesToCashStock(int $branchId, ?\App\Models\Member $member): bool
+    {
+        return $member !== null && filled($member->member_code)
+            && \App\Models\User::where('branch_id', $branchId)->where('member_code', $member->member_code)->exists();
+    }
+
+    /**
+     * Take a pending QR back without coins.
+     *
+     * Typed by HEAD OFFICE staff it is settled at once. Typed by a DEALER login it only waits —
+     * "Awaiting Head Office approval": nothing is invoiced, the QR stays pending and no value moves
+     * until Head Office approves (approveQr). Without that step a dealer could turn any pending QR
+     * into cash stock on his own word (₹10 crore of pending QRs, 4,900 of them from the old system).
      *
      * @param  array  $data  keys: branch_id, member_id, qr_id, lines[{catalog_product_id, quantity}], otp_code, notes?, created_by?
      */
@@ -374,16 +454,91 @@ class SalesReturnService
         $qr = \App\Models\RedeemableQr::find((int) ($data['qr_id'] ?? 0));
         abort_unless($qr && $memberId && (int) $qr->member_id === $memberId, 422, 'This QR does not belong to the distributor picked.');
         abort_unless($qr->status === 'pending', 422, 'This QR is ' . $qr->status . ' — only a pending QR can be taken back.');
+        $waiting = SalesReturn::where('redeemable_qr_id', $qr->id)->where('status', SalesReturn::STATUS_QR_APPROVAL)->first();
+        abort_if($waiting !== null, 422, 'This QR is already on sales return ' . $waiting?->return_no . ', awaiting Head Office approval.');
 
-        $lines = self::qrLines((array) ($data['lines'] ?? []));
+        // the cart is always the auto cart — never what a form sent (user 2026-12-05)
+        $lines = self::qrLines($this->autoCart($qr->id, $branchId));
         $quote = $this->quoteQr($qr->id, $branchId, $lines);
         abort_unless($quote['ok'], 422, (string) $quote['message']);
         // everything else is checked before the code is spent — a code is good for one return
         app(\App\Services\Redeem\RedemptionService::class)->lookup($qr->qr_code, $branchId);
         $this->checkCodeFor($branchId, $memberId, self::qrSubject($qr->id, $lines), (string) ($data['otp_code'] ?? ''));
 
-        $return = DB::transaction(function () use ($qr, $branchId, $memberId, $userId, $lines, $data) {
-            // 1) the redemption invoice — on record, no stock out, no margin
+        $actor = $userId ? \App\Models\User::find($userId) : null;
+        if (! $actor || $actor->isDistributor()) {
+            $first = $quote['lines'][0] ?? null;
+            $return = SalesReturn::create([
+                'return_no' => $this->nextReturnNo(),
+                'branch_id' => $branchId,
+                'bill_no' => 'QR ' . $qr->qr_code,
+                'member_id' => $memberId,
+                'catalog_product_id' => count($lines) === 1 ? $lines[0]['catalog_product_id'] : null,
+                'material' => $first['material'] ?? 'gold',
+                'quantity' => $quote['pieces'],
+                'grams' => $quote['grams'],
+                'rate' => ($first['material'] ?? 'gold') === 'silver' ? $quote['silver_rate'] : $quote['gold_rate'],
+                'credit_value' => $quote['credit'],
+                'convenience_charge' => 0,
+                'total_value' => $quote['credit'],
+                'status' => SalesReturn::STATUS_QR_APPROVAL,
+                'redeemable_qr_id' => $qr->id,
+                'otp_verified_at' => Carbon::now(),
+                'notes' => $data['notes'] ?? null,
+                'created_by' => $userId,
+            ]);
+            \App\Services\Activity\ActivityLogger::log('redemption', 'qr_cash_return_requested',
+                sprintf('QR %s put on sales return %s by branch #%d — awaiting Head Office approval', $qr->qr_code, $return->return_no, $branchId),
+                ['subject' => $return, 'details' => ['qr' => $qr->qr_code, 'qr_worth' => $quote['worth'], 'value' => $quote['credit']]]);
+
+            return $return;
+        }
+
+        return $this->settleQr($qr, $branchId, $memberId, $userId, null, $data['notes'] ?? null);
+    }
+
+    /** Head Office approves a dealer's QR take-back: only now is it invoiced, the QR used and the value moved. */
+    public function approveQr(SalesReturn $return, ?int $userId = null): SalesReturn
+    {
+        $userId ??= auth()->id();
+        $actor = $userId ? \App\Models\User::find($userId) : null;
+        abort_if(! $actor || $actor->isDistributor(), 403, 'Only Head Office can approve a QR taken back.');
+        abort_unless($return->status === SalesReturn::STATUS_QR_APPROVAL && $return->redeemable_qr_id, 422, 'This return is not awaiting approval.');
+        $qr = \App\Models\RedeemableQr::find($return->redeemable_qr_id);
+        abort_unless($qr && $qr->status === 'pending', 422, 'The QR is no longer pending (' . ($qr->status ?? 'missing') . ') — reject this return.');
+
+        return $this->settleQr($qr, (int) $return->branch_id, (int) $return->member_id, $userId, $return, $return->notes);
+    }
+
+    /** Head Office refuses it: nothing was moved, the QR stays pending and can be redeemed as usual. */
+    public function rejectQr(SalesReturn $return, ?int $userId = null, ?string $reason = null): void
+    {
+        $userId ??= auth()->id();
+        $actor = $userId ? \App\Models\User::find($userId) : null;
+        abort_if(! $actor || $actor->isDistributor(), 403, 'Only Head Office can reject a QR taken back.');
+        abort_unless($return->status === SalesReturn::STATUS_QR_APPROVAL, 422, 'This return is not awaiting approval.');
+        $return->update(['status' => SalesReturn::STATUS_CANCELLED,
+            'notes' => mb_substr(trim(($return->notes ? $return->notes . ' | ' : '') . 'Rejected by Head Office' . ($reason ? ': ' . $reason : '')), 0, 255)]);
+        if (! app()->runningUnitTests()) {
+            \App\Services\Push\Notifier::to($return->member, 'redeem', 'QR take-back not approved — ' . $return->return_no,
+                'Head Office did not approve taking back your ' . $return->bill_no . ($reason ? ' — ' . $reason : '') . '. The QR is still yours and can be redeemed.',
+                route: '/documents');
+        }
+    }
+
+    /**
+     * The take-back itself: redemption invoice raised and cancelled, QR used, value to the branch
+     * cash stock (the dealer's own QR) or to the distributor's cash wallet (anyone else's).
+     */
+    protected function settleQr(\App\Models\RedeemableQr $qr, int $branchId, int $memberId, ?int $userId, ?SalesReturn $existing, ?string $notes): SalesReturn
+    {
+        $return = DB::transaction(function () use ($qr, $branchId, $memberId, $userId, $existing, $notes) {
+            if ($existing) {
+                $existing = SalesReturn::whereKey($existing->id)->lockForUpdate()->firstOrFail();
+                abort_unless($existing->status === SalesReturn::STATUS_QR_APPROVAL, 422, 'This return is not awaiting approval.');
+            }
+            $lines = self::qrLines($this->autoCart($qr->id, $branchId));
+            // 1) the redemption invoice — on record, no stock out, no margin (re-checks the QR)
             $invoice = app(\App\Services\Redeem\RedemptionService::class)->redeem([
                 'qr_code' => $qr->qr_code, 'branch_id' => $branchId, 'lines' => $lines,
                 'cash_return' => true, 'created_by' => $userId,
@@ -394,7 +549,9 @@ class SalesReturnService
             $worth = round((float) $qr->cash_worth / (float) ($invoice->fx_rate ?: 1), 2);
             $excess = max(0.0, round($grand - $worth, 2));
             $credit = max(0.0, round($metal - $excess, 2));
-            $returnNo = $this->nextReturnNo();
+            $returnNo = $existing?->return_no ?? $this->nextReturnNo();
+            $member = \App\Models\Member::find($memberId);
+            $toStock = self::qrGoesToCashStock($branchId, $member);
 
             // 2) … cancelled at once; the QR stays USED
             if ($qr->kind === 'settlement' && (float) $qr->frozen_rate <= 0 && $qr->created_at) {
@@ -402,18 +559,23 @@ class SalesReturnService
             }
             $invoice->forceFill([
                 'cancelled_by' => $userId,
-                'cancel_reason' => 'Coins not available — QR taken back on sales return ' . $returnNo . '; value added to the branch cash stock',
+                'cancel_reason' => 'Coins not available — QR taken back on sales return ' . $returnNo . '; value added to '
+                    . ($toStock ? 'the branch cash stock' : 'the distributor\'s cash wallet'),
             ])->save();
             $invoice->delete();
 
-            // 3) the value, less making, wastage and GST, into the branch cash stock
-            $moved = CashStockService::adjust($branchId, $credit, self::QR_MOVEMENT_REF, $invoice->id,
-                'QR ' . $qr->qr_code . ' taken back (' . $returnNo . ', invoice ' . $invoice->invoice_no . ' cancelled) — value less making, wastage and GST',
-                $userId);
-            abort_if($credit > 0 && ! $moved, 422, 'No cash stock item is set up in the catalogue — the value cannot be added to the cash stock.');
+            // 3) the value, less making, wastage and GST
+            if ($toStock) {
+                $moved = CashStockService::adjust($branchId, $credit, self::QR_MOVEMENT_REF, $invoice->id,
+                    'QR ' . $qr->qr_code . ' taken back (' . $returnNo . ', invoice ' . $invoice->invoice_no . ' cancelled) — value less making, wastage and GST',
+                    $userId);
+                abort_if($credit > 0 && ! $moved, 422, 'No cash stock item is set up in the catalogue — the value cannot be added to the cash stock.');
+            } elseif ($credit > 0) {
+                \App\Models\MemberWallet::firstOrCreate(['member_id' => $memberId])->increment('cash_balance', $credit);
+            }
 
             $first = $invoice->lines->first();
-            $return = SalesReturn::create([
+            $fields = [
                 'return_no' => $returnNo,
                 'branch_id' => $branchId,
                 'bill_no' => $invoice->invoice_no,
@@ -429,18 +591,26 @@ class SalesReturnService
                 'status' => SalesReturn::STATUS_CASH_STOCK,
                 'redeemable_qr_id' => $qr->id,
                 'redemption_invoice_id' => $invoice->id,
-                'cash_stock_credit' => $credit,
-                'otp_verified_at' => Carbon::now(),
-                'notes' => $data['notes'] ?? null,
-                'created_by' => $userId,
-            ]);
+                'cash_stock_credit' => $toStock ? $credit : null,
+                'disbursed_amount' => $toStock ? null : $credit,
+                'disbursed_at' => $toStock ? null : Carbon::now(),
+                'disbursed_by' => $toStock ? null : $userId,
+                'notes' => $notes,
+            ];
+            if ($existing) {
+                $existing->update($fields);
+                $return = $existing;
+            } else {
+                $return = SalesReturn::create($fields + ['otp_verified_at' => Carbon::now(), 'created_by' => $userId]);
+            }
 
             \App\Services\Activity\ActivityLogger::log('redemption', 'qr_cash_return',
-                sprintf('QR %s taken back on sales return %s — invoice %s raised and cancelled; ₹%s added to the cash stock of branch #%d',
-                    $qr->qr_code, $returnNo, $invoice->invoice_no, \App\Support\Money::group($credit), $branchId),
+                sprintf('QR %s taken back on sales return %s — invoice %s raised and cancelled; ₹%s added to %s',
+                    $qr->qr_code, $returnNo, $invoice->invoice_no, \App\Support\Money::group($credit),
+                    $toStock ? 'the cash stock of branch #' . $branchId : 'the cash wallet of ' . ($member?->member_code ?? 'the distributor')),
                 ['subject' => $return, 'details' => ['qr' => $qr->qr_code, 'invoice' => $invoice->invoice_no, 'grand_total' => $grand,
                     'metal' => $metal, 'making_wastage' => $charges, 'tax' => (float) $invoice->tax_total, 'qr_worth' => $worth,
-                    'over_worth' => $excess, 'cash_stock_credit' => $credit]]);
+                    'over_worth' => $excess, 'value' => $credit, 'to' => $toStock ? 'cash_stock' : 'wallet', 'approved' => (bool) $existing]]);
 
             return $return;
         });
@@ -451,7 +621,8 @@ class SalesReturnService
                 'redeem',
                 'QR taken back — ' . $return->return_no,
                 'Your QR ' . $qr->qr_code . ' was taken back at ' . ($return->branch?->name ?? 'the branch')
-                    . ' without coins (invoice ' . $return->bill_no . ', cancelled). The QR is now used.',
+                    . ' without coins (invoice ' . $return->bill_no . ', cancelled). The QR is now used.'
+                    . ($return->disbursed_at ? ' ₹' . \App\Support\Money::group((float) $return->disbursed_amount) . ' was added to your cash wallet.' : ''),
                 route: '/documents',
             );
         }
@@ -459,11 +630,30 @@ class SalesReturnService
         return $return;
     }
 
+    /**
+     * What the distributor is still to be paid on this return — 0 when nothing, or already paid.
+     * A bill return: what Head Office paid the branch on collection. A QR taken back for cash
+     * stock (user 2026-12-05): the value that went to the branch cash stock.
+     */
+    public static function payable(SalesReturn $return): float
+    {
+        if ($return->disbursed_at !== null || $return->member_id === null) {
+            return 0.0;
+        }
+        if ($return->redeemable_qr_id !== null) {
+            // a dealer's OWN QR went to his cash stock and that is all he gets — never the wallet as well
+            return $return->status === SalesReturn::STATUS_CASH_STOCK
+                && ! self::qrGoesToCashStock((int) $return->branch_id, $return->member)
+                ? round((float) $return->cash_stock_credit, 2) : 0.0;
+        }
+
+        return $return->settled_at !== null ? round((float) $return->settled_amount, 2) : 0.0;
+    }
+
     /** Collected and paid to the branch by Head Office, not yet passed on to the distributor. */
     public static function awaitsDisbursal(SalesReturn $return): bool
     {
-        return $return->settled_at !== null && (float) $return->settled_amount > 0
-            && $return->disbursed_at === null && $return->member_id !== null;
+        return self::payable($return) > 0;
     }
 
     /**
@@ -476,13 +666,16 @@ class SalesReturnService
         DB::transaction(function () use ($return, $userId, &$amount) {
             $return = SalesReturn::whereKey($return->id)->lockForUpdate()->firstOrFail();
             abort_unless(self::awaitsDisbursal($return), 422, 'Nothing to pay on this return.');
-            $amount = round((float) $return->settled_amount, 2);
+            $amount = self::payable($return);
 
+            // Head Office does not pay itself: a return taken at Head Office goes straight to the wallet
             $branch = Branch::whereKey($return->branch_id)->lockForUpdate()->firstOrFail();
-            abort_if((float) $branch->digi_cash_balance + 0.005 < $amount, 422,
-                'The branch Digi cash holds ₹' . \App\Support\Money::group((float) $branch->digi_cash_balance)
-                . ' — ₹' . \App\Support\Money::group($amount) . ' is needed to pay this return.');
-            $branch->decrement('digi_cash_balance', $amount);
+            if ($branch->level !== 'hq') {
+                abort_if((float) $branch->digi_cash_balance + 0.005 < $amount, 422,
+                    'The branch Digi cash holds ₹' . \App\Support\Money::group((float) $branch->digi_cash_balance)
+                    . ' — ₹' . \App\Support\Money::group($amount) . ' is needed to pay this return.');
+                $branch->decrement('digi_cash_balance', $amount);
+            }
 
             $wallet = \App\Models\MemberWallet::firstOrCreate(['member_id' => $return->member_id]);
             $wallet->increment('cash_balance', $amount);

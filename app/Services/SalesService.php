@@ -41,6 +41,93 @@ class SalesService
     /** sales_invoices.remarks of a dealer top-up bill (board 2026-12-05). */
     public const REMARK_TOP_UP = 'TOPUP';   // sales_invoices.remarks is enum('SALES','TOPUP')
 
+    /** sales_invoices.payment_type of a bill paid from the distributor's cash wallet (user 2026-12-06). */
+    public const PAY_WALLET = 'wallet';
+
+    /**
+     * Pay a bill from the distributor's CASH WALLET (user 2026-12-06) — e.g. the money a sales
+     * return put there, used for a dealer top-up. The WHOLE bill comes out of the wallet (no part
+     * payment); an existing distributor only. The counter collected no cash, so the bill amount is
+     * credited to the billing branch's Digi cash (Head Office does not pay itself). Returns what
+     * left the wallet, in INR base.
+     */
+    protected function payFromWallet(Member $member, bool $isNew, float $grandTotal, float $fx, int $branchId, ?\App\Models\Branch $branch, ?string $code = null): float
+    {
+        abort_if($isNew, 422, 'Cash wallet can pay the bill of an existing distributor only.');
+        $due = round($grandTotal * $fx, 2);
+        // The wallet is the DISTRIBUTOR's money: nothing leaves it on the biller's word alone.
+        $this->checkWalletCode($branchId, (int) $member->id, $due, (string) $code);
+        $wallet = \App\Models\MemberWallet::where('member_id', $member->id)->lockForUpdate()->first();
+        $held = (float) ($wallet->cash_balance ?? 0);
+        abort_if(! $wallet || $held + 0.005 < $due, 422, sprintf(
+            'The cash wallet of %s holds ₹%s — this bill needs ₹%s. Cash wallet pays the whole bill, not a part of it.',
+            $member->member_code, \App\Support\Money::group($held), \App\Support\Money::group($due)));
+        $wallet->decrement('cash_balance', $due);
+        DB::afterCommit(fn () => \App\Services\Push\Notifier::to($member, 'wallet',
+            'Bill paid from your cash wallet — ₹' . \App\Support\Money::group($due),
+            '₹' . \App\Support\Money::group($due) . ' left your cash wallet for a bill at ' . ($branch?->name ?? 'the branch')
+                . '. Balance ₹' . \App\Support\Money::group($held - $due) . '.',
+            route: '/wallet'));
+        if ($branch && $branch->level !== 'hq') {
+            \App\Models\Branch::whereKey($branchId)->increment('digi_cash_balance', round($grandTotal, 2));
+        }
+
+        return $due;
+    }
+
+    public const WALLET_CODE_TTL_MINUTES = 10;
+
+    public const WALLET_CODE_MAX_ATTEMPTS = 5;
+
+    protected static function walletCodeKey(int $branchId, int $memberId): string
+    {
+        return 'wallet-pay-code:' . $branchId . ':' . $memberId;
+    }
+
+    /**
+     * Send the distributor the code that lets THIS branch take THIS amount from their cash wallet
+     * for a bill — to their app inbox, like the sales return code. Without it a biller could pay
+     * any bill out of any distributor's wallet.
+     */
+    public function sendWalletCode(int $branchId, int $memberId, float $amountBase): void
+    {
+        $member = Member::find($memberId);
+        abort_unless($member, 422, 'Pick the existing distributor first.');
+        $amountBase = round($amountBase, 2);
+        abort_if($amountBase <= 0, 422, 'Add the items to the cart first — the code is for the bill amount.');
+        $held = (float) (\App\Models\MemberWallet::where('member_id', $memberId)->value('cash_balance') ?? 0);
+        abort_if($held + 0.005 < $amountBase, 422, 'The cash wallet holds ₹' . \App\Support\Money::group($held)
+            . ' — this bill needs ₹' . \App\Support\Money::group($amountBase) . '.');
+
+        $code = (string) random_int(100000, 999999);
+        \Illuminate\Support\Facades\Cache::put(self::walletCodeKey($branchId, $memberId), [
+            'hash' => \Illuminate\Support\Facades\Hash::make($code), 'amount' => $amountBase, 'attempts' => 0,
+        ], now()->addMinutes(self::WALLET_CODE_TTL_MINUTES));
+
+        \App\Services\Push\Notifier::to($member, 'system', 'Cash wallet payment code',
+            (\App\Models\Branch::find($branchId)?->name ?? 'A branch') . ' is billing ₹' . \App\Support\Money::group($amountBase)
+                . ' to be paid from YOUR cash wallet. Give the code ' . $code . ' at the counter only if you agree. Valid for '
+                . self::WALLET_CODE_TTL_MINUTES . ' minutes.',
+            route: '/inbox', data: ['sensitive' => true]);
+    }
+
+    /** One code, one bill, one amount. Passes silently or stops the bill with the reason. */
+    protected function checkWalletCode(int $branchId, int $memberId, float $due, string $code): void
+    {
+        $key = self::walletCodeKey($branchId, $memberId);
+        $sent = \Illuminate\Support\Facades\Cache::get($key);
+        abort_if(blank($code), 422, 'Enter the code sent to the distributor\'s app inbox for the cash wallet payment.');
+        abort_unless(is_array($sent), 422, 'No cash wallet code is waiting for this distributor — send the code first (valid for ' . self::WALLET_CODE_TTL_MINUTES . ' minutes).');
+        abort_if(($sent['attempts'] ?? 0) >= self::WALLET_CODE_MAX_ATTEMPTS, 422, 'Too many wrong tries — send a new code.');
+        abort_if(abs((float) $sent['amount'] - $due) > 1.0, 422, 'The bill amount changed after the code was sent — send a new code.');
+        if (! \Illuminate\Support\Facades\Hash::check(trim($code), $sent['hash'])) {
+            $sent['attempts'] = ($sent['attempts'] ?? 0) + 1;
+            \Illuminate\Support\Facades\Cache::put($key, $sent, now()->addMinutes(self::WALLET_CODE_TTL_MINUTES));
+            abort(422, 'Wrong cash wallet code.');
+        }
+        \Illuminate\Support\Facades\Cache::forget($key);
+    }
+
     /** Redeemable-stock-QR id minted in the current sale, delivered after commit. */
     protected ?int $pendingQr = null;
 
@@ -135,6 +222,10 @@ class SalesService
             // included — which legacy kept on the bond as epinvalue. Same INR base here.
             $grandBase = round($grandTotal * $fx, 2);
 
+            $walletPaid = ($data['payment_type'] ?? 'cash') === self::PAY_WALLET
+                ? $this->payFromWallet($member, $isNew, $grandTotal, $fx, (int) $branchId, $branch, $data['wallet_code'] ?? null)
+                : null;
+
             // --- invoice (amounts stored in the branch currency, stamped with code + rate) ---
             $invoice = SalesInvoice::create([
                 'invoice_no' => $this->nextInvoiceNo($branchId),
@@ -155,6 +246,7 @@ class SalesService
                 'currency_code' => $currency,
                 'fx_rate' => $fx,
                 'payment_type' => $data['payment_type'] ?? 'cash',
+                'wallet_paid' => $walletPaid,
                 'payment_reference' => $data['payment_reference'] ?? null,
                 'gold_rate' => $data['gold_rate'] ?? 0,
                 'silver_rate' => $data['silver_rate'] ?? 0,

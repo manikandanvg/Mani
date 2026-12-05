@@ -44,7 +44,8 @@ class SalesReturnResource extends BaseResource
 
     public static function getNavigationBadge(): ?string
     {
-        $n = static::getEloquentQuery()->where('status', SalesReturn::STATUS_PENDING)->count();
+        $n = static::getEloquentQuery()->whereIn('status', static::isHq()
+            ? [SalesReturn::STATUS_PENDING, SalesReturn::STATUS_QR_APPROVAL] : [SalesReturn::STATUS_PENDING])->count();
 
         return $n > 0 ? (string) $n : null;
     }
@@ -54,7 +55,8 @@ class SalesReturnResource extends BaseResource
         SalesReturn::STATUS_COLLECTED => 'Collected',
         SalesReturn::STATUS_RELAYED => 'Relayed to supplier',
         SalesReturn::STATUS_CANCELLED => 'Cancelled',
-        SalesReturn::STATUS_CASH_STOCK => 'QR → cash stock',
+        SalesReturn::STATUS_CASH_STOCK => 'QR taken back',
+        SalesReturn::STATUS_QR_APPROVAL => 'QR — awaiting Head Office approval',
     ];
 
     /** Board 2026-12-05: is the "Branch bill number" picked a pending QR (not a bill)? Its id, or null. */
@@ -74,7 +76,8 @@ class SalesReturnResource extends BaseResource
     /** What the QR picked comes to with the coins added — shown on the form before saving. */
     protected static function qrSummary(Get $get): HtmlString|string
     {
-        $q = app(SalesReturnService::class)->quoteQr(static::qrId($get), static::formBranchId($get), (array) ($get('qr_lines') ?? []));
+        $q = app(SalesReturnService::class)->quoteQr(static::qrId($get), static::formBranchId($get),
+            app(SalesReturnService::class)->autoCart(static::qrId($get), static::formBranchId($get)));
         $money = fn (float $v) => '₹' . \App\Support\Money::group($v);
         $price = '<span class="text-xs text-gray-500">Frozen price'
             . ($q['date'] ? ' of ' . e(\Illuminate\Support\Carbon::parse($q['date'])->format('d M Y')) : '')
@@ -88,7 +91,9 @@ class SalesReturnResource extends BaseResource
             . ($q['ok'] ? '' : ' <span style="color:#dc2626;font-weight:600">— ' . e((string) $q['message']) . '</span>')
             . '<br>Less making + wastage ' . $money($q['charges']) . ' · GST ' . $money($q['gst'])
             . ($q['excess'] > 0 ? ' · over the QR worth ' . $money($q['excess']) : '')
-            . '<br><b>Added to the branch cash stock ' . $money($q['credit']) . '</b><br>' . $price);
+            . '<br><b>' . (SalesReturnService::qrGoesToCashStock((int) static::formBranchId($get), \App\Models\Member::find($get('member_id')))
+                ? 'Added to the branch cash stock ' : 'Added to the distributor\'s cash wallet ') . $money($q['credit']) . '</b>'
+            . (auth()->user()?->isDistributor() ? ' — after Head Office approval' : '') . '<br>' . $price);
     }
 
     protected static function isHq(): bool
@@ -132,8 +137,15 @@ class SalesReturnResource extends BaseResource
         return $form->schema([
             Forms\Components\Section::make('Customer return')->columns(2)->schema([
                 Forms\Components\Select::make('branch_id')->label('Branch')
-                    ->options(fn () => Branch::fullOptions(true))
-                    ->default(fn () => auth()->user()?->branch_id)
+                    // User 2026-12-05: Head Office FIRST and named as such — some settlements are
+                    // done at Head Office, and it was lost among 1,180 "LORD JEWELLER" rows.
+                    ->options(function () {
+                        $hq = Branch::where('level', 'hq')->orderBy('id')->get()
+                            ->mapWithKeys(fn (Branch $b) => [$b->id => 'Head Office — ' . $b->pickLabel()])->all();
+
+                        return $hq + Branch::fullOptions(true);
+                    })
+                    ->default(fn () => auth()->user()?->branch_id ?: Branch::where('level', 'hq')->orderBy('id')->value('id'))
                     ->visible(fn () => static::isHq())
                     ->searchable()->required()->live()
                     ->afterStateUpdated(function (Forms\Set $set) {
@@ -178,9 +190,10 @@ class SalesReturnResource extends BaseResource
                     ->placeholder(fn (Get $get) => $get('member_id') ? 'Pick the bill or the pending QR' : 'Pick the distributor first')
                     ->noSearchResultsMessage('This distributor has no gold / silver bill at this branch and no pending QR.')
                     ->searchable()->native(false)->required()->live()
-                    ->afterStateUpdated(function (Forms\Set $set) {
+                    ->afterStateUpdated(function (Forms\Set $set, Get $get) {
                         $set('catalog_product_id', null);
-                        $set('qr_lines', []);
+                        // user 2026-12-05: auto cart — the coins that cover the QR are filled in at once
+                        $set('qr_lines', app(SalesReturnService::class)->autoCart(static::qrId($get), static::formBranchId($get)));
                     })
                     ->rule(fn (Get $get) => function (string $attribute, $value, \Closure $fail) use ($get) {
                         if (static::qrId($get)) {
@@ -194,13 +207,15 @@ class SalesReturnResource extends BaseResource
                 // A pending QR: the coins it is taken back for — in stock or not (board 2026-12-05).
                 Forms\Components\Repeater::make('qr_lines')->label('Coins for this QR')
                     ->visible(fn (Get $get) => static::qrId($get) !== null)
-                    ->addActionLabel('Add coin')->reorderable(false)->columns(4)->columnSpanFull()->live()->minItems(1)
+                    // user 2026-12-05: the auto cart is FIXED — the operator cannot add, remove or change a coin
+                    // (the service bills the auto cart whatever the browser sends back)
+                    ->addable(false)->deletable(false)->reorderable(false)->columns(4)->columnSpanFull()->live()->minItems(1)
                     ->schema([
                         Forms\Components\Select::make('catalog_product_id')->label('Coin / item')
                             ->options(fn () => app(SalesReturnService::class)->qrCoinOptions())
-                            ->searchable()->required()->live()->columnSpan(3),
+                            ->disabled()->dehydrated()->columnSpan(3),
                         Forms\Components\TextInput::make('quantity')->label('No. of pieces')
-                            ->numeric()->integer()->minValue(1)->step(1)->default(1)->required()->live(onBlur: true),
+                            ->numeric()->readOnly()->dehydrated(),
                     ]),
                 Forms\Components\Placeholder::make('qr_summary')->label('QR taken back')
                     ->visible(fn (Get $get) => static::qrId($get) !== null)->columnSpanFull()
@@ -252,7 +267,8 @@ class SalesReturnResource extends BaseResource
                             $branchId = $u?->isDistributor() ? $u->branch_id : ($get('branch_id') ?: $u?->branch_id);
                             try {
                                 if ($qrId = static::qrId($get)) {
-                                    app(SalesReturnService::class)->sendQrCode((int) $branchId, (int) $get('member_id'), $qrId, (array) ($get('qr_lines') ?? []));
+                                    app(SalesReturnService::class)->sendQrCode((int) $branchId, (int) $get('member_id'), $qrId,
+                                        app(SalesReturnService::class)->autoCart($qrId, (int) $branchId));
                                 } else {
                                     app(SalesReturnService::class)->sendCode((int) $branchId, (int) $get('member_id'), $get('bill_no'),
                                         $get('catalog_product_id') ? (int) $get('catalog_product_id') : null, (float) $get('quantity'));
@@ -282,7 +298,11 @@ class SalesReturnResource extends BaseResource
                     ->formatStateUsing(fn ($state, SalesReturn $r) => $r->member ? "{$r->member->name} ({$r->member->member_code})" : '—')
                     ->searchable(query: fn ($query, string $search) => $query->whereHas('member',
                         fn ($q) => $q->where('name', 'like', "%{$search}%")->orWhere('member_code', 'like', "%{$search}%"))),
-                Tables\Columns\TextColumn::make('bill_no')->label('Bill no')->searchable()->copyable()->placeholder('—'),
+                // a QR taken back: the bill is the redemption invoice raised and cancelled — it opens from here
+                Tables\Columns\TextColumn::make('bill_no')->label('Bill no')->searchable()->placeholder('—')
+                    ->copyable(fn (SalesReturn $r) => $r->redemption_invoice_id === null)
+                    ->description(fn (SalesReturn $r) => $r->redemption_invoice_id ? 'Cancelled invoice — open' : null)
+                    ->url(fn (SalesReturn $r) => $r->redemption_invoice_id ? route('redemption.pdf', $r->redemption_invoice_id) : null, shouldOpenInNewTab: true),
                 Tables\Columns\TextColumn::make('catalogProduct.code')->label('Item')->placeholder('—'),
                 Tables\Columns\TextColumn::make('quantity')->label('Coins')->numeric(decimalPlaces: 0)->alignCenter(),
                 Tables\Columns\TextColumn::make('grams')->label('Grams')->numeric(decimalPlaces: 3),
@@ -298,7 +318,7 @@ class SalesReturnResource extends BaseResource
                         SalesReturn::STATUS_COLLECTED => 'info',
                         SalesReturn::STATUS_RELAYED, SalesReturn::STATUS_CASH_STOCK => 'success',
                         SalesReturn::STATUS_CANCELLED => 'danger',
-                        default => 'warning',
+                        default => 'warning',   // pending collection, or awaiting Head Office approval
                     }),
                 // Board 2026-12-02: what the branch received is passed on to the distributor.
                 Tables\Columns\TextColumn::make('disbursed_at')->label('Paid to distributor')->badge()
@@ -314,17 +334,19 @@ class SalesReturnResource extends BaseResource
             ->filters([
                 Tables\Filters\SelectFilter::make('status')->options(static::STATUS_LABELS),
                 Tables\Filters\Filter::make('to_pay')->label('To be paid to the distributor')
-                    ->query(fn ($query) => $query->whereNotNull('settled_at')->where('settled_amount', '>', 0)
-                        ->whereNull('disbursed_at')->whereNotNull('member_id')),
+                    ->query(fn ($query) => $query->whereNull('disbursed_at')->whereNotNull('member_id')
+                        ->where(fn ($w) => $w
+                            ->where(fn ($b) => $b->whereNull('redeemable_qr_id')->whereNotNull('settled_at')->where('settled_amount', '>', 0))
+                            ->orWhere(fn ($q) => $q->whereNotNull('redeemable_qr_id')->where('status', SalesReturn::STATUS_CASH_STOCK)->where('cash_stock_credit', '>', 0)))),
             ])
             ->actions([
                 Tables\Actions\ViewAction::make()->modalWidth('3xl'),
                 Tables\Actions\Action::make('pay_distributor')
                     ->label('Pay distributor')
                     ->icon('heroicon-o-banknotes')->color('success')->requiresConfirmation()
-                    ->modalDescription(fn (SalesReturn $r) => '₹' . \App\Support\Money::group((float) $r->settled_amount)
-                        . ' leaves the Digi cash of ' . ($r->branch?->name ?? 'the branch') . ' and is added to the cash wallet of '
-                        . ($r->member?->name ?? 'the distributor') . '.')
+                    ->modalDescription(fn (SalesReturn $r) => '₹' . \App\Support\Money::group(SalesReturnService::payable($r))
+                        . ($r->branch?->level === 'hq' ? ' is' : ' leaves the Digi cash of ' . ($r->branch?->name ?? 'the branch') . ' and is')
+                        . ' added to the cash wallet of ' . ($r->member?->name ?? 'the distributor') . '.')
                     ->visible(fn (SalesReturn $r) => SalesReturnService::awaitsDisbursal($r) && static::canAct($r))
                     ->action(function (SalesReturn $r) {
                         try {
@@ -335,6 +357,33 @@ class SalesReturnResource extends BaseResource
                             return;
                         }
                         Notification::make()->success()->title('₹' . \App\Support\Money::group($amount) . ' paid to the distributor\'s cash wallet')->send();
+                    }),
+                // 2026-12-06: a dealer's QR take-back moves nothing until Head Office approves it.
+                Tables\Actions\Action::make('approve_qr')
+                    ->label('Approve QR take-back')->icon('heroicon-o-check-badge')->color('success')->requiresConfirmation()
+                    ->modalDescription(fn (SalesReturn $r) => 'The QR is used up, its redemption invoice is raised and cancelled, and ₹'
+                        . \App\Support\Money::group((float) $r->total_value) . ' goes to '
+                        . (SalesReturnService::qrGoesToCashStock((int) $r->branch_id, $r->member)
+                            ? 'the cash stock of ' . ($r->branch?->name ?? 'the branch') . ' (the dealer\'s own QR).'
+                            : 'the cash wallet of ' . ($r->member?->name ?? 'the distributor') . '.'))
+                    ->visible(fn (SalesReturn $r) => $r->status === SalesReturn::STATUS_QR_APPROVAL && static::isHq())
+                    ->action(function (SalesReturn $r) {
+                        try {
+                            app(SalesReturnService::class)->approveQr($r, auth()->id());
+                        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                            Notification::make()->danger()->title('Not approved')->body($e->getMessage())->persistent()->send();
+
+                            return;
+                        }
+                        Notification::make()->success()->title($r->return_no . ' approved')->send();
+                    }),
+                Tables\Actions\Action::make('reject_qr')
+                    ->label('Reject')->icon('heroicon-o-x-circle')->color('danger')
+                    ->form([Forms\Components\Textarea::make('reason')->label('Reason')->required()->rows(2)->maxLength(150)])
+                    ->visible(fn (SalesReturn $r) => $r->status === SalesReturn::STATUS_QR_APPROVAL && static::isHq())
+                    ->action(function (SalesReturn $r, array $data) {
+                        app(SalesReturnService::class)->rejectQr($r, auth()->id(), $data['reason'] ?? null);
+                        Notification::make()->warning()->title($r->return_no . ' rejected — the QR stays pending')->send();
                     }),
                 Tables\Actions\Action::make('collect')
                     ->label('Mark collected')

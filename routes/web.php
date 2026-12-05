@@ -67,8 +67,16 @@ Route::get('/admin/contracts/{bond}/pdf', fn (Bond $bond) => app(ContractService
     ->middleware(['web', 'auth'])->name('contract.pdf');
 
 // Admin: stream a redemption TAX INVOICE as a PDF (auth-guarded).
-Route::get('/admin/redemptions/{invoice}/pdf', fn (\App\Models\RedemptionInvoice $invoice) => app(\App\Services\Redeem\RedemptionInvoicePdf::class)->stream($invoice))
-    ->middleware(['web', 'auth'])->name('redemption.pdf');
+Route::get('/admin/redemptions/{invoice}/pdf', function (\App\Models\RedemptionInvoice $invoice) {
+    // 2026-12-06: a dealer login opens only the invoices of its own branch, or its own as a distributor
+    $user = auth()->user();
+    abort_if($user->isDistributor() && (int) $user->branch_id !== (int) $invoice->branch_id
+        && ! (filled($user->member_code) && $invoice->member?->member_code === $user->member_code), 403);
+
+    return app(\App\Services\Redeem\RedemptionInvoicePdf::class)->stream($invoice);
+})
+    // a CANCELLED invoice stays on record and can be opened too — it prints with a CANCELLED stamp (user 2026-12-05)
+    ->withTrashed()->middleware(['web', 'auth'])->name('redemption.pdf');
 
 // Public-disk fallback (user 2026-08-29: photos / attachments show locally, not on live).
 // The web server serves public/storage/... directly when the `storage:link` symlink exists;

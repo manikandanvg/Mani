@@ -28,6 +28,9 @@ class SalesReturn extends Model
     /** Board 2026-12-05: a pending QR taken back without coins — its value went to the branch cash stock. */
     public const STATUS_CASH_STOCK = 'cash_stock';
 
+    /** A dealer's QR take-back waiting for Head Office: nothing invoiced, nothing moved yet (2026-12-06). */
+    public const STATUS_QR_APPROVAL = 'qr_approval';
+
     protected $guarded = [];
 
     protected $casts = [

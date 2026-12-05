@@ -30,7 +30,8 @@ class CreateSalesReturn extends CreateRecord
                     'branch_id' => $branchId,
                     'member_id' => $data['member_id'] ?? null,
                     'qr_id' => $qrId,
-                    'lines' => $data['qr_lines'] ?? [],
+                    // the cart is the auto cart, never what the browser sent (user 2026-12-05)
+                    'lines' => app(SalesReturnService::class)->autoCart($qrId, (int) $branchId),
                     'otp_code' => $data['otp_code'] ?? null,
                     'notes' => $data['notes'] ?? null,
                     'created_by' => auth()->id(),

@@ -75,6 +75,7 @@ class DealershipService
         $plan = $branch ? $plans->first(fn (Plan $p) => $branch->level !== null && Branch::levelForHid($p->hid) === $branch->level) : null;
         if (! $plan) {
             $latest = \App\Models\Bond::where('member_id', $member->id)->whereIn('plan_id', $plans->pluck('id'))
+                ->where('status', 'active')   // a cancelled or closed dealer contract no longer makes a dealer
                 ->orderByDesc('bond_date')->orderByDesc('id')->value('plan_id');
             $plan = $latest ? $plans->firstWhere('id', $latest) : null;
         }

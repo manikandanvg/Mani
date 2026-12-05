@@ -137,6 +137,8 @@ class BranchOrderService
     /** Board 2026-12-05: share of its order limit a branch must have BILLED before it may restock a redemption. */
     public const RESTOCK_MIN_BILLED_PCT = 30;
 
+    public const RESTOCK_RULE_FROM = '2026-12-05';
+
     /** @var array<int, ?array> per-request memo of restockHold() */
     protected static array $restockHolds = [];
 
@@ -822,6 +824,13 @@ class BranchOrderService
             // Restock of a redemption: the QR data is verified before the approval (user 2026-11-20).
             if ($request->source === self::SOURCE_REDEMPTION && ($redemption = $request->redemptionInvoice)) {
                 $this->assertNotRedeemedBefore($redemption);
+                // 2026-12-06: the 30 % rule is checked AGAIN here — a bill made to open the lock and
+                // cancelled after the order was raised no longer counts. Orders raised before the
+                // rule (2026-12-05) are approved as before.
+                if ($request->created_at && $request->created_at->gte(Carbon::parse(self::RESTOCK_RULE_FROM))) {
+                    self::forgetRestockHolds();
+                    abort_if(($hold = self::restockHold($request->branch_id)) !== null, 422, (string) ($hold['message'] ?? ''));
+                }
             }
 
             $buyerId = $request->branch_id;
