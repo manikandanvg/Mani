@@ -40,7 +40,7 @@ class RedemptionInvoiceResource extends BaseResource
     {
         // cancelled redemptions stay listable through the Cancelled filter (soft-deleted rows)
         $query = parent::getEloquentQuery()->withoutGlobalScopes([\Illuminate\Database\Eloquent\SoftDeletingScope::class])
-            ->with(['member', 'branch', 'restockOrder', 'lines.catalogProduct']);
+            ->with(['member', 'branch', 'restockOrder', 'salesReturn', 'lines.catalogProduct']);
 
         // Branch scope: a distributor login sees only its own branch's invoices.
         $user = auth()->user();
@@ -58,7 +58,8 @@ class RedemptionInvoiceResource extends BaseResource
             ->columns([
                 // the old system's invoice number (Reference no) finds the invoice too (user 2026-11-16)
                 Tables\Columns\TextColumn::make('invoice_no')->label('Invoice')->searchable(['invoice_no', 'reference_no'])->sortable()
-                    ->description(fn (RedemptionInvoice $r) => $r->legacy_restock !== null && filled($r->reference_no) ? 'Ref ' . $r->reference_no : null),
+                    ->description(fn (RedemptionInvoice $r) => $r->isResale() ? 'Re-sales invoice · ' . $r->salesReturn->return_no
+                        : ($r->legacy_restock !== null && filled($r->reference_no) ? 'Ref ' . $r->reference_no : null)),
                 Tables\Columns\TextColumn::make('invoice_date')->label('Date')->date()->sortable(),
                 Tables\Columns\TextColumn::make('member.name')->label('Distributor')->searchable()
                     ->description(fn ($record) => $record->member?->member_code),
@@ -78,10 +79,18 @@ class RedemptionInvoiceResource extends BaseResource
                     })
                     ->tooltip(fn (RedemptionInvoice $r) => $r->restockOrder?->request_no),
             ])
-            ->recordClasses(fn (RedemptionInvoice $r) => $r->trashed() ? 'opacity-60 line-through' : null)
+            ->recordClasses(fn (RedemptionInvoice $r) => $r->trashed() && ! $r->isResale() ? 'opacity-60 line-through' : null)
             ->filters([
-                Tables\Filters\TrashedFilter::make()->label('Cancelled')
-                    ->placeholder('Active only')->trueLabel('Active and cancelled')->falseLabel('Cancelled only'),
+                // User 2026-12-06: the invoice of a sales return on a QR is a RE-SALES INVOICE — its own choice here.
+                Tables\Filters\SelectFilter::make('trashed')->label('Invoices')
+                    ->placeholder('Active only')
+                    ->options(['all' => 'Active and cancelled', 'cancelled' => 'Cancelled only', 'resale' => 'Re-sales invoices'])
+                    ->query(fn (Builder $query, array $data) => match ($data['value'] ?? null) {
+                        'all' => $query,
+                        'cancelled' => $query->whereNotNull('redemption_invoices.deleted_at')->whereDoesntHave('salesReturn'),
+                        'resale' => $query->whereHas('salesReturn'),
+                        default => $query->whereNull('redemption_invoices.deleted_at'),
+                    }),
                 \App\Filament\Support\CommonFilters::branch(),
                 \App\Filament\Support\CommonFilters::dateRange('invoice_date', 'Invoiced'),
                 Tables\Filters\SelectFilter::make('payment_mode')
@@ -94,7 +103,7 @@ class RedemptionInvoiceResource extends BaseResource
             ->actions([
                 Tables\Actions\Action::make('pdf')
                     // a cancelled invoice opens too, stamped CANCELLED (user 2026-12-05)
-                    ->label(fn (RedemptionInvoice $record) => $record->trashed() ? 'Cancelled invoice' : 'Tax invoice')
+                    ->label(fn (RedemptionInvoice $record) => $record->isResale() ? 'Re-sales invoice' : ($record->trashed() ? 'Cancelled invoice' : 'Tax invoice'))
                     ->color(fn (RedemptionInvoice $record) => $record->trashed() ? 'gray' : 'primary')
                     ->icon('heroicon-o-printer')
                     ->url(fn (RedemptionInvoice $record) => route('redemption.pdf', $record), shouldOpenInNewTab: true),
@@ -111,7 +120,7 @@ class RedemptionInvoiceResource extends BaseResource
                     ->modalContent(fn (RedemptionInvoice $record) => static::restockPreview($record))
                     ->modalSubmitActionLabel('Confirm & raise order')
                     ->visible(fn (RedemptionInvoice $record) => static::canRestock($record))
-                    // Board 2026-12-05: shut until the branch has billed 30 % of its order limit.
+                    // Board 2026-12-05: shut until the branch has billed 20 % of its order limit (30 % until 2026-12-06).
                     ->disabled(fn (RedemptionInvoice $record) => BranchOrderService::restockHold($record->branch_id) !== null)
                     ->tooltip(fn (RedemptionInvoice $record) => BranchOrderService::restockHold($record->branch_id)['message'] ?? null)
                     ->action(function (RedemptionInvoice $record) {

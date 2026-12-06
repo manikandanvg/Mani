@@ -988,6 +988,27 @@ class Sales extends Page implements HasForms
         }
         $default = Translatable::defaultLocale();
 
+        return static::heldStockOptions($branchId, $exclude, $default) + static::cashOptionWithoutStock($branchId, $exclude, $default);
+    }
+
+    /**
+     * User 2026-12-06: a bill paid from the distributor's cash wallet takes no cash stock, so the
+     * cash item is offered even when the branch holds none (any other pay mode is still stopped
+     * by the stock check when the bill is made).
+     */
+    protected static function cashOptionWithoutStock($branchId, array $exclude, string $default): array
+    {
+        $cash = \App\Models\CatalogProduct::where('material', 'cash')->where('is_active', true)->orderBy('id')->first();
+        if (! $cash || in_array($cash->id, $exclude) || Stock::where('branch_id', $branchId)->where('catalog_product_id', $cash->id)
+            ->where('order_line_id', 0)->where('quantity', '>', 0)->exists()) {
+            return [];
+        }
+
+        return [$cash->id => Translatable::pick($cash->name, $default) . " [{$cash->code}] · no cash stock — Cash wallet pay mode only"];
+    }
+
+    protected static function heldStockOptions($branchId, array $exclude, string $default): array
+    {
         return Stock::with('catalogProduct')->where('branch_id', $branchId)->where('quantity', '>', 0)
             ->where('order_line_id', 0)   // custom pieces bill only via the customized-order picker
             ->when($exclude, fn ($q) => $q->whereNotIn('catalog_product_id', $exclude))

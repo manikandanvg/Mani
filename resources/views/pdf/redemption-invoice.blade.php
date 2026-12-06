@@ -69,9 +69,15 @@
     @endif
 
     {{-- TAX INVOICE — sits on the GSTN/HUID/CIN line at the header foot --}}
-    <div style="position:absolute; top:25mm; left:120mm; width:83mm; text-align:right;" class="title">TAX INVOICE</div>
+    <div style="position:absolute; top:25mm; left:120mm; width:83mm; text-align:right;" class="title">{{ $invoice->isResale() ? 'RE-SALES INVOICE' : 'TAX INVOICE' }}</div>
     {{-- A cancelled invoice stays on record (user 2026-12-05): stamped across the page, with the reason --}}
-    @if ($invoice->trashed())
+    @if ($invoice->isResale())
+        {{-- the invoice of a sales return on a QR (user 2026-12-06): a RE-SALES INVOICE, not a cancelled one --}}
+        <div style="position:absolute; top:31mm; left:7mm; width:196mm; text-align:center; font-size:8pt; font-weight:bold;">
+            Sales return {{ $invoice->salesReturn->return_no }} — coins not handed over, QR taken back; ₹{{ \App\Support\Money::group((float) $invoice->salesReturn->total_value) }}
+            {{ $invoice->salesReturn->cash_stock_credit !== null ? 'added to the branch cash stock' : 'added to the distributor\'s cash wallet' }}
+        </div>
+    @elseif ($invoice->trashed())
         <div style="position:absolute; top:120mm; left:15mm; width:180mm; text-align:center; font-size:72pt; font-weight:bold; color:#dc2626; opacity:0.22; transform:rotate(-28deg);">CANCELLED</div>
         <div style="position:absolute; top:31mm; left:7mm; width:196mm; text-align:center; font-size:8pt; font-weight:bold; color:#dc2626;">
             CANCELLED{{ $invoice->deleted_at ? ' on ' . $invoice->deleted_at->format('d M Y') : '' }}{{ $invoice->cancel_reason ? ' — ' . $invoice->cancel_reason : '' }}

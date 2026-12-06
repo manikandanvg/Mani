@@ -30,6 +30,9 @@ class SupportThreadResource extends BaseResource
 
     public static function getNavigationBadge(): ?string
     {
+        if (! \App\Filament\Resources\WalletWithdrawalResource::isHq()) {
+            return null;   // Head Office's queue — not a dealer's (user 2026-12-06)
+        }
         $open = static::getModel()::where('status', 'open')->count();
 
         return $open > 0 ? (string) $open : null;

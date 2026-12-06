@@ -74,7 +74,8 @@ class AdvanceBookingResource extends BaseResource
                 ->visible(fn () => static::isHq())
                 ->searchable()->required(),
             Forms\Components\Select::make('kind')->label('Booking for')
-                ->options(AdvanceBooking::KINDS)->required()->native(false)->live()
+                // user 2026-12-06: gold and silver are no longer booked — cash stock only (old bookings keep their label)
+                ->options(AdvanceBooking::BOOKABLE)->default('cash')->required()->native(false)->live()
                 ->afterStateUpdated(fn (Forms\Set $set) => $set('catalog_product_id', null)),
             Forms\Components\Select::make('catalog_product_id')->label('Item')
                 ->options(fn (Get $get) => in_array($get('kind'), ['gold', 'silver'], true)

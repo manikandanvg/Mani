@@ -137,6 +137,9 @@ class ExpenseResource extends BaseResource
 
     public static function getNavigationBadge(): ?string
     {
+        if (! \App\Filament\Resources\WalletWithdrawalResource::isHq()) {
+            return null;   // Head Office's queue — not a dealer's (user 2026-12-06)
+        }
         $n = Expense::where('status', Expense::SUBMITTED)->count();
 
         return $n > 0 ? (string) $n : null;

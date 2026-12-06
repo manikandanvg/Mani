@@ -38,19 +38,25 @@ class CreateSalesReturn extends CreateRecord
                 ]);
             }
 
-            return app(SalesReturnService::class)->create([
+            // Board 2026-12-06: several items of one bill at once — one return per item, one code for all
+            $returns = app(SalesReturnService::class)->createForBill([
                 'branch_id' => $branchId,
                 'member_id' => $data['member_id'] ?? null,
                 'bill_no' => $data['bill_no'] ?? null,
-                'require_bill' => true,
-                'require_otp' => true,
+                'lines' => $data['bill_lines'] ?? [],
                 'otp_code' => $data['otp_code'] ?? null,
-                'catalog_product_id' => $data['catalog_product_id'] ?? null,
-                'quantity' => $data['quantity'] ?? 0,
                 'collect_on' => $data['collect_on'] ?? null,
                 'notes' => $data['notes'] ?? null,
                 'created_by' => auth()->id(),
             ]);
+            if (count($returns) > 1) {
+                Notification::make()->success()
+                    ->title(count($returns) . ' sales returns recorded: ' . implode(', ', array_map(fn ($r) => $r->return_no, $returns)))
+                    ->body('Total ₹' . \App\Support\Money::group(array_sum(array_map(fn ($r) => (float) $r->total_value, $returns))))
+                    ->send();
+            }
+
+            return $returns[0];
         } catch (HttpException $e) {
             Notification::make()->danger()
                 ->title('Cannot record sales return')

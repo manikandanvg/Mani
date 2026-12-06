@@ -41,6 +41,17 @@ class RedemptionInvoice extends Model
      * The branch restock order raised for this redemption (if any) — raised here, or carried over
      * from the old system as a LEG- order (user 2026-11-16). Never more than one.
      */
+    /** The sales return that took this invoice's QR back without coins — makes it a RE-SALES INVOICE (user 2026-12-06). */
+    public function salesReturn()
+    {
+        return $this->hasOne(SalesReturn::class, 'redemption_invoice_id');
+    }
+
+    public function isResale(): bool
+    {
+        return $this->salesReturn !== null;
+    }
+
     public function restockOrder()
     {
         return $this->hasOne(BranchOrderRequest::class, 'redemption_invoice_id');

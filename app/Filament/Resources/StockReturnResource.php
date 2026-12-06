@@ -39,7 +39,8 @@ class StockReturnResource extends BaseResource
 
     public static function getNavigationBadge(): ?string
     {
-        $n = StockReturn::where('status', 'pending')->count();
+        // a dealer counts its own pending returns only (user 2026-12-06)
+        $n = static::getEloquentQuery()->where('status', 'pending')->count();
 
         return $n > 0 ? (string) $n : null;
     }

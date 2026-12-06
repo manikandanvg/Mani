@@ -42,7 +42,8 @@ class MemberContractResource extends BaseResource
     /** Matured contracts need a human decision — surface the count on the nav item. */
     public static function getNavigationBadge(): ?string
     {
-        $n = MemberContract::where('status', 'matured')->count();
+        // a dealer counts its own branch's contracts only (user 2026-12-06)
+        $n = static::getEloquentQuery()->where('status', 'matured')->count();
 
         return $n > 0 ? (string) $n : null;
     }

@@ -228,8 +228,20 @@ class Board20261202Test extends TestCase
     public function test_gold_booking_gives_whole_pieces_at_the_approval_day_rate(): void
     {
         $svc = app(AdvanceBookingService::class);
-        $booking = $svc->create(['branch_id' => $this->branch->id, 'kind' => 'gold', 'catalog_product_id' => $this->coin->id,
+        // user 2026-12-06: gold and silver are no longer booked …
+        foreach (['gold', 'silver'] as $kind) {
+            try {
+                $svc->create(['branch_id' => $this->branch->id, 'kind' => $kind, 'catalog_product_id' => $this->coin->id,
+                    'purpose' => 'Wedding order', 'target_amount' => 100000, 'amount' => 100000, 'urn_no' => 'UTR 01' . $kind]);
+                $this->fail($kind . ' was booked');
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                $this->assertStringContainsString('cash stock only', $e->getMessage());
+            }
+        }
+        // … a gold booking made before that is still approved as it was
+        $booking = $svc->create(['branch_id' => $this->branch->id, 'kind' => 'cash',
             'purpose' => 'Wedding order', 'target_amount' => 100000, 'amount' => 100000, 'urn_no' => 'UTR 010']);
+        $booking->update(['kind' => 'gold', 'catalog_product_id' => $this->coin->id]);
 
         // booked at 10,000 a gram; the rate of the approval day is 11,000 → a coin costs 44,000
         LiveRate::create(['country' => 'IN', 'gold' => 11000, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()->addMinute()]);
@@ -272,12 +284,18 @@ class Board20261202Test extends TestCase
         // the create form itself asks for the distributor's code and refuses a wrong one
         $this->bill();
         $this->plantCode('123456');
+        // board 2026-12-06: the bill's items are listed, the pieces of each are typed
         $form = ['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'bill_no' => 'INV-RB-0001',
-            'catalog_product_id' => $this->coin->id, 'quantity' => 1];
+            'bill_lines' => [['catalog_product_id' => $this->coin->id, 'left' => '8', 'quantity' => 1]]];
         \Livewire\Livewire::test(\App\Filament\Resources\SalesReturnResource\Pages\CreateSalesReturn::class)
             ->fillForm($form)->call('create')->assertHasFormErrors(['otp_code' => 'required']);
         \Livewire\Livewire::test(\App\Filament\Resources\SalesReturnResource\Pages\CreateSalesReturn::class)
             ->fillForm($form + ['otp_code' => '000000'])->call('create');
+        $this->assertSame(0, SalesReturn::count());
+        // more pieces than the bill has left (8) are refused on the form itself (user 2026-12-06)
+        \Livewire\Livewire::test(\App\Filament\Resources\SalesReturnResource\Pages\CreateSalesReturn::class)
+            ->fillForm(['bill_lines' => [['catalog_product_id' => $this->coin->id, 'left' => '99', 'quantity' => 9]], 'otp_code' => '123456'] + $form)
+            ->call('create')->assertHasFormErrors();
         $this->assertSame(0, SalesReturn::count());
         \Livewire\Livewire::test(\App\Filament\Resources\SalesReturnResource\Pages\CreateSalesReturn::class)
             ->fillForm($form + ['otp_code' => '123456'])->call('create')->assertHasNoFormErrors();

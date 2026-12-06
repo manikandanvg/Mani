@@ -132,6 +132,27 @@ class SalesReturnResource extends BaseResource
         return app(SalesReturnService::class)->billItems($get('bill_no'), (int) $get('member_id'), $branchId ? (int) $branchId : null);
     }
 
+    /** Pieces of a bill row's item still left to return — read from the bill itself, never from the form. */
+    protected static function lineLeft(Get $get): float
+    {
+        $u = auth()->user();
+        $branchId = $u?->isDistributor() ? $u->branch_id : ($get('../../branch_id') ?: $u?->branch_id);
+        if (blank($get('../../bill_no')) || ! $get('../../member_id')) {
+            return 0.0;
+        }
+        $items = app(SalesReturnService::class)->billItems($get('../../bill_no'), (int) $get('../../member_id'), $branchId ? (int) $branchId : null);
+
+        return (float) ($items[(int) $get('catalog_product_id')]['left'] ?? 0);
+    }
+
+    /** Names of the gold / silver catalogue items, for the locked item column of the bill rows. */
+    protected static function itemLabels(): array
+    {
+        return once(fn () => \App\Models\CatalogProduct::withTrashed()->whereIn('material', ['gold', 'silver'])->get()
+            ->mapWithKeys(fn ($p) => [$p->id => $p->code . ' — ' . \App\Support\Translatable::pick($p->name) . ' ('
+                . rtrim(rtrim(number_format((float) $p->unitWeight(), 4), '0'), '.') . ' g/pc)'])->all());
+    }
+
     public static function form(Form $form): Form
     {
         return $form->schema([
@@ -150,7 +171,7 @@ class SalesReturnResource extends BaseResource
                     ->searchable()->required()->live()
                     ->afterStateUpdated(function (Forms\Set $set) {
                         $set('bill_no', null);
-                        $set('catalog_product_id', null);
+                        $set('bill_lines', []);
                     }),
                 Forms\Components\Select::make('member_id')->label('Customer (distributor)')
                     ->searchable()
@@ -171,7 +192,7 @@ class SalesReturnResource extends BaseResource
                     ->required()->live()
                     ->afterStateUpdated(function (Forms\Set $set) {
                         $set('bill_no', null);
-                        $set('catalog_product_id', null);
+                        $set('bill_lines', []);
                     }),
                 // Board 2026-11-27: the bill the distributor bought on — picked from that
                 // distributor's own bills at this branch, so a wrong number cannot be typed.
@@ -191,7 +212,9 @@ class SalesReturnResource extends BaseResource
                     ->noSearchResultsMessage('This distributor has no gold / silver bill at this branch and no pending QR.')
                     ->searchable()->native(false)->required()->live()
                     ->afterStateUpdated(function (Forms\Set $set, Get $get) {
-                        $set('catalog_product_id', null);
+                        // board 2026-12-06: every item of the bill is listed — the counter types the pieces of each
+                        $set('bill_lines', static::qrId($get) ? [] : app(SalesReturnService::class)->billRows($get('bill_no'),
+                            $get('member_id') ? (int) $get('member_id') : null, static::formBranchId($get)));
                         // user 2026-12-05: auto cart — the coins that cover the QR are filled in at once
                         $set('qr_lines', app(SalesReturnService::class)->autoCart(static::qrId($get), static::formBranchId($get)));
                     })
@@ -220,40 +243,66 @@ class SalesReturnResource extends BaseResource
                 Forms\Components\Placeholder::make('qr_summary')->label('QR taken back')
                     ->visible(fn (Get $get) => static::qrId($get) !== null)->columnSpanFull()
                     ->content(fn (Get $get) => static::qrSummary($get)),
-                // only the gold / silver items that bill sold — never its cash stock
-                Forms\Components\Select::make('catalog_product_id')->label('Coin / item returned')
-                    ->visible(fn (Get $get) => static::qrId($get) === null)
-                    ->options(fn (Get $get) => collect(static::billItems($get))->map(fn ($i) => $i['label'])->all())
-                    ->placeholder(fn (Get $get) => static::billItems($get) === [] ? 'Pick the distributor and the bill first' : 'Pick a billed item')
-                    ->required()->live()->native(false),
-                Forms\Components\TextInput::make('quantity')->label('No. of coins / pieces')
-                    ->visible(fn (Get $get) => static::qrId($get) === null)
-                    ->numeric()->integer()->minValue(1)->required()->live(onBlur: true)
-                    ->rule(fn (Get $get) => function (string $attribute, $value, \Closure $fail) use ($get) {
-                        $item = static::billItems($get)[(int) $get('catalog_product_id')] ?? null;
-                        if ($item && (float) $value > $item['left'] + 0.0001) {
-                            $fail('Only ' . rtrim(rtrim(number_format($item['left'], 4), '0'), '.') . ' piece(s) of this item are left to return on this bill.');
+                // Board 2026-12-06: ALL the gold / silver items that bill sold (never its cash stock),
+                // each with what is left to return — the counter types the pieces of each that come back.
+                Forms\Components\Repeater::make('bill_lines')->label('Items of this bill — enter the pieces returned')
+                    ->visible(fn (Get $get) => static::qrId($get) === null && filled($get('bill_no')))
+                    ->addable(false)->deletable(false)->reorderable(false)->columns(6)->columnSpanFull()->live()
+                    ->rule(fn () => function (string $attribute, $value, \Closure $fail) {
+                        if (SalesReturnService::billLines(is_array($value) ? $value : []) === []) {
+                            $fail('Enter how many pieces are returned against at least one item.');
                         }
-                    }),
+                    })
+                    ->schema([
+                        Forms\Components\Select::make('catalog_product_id')->label('Coin / item')
+                            ->options(fn () => static::itemLabels())
+                            ->disabled()->dehydrated()->columnSpan(3),
+                        Forms\Components\TextInput::make('left')->label('Left to return')->readOnly()->dehydrated(),
+                        Forms\Components\TextInput::make('quantity')->label('Returned now')
+                            ->numeric()->integer()->minValue(0)->live(onBlur: true)->columnSpan(2)
+                            ->maxValue(fn (Get $get) => static::lineLeft($get))
+                            // user 2026-12-06: more than what is left cannot stay in the box — it is cut
+                            // back to the pieces left as soon as it is typed (the save checks it again)
+                            ->afterStateUpdated(function ($state, Forms\Set $set, Get $get) {
+                                $left = static::lineLeft($get);
+                                $set('left', rtrim(rtrim(number_format($left, 4, '.', ''), '0'), '.'));
+                                if ((float) $state > $left + 0.0001 || (float) $state < 0) {
+                                    $set('quantity', (float) $state < 0 ? null : (int) floor($left));
+                                    Notification::make()->warning()
+                                        ->title('Only ' . rtrim(rtrim(number_format($left, 4, '.', ''), '0'), '.') . ' piece(s) of this item are left to return on this bill.')
+                                        ->send();
+                                }
+                            })
+                            ->rule(fn (Get $get) => function (string $attribute, $value, \Closure $fail) use ($get) {
+                                $left = static::lineLeft($get);
+                                if ((float) $value > $left + 0.0001) {
+                                    $fail('Only ' . rtrim(rtrim(number_format($left, 4, '.', ''), '0'), '.') . ' piece(s) of this item are left to return on this bill.');
+                                }
+                            }),
+                    ]),
                 Forms\Components\DateTimePicker::make('collect_on')->label('Collect on (date & time)')
                     ->visible(fn (Get $get) => static::qrId($get) === null)
                     ->seconds(false)->native(false),
                 Forms\Components\Placeholder::make('credit')->label('Return value (live rate)')
                     ->visible(fn (Get $get) => static::qrId($get) === null)
+                    ->columnSpanFull()
                     ->content(function (Get $get) {
-                        if (! $get('catalog_product_id')) {
-                            return '—';
-                        }
-                        $q = app(SalesReturnService::class)->quote((int) $get('catalog_product_id'), (float) $get('quantity'), true);
-                        if ($q['value'] <= 0) {
+                        $q = app(SalesReturnService::class)->quoteBill($get('bill_lines'));
+                        if ($q['lines'] === []) {
                             return '—';
                         }
                         $money = fn (float $v) => '₹' . \App\Support\Money::group($v);
-                        $grams = rtrim(rtrim(number_format($q['grams'], 4), '0'), '.');
+                        $num = fn (float $v) => rtrim(rtrim(number_format($v, 4), '0'), '.');
+                        $rows = '';
+                        foreach ($q['lines'] as $l) {
+                            $rows .= e($l['name']) . ' × ' . $num($l['quantity']) . ' — ' . $money($l['value'])
+                                . ' <span class="text-xs text-gray-500">(' . $num($l['grams']) . ' g × ' . $money($l['rate']) . '/g)</span>'
+                                . ($l['charge'] > 0 ? ' + PCR ' . $money($l['charge']) : '') . ' = <b>' . $money($l['total']) . '</b><br>';
+                        }
 
-                        return new HtmlString('Coin value ' . $money($q['value']) . ' <span class="text-xs text-gray-500">(' . $grams . ' g × ' . $money($q['rate']) . '/g)</span>'
-                            . ($q['charge'] > 0 ? '<br>Potential cost-reduction amount (PCR AMOUNT) ' . $money($q['charge']) . ' <span class="text-xs text-gray-500">(' . $grams . ' g × ₹'
-                                . \App\Support\Money::group(SalesReturnService::convenienceRate()) . '/g)</span>' : '')
+                        return new HtmlString($rows . 'Coin value ' . $money($q['value'])
+                            . ($q['charge'] > 0 ? ' + Potential cost-reduction amount (PCR AMOUNT) ' . $money($q['charge'])
+                                . ' <span class="text-xs text-gray-500">(₹' . \App\Support\Money::group(SalesReturnService::convenienceRate()) . '/g of gold)</span>' : '')
                             . '<br><b>Total ' . $money($q['total']) . '</b>');
                     }),
                 // Board 2026-12-02: the distributor's code is checked HERE, before the return is saved.
@@ -270,8 +319,7 @@ class SalesReturnResource extends BaseResource
                                     app(SalesReturnService::class)->sendQrCode((int) $branchId, (int) $get('member_id'), $qrId,
                                         app(SalesReturnService::class)->autoCart($qrId, (int) $branchId));
                                 } else {
-                                    app(SalesReturnService::class)->sendCode((int) $branchId, (int) $get('member_id'), $get('bill_no'),
-                                        $get('catalog_product_id') ? (int) $get('catalog_product_id') : null, (float) $get('quantity'));
+                                    app(SalesReturnService::class)->sendBillCode((int) $branchId, (int) $get('member_id'), $get('bill_no'), $get('bill_lines'));
                                 }
                             } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
                                 Notification::make()->danger()->title($e->getMessage())->send();

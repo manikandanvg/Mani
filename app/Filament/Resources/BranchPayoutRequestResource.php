@@ -139,7 +139,7 @@ class BranchPayoutRequestResource extends BaseResource
                         ->orWhereHas('paidBy', fn ($u) => $u->where('name', 'like', "%{$search}%")))
                     ->description(fn (BranchPayoutRequest $r) => $r->paidBy?->name),
                 Tables\Columns\TextColumn::make('payment_ref')->label('Reference')->searchable()->copyable()->placeholder('—'),
-                Tables\Columns\TextColumn::make('note')->limit(30)->searchable()->toggleable(),
+                Tables\Columns\TextColumn::make('note')->wrap()->extraAttributes(['style' => 'min-width:16rem'])->searchable()->toggleable(),   // in full (user 2026-12-06)
             ])
             ->filters([
                 // The default "Requested" work queue must not hide paid/cancelled bundles from the

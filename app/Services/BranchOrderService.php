@@ -135,7 +135,7 @@ class BranchOrderService
     }
 
     /** Board 2026-12-05: share of its order limit a branch must have BILLED before it may restock a redemption. */
-    public const RESTOCK_MIN_BILLED_PCT = 30;
+    public const RESTOCK_MIN_BILLED_PCT = 20;   // board 2026-12-06: 20 %, was 30 %
 
     public const RESTOCK_RULE_FROM = '2026-12-05';
 
@@ -145,7 +145,7 @@ class BranchOrderService
     /**
      * Board 2026-12-05: branches were opened through Redeem QR and asked Head Office for the
      * coins back the same day, having billed nothing. "Raise restock order" stays shut on EVERY
-     * redemption invoice of a branch until its own billing reaches 30 % of its order limit
+     * redemption invoice of a branch until its own billing reaches 20 % (first 30 %) of its order limit
      * (limit ₹1,50,000 → ₹45,000 billed); from then on it is open.
      *
      * Limit = the branch's order limit (User::orderLimit: the one Head Office set, else
@@ -824,7 +824,7 @@ class BranchOrderService
             // Restock of a redemption: the QR data is verified before the approval (user 2026-11-20).
             if ($request->source === self::SOURCE_REDEMPTION && ($redemption = $request->redemptionInvoice)) {
                 $this->assertNotRedeemedBefore($redemption);
-                // 2026-12-06: the 30 % rule is checked AGAIN here — a bill made to open the lock and
+                // 2026-12-06: the 20 % rule is checked AGAIN here — a bill made to open the lock and
                 // cancelled after the order was raised no longer counts. Orders raised before the
                 // rule (2026-12-05) are approved as before.
                 if ($request->created_at && $request->created_at->gte(Carbon::parse(self::RESTOCK_RULE_FROM))) {

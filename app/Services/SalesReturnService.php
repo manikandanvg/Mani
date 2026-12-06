@@ -87,10 +87,132 @@ class SalesReturnService
             'credit_value' => $coinValue,
             'collect_on' => ! empty($data['collect_on']) ? Carbon::parse($data['collect_on']) : null,
             'status' => SalesReturn::STATUS_PENDING,
-            'otp_verified_at' => $needsCode ? Carbon::now() : null,
+            'otp_verified_at' => $needsCode || ! empty($data['otp_verified']) ? Carbon::now() : null,
             'notes' => $data['notes'] ?? null,
             'created_by' => $data['created_by'] ?? auth()->id(),
         ]);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // A bill return of SEVERAL items at once (board 2026-12-06): the bill's items are listed, the
+    // counter types how many pieces of each come back (100 mg × 2 and 1 g × 3 …), each is valued
+    // with its PCR amount, and one code from the distributor covers the lot. One row per item.
+    // ------------------------------------------------------------------------------------------
+
+    /** The lines that carry pieces, one per item, in a fixed order: [{catalog_product_id, quantity}]. */
+    public static function billLines(?array $lines): array
+    {
+        $sum = [];
+        foreach ($lines ?? [] as $l) {
+            $id = (int) ($l['catalog_product_id'] ?? 0);
+            $qty = (float) ($l['quantity'] ?? 0);
+            if ($id > 0 && $qty > 0) {
+                $sum[$id] = ($sum[$id] ?? 0) + $qty;
+            }
+        }
+        ksort($sum);
+
+        return array_map(fn ($id, $qty) => ['catalog_product_id' => $id, 'quantity' => $qty], array_keys($sum), array_values($sum));
+    }
+
+    protected static function billSubject(?string $billNo, array $lines): string
+    {
+        return trim((string) $billNo) . '|' . implode(',', array_map(fn ($l) => $l['catalog_product_id'] . '|' . self::num($l['quantity']), $lines));
+    }
+
+    /** The form rows of a bill: every item it sold that still has pieces to return, nothing typed yet. */
+    public function billRows(?string $billNo, ?int $memberId, ?int $branchId): array
+    {
+        $rows = [];
+        foreach ($this->billItems($billNo, $memberId, $branchId) as $id => $item) {
+            if ($item['left'] > 0) {
+                $rows[] = ['catalog_product_id' => $id, 'left' => self::num($item['left']), 'quantity' => null];
+            }
+        }
+
+        return $rows;
+    }
+
+    /** What the pieces typed come to — each line and the total, PCR amount included. */
+    public function quoteBill(?array $lines): array
+    {
+        $out = ['lines' => [], 'pieces' => 0.0, 'grams' => 0.0, 'value' => 0.0, 'charge' => 0.0, 'total' => 0.0];
+        foreach (self::billLines($lines) as $l) {
+            $q = $this->quote($l['catalog_product_id'], $l['quantity'], true);
+            $cp = CatalogProduct::find($l['catalog_product_id']);
+            $out['lines'][] = $q + ['catalog_product_id' => $l['catalog_product_id'], 'quantity' => $l['quantity'],
+                'name' => ($cp?->code ?? '') . ' — ' . \App\Support\Translatable::pick($cp?->name)];
+            $out['pieces'] += $l['quantity'];
+            $out['grams'] = round($out['grams'] + $q['grams'], 4);
+            foreach (['value', 'charge', 'total'] as $k) {
+                $out[$k] = round($out[$k] + $q[$k], 2);
+            }
+        }
+
+        return $out;
+    }
+
+    /** Every line must be on the bill and within what is left to return. */
+    protected function assertBillLines(?string $billNo, int $memberId, int $branchId, array $lines): void
+    {
+        abort_if(blank($billNo), 422, 'Pick the bill first.');
+        abort_if($lines === [], 422, 'Enter how many pieces are returned against at least one item.');
+        $items = $this->billItems($billNo, $memberId, $branchId);
+        foreach ($lines as $l) {
+            $item = $items[$l['catalog_product_id']] ?? null;
+            abort_if(! $item, 422, 'An item is not on bill ' . $billNo . ' — pick the bill again.');
+            abort_if($l['quantity'] > $item['left'] + 0.0001, 422, 'Bill ' . $billNo . ' has ' . self::num($item['left'])
+                . ' piece(s) left to return of ' . strtok($item['label'], '(') . '— ' . self::num($l['quantity']) . ' entered.');
+        }
+    }
+
+    public function sendBillCode(int $branchId, int $memberId, ?string $billNo, ?array $lines): void
+    {
+        $member = \App\Models\Member::find($memberId);
+        abort_unless($member, 422, 'Pick the distributor first.');
+        $lines = self::billLines($lines);
+        $this->assertBillLines($billNo, $memberId, $branchId, $lines);
+        $quote = $this->quoteBill($lines);
+
+        $code = (string) random_int(100000, 999999);
+        \Illuminate\Support\Facades\Cache::put(self::codeKey($branchId, $memberId), [
+            'hash' => \Illuminate\Support\Facades\Hash::make($code), 'for' => self::billSubject($billNo, $lines), 'attempts' => 0,
+        ], now()->addMinutes(self::CODE_TTL_MINUTES));
+
+        \App\Services\Push\Notifier::to(
+            $member,
+            'system',
+            'Sales return code',
+            (Branch::find($branchId)?->name ?? 'Your branch') . ' is taking back on bill ' . $billNo . ': '
+                . implode(', ', array_map(fn ($l) => self::num($l['quantity']) . ' × ' . $l['name'], $quote['lines']))
+                . ' (₹' . \App\Support\Money::group($quote['total']) . '). Give the code ' . $code
+                . ' at the counter only if you are returning them. Valid for ' . self::CODE_TTL_MINUTES . ' minutes.',
+            route: '/inbox',
+            data: ['sensitive' => true],
+        );
+    }
+
+    /**
+     * @param  array  $data  branch_id, member_id, bill_no, lines[{catalog_product_id, quantity}], otp_code, collect_on?, notes?, created_by?
+     * @return array<int, SalesReturn>  one return per item
+     */
+    public function createForBill(array $data): array
+    {
+        $branchId = (int) $data['branch_id'];
+        $memberId = (int) ($data['member_id'] ?? 0);
+        $billNo = filled($data['bill_no'] ?? null) ? trim((string) $data['bill_no']) : null;
+        abort_unless($memberId, 422, 'Pick the distributor first.');
+        $lines = self::billLines($data['lines'] ?? []);
+        // everything is checked before the code is spent — one code, one return
+        $this->assertBillLines($billNo, $memberId, $branchId, $lines);
+        $this->checkCodeFor($branchId, $memberId, self::billSubject($billNo, $lines), (string) ($data['otp_code'] ?? ''));
+
+        return DB::transaction(fn () => array_map(fn ($l) => $this->create([
+            'branch_id' => $branchId, 'member_id' => $memberId, 'bill_no' => $billNo, 'require_bill' => true, 'otp_verified' => true,
+            'catalog_product_id' => $l['catalog_product_id'], 'quantity' => $l['quantity'],
+            'collect_on' => $data['collect_on'] ?? null, 'notes' => $data['notes'] ?? null,
+            'created_by' => $data['created_by'] ?? auth()->id(),
+        ]), $lines));
     }
 
     public const CODE_TTL_MINUTES = 10;

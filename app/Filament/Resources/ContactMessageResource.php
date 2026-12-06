@@ -30,6 +30,9 @@ class ContactMessageResource extends BaseResource
 
     public static function getNavigationBadge(): ?string
     {
+        if (! \App\Filament\Resources\WalletWithdrawalResource::isHq()) {
+            return null;   // Head Office's queue — not a dealer's (user 2026-12-06)
+        }
         $unread = static::getModel()::where('is_read', false)->count();
 
         return $unread > 0 ? (string) $unread : null;

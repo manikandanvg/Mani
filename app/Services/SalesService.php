@@ -48,10 +48,10 @@ class SalesService
      * Pay a bill from the distributor's CASH WALLET (user 2026-12-06) — e.g. the money a sales
      * return put there, used for a dealer top-up. The WHOLE bill comes out of the wallet (no part
      * payment); an existing distributor only. The counter collected no cash, so the bill amount is
-     * credited to the billing branch's Digi cash (Head Office does not pay itself). Returns what
+     * NOT taken from the dealer's cash stock (see below). Returns what
      * left the wallet, in INR base.
      */
-    protected function payFromWallet(Member $member, bool $isNew, float $grandTotal, float $fx, int $branchId, ?\App\Models\Branch $branch, ?string $code = null): float
+    protected function payFromWallet(Member $member, bool $isNew, float $grandTotal, float $fx, int $branchId, ?\App\Models\Branch $branch, ?string $code = null, float $metalGrand = 0.0): float
     {
         abort_if($isNew, 422, 'Cash wallet can pay the bill of an existing distributor only.');
         $due = round($grandTotal * $fx, 2);
@@ -68,11 +68,28 @@ class SalesService
             '₹' . \App\Support\Money::group($due) . ' left your cash wallet for a bill at ' . ($branch?->name ?? 'the branch')
                 . '. Balance ₹' . \App\Support\Money::group($held - $due) . '.',
             route: '/wallet'));
-        if ($branch && $branch->level !== 'hq') {
-            \App\Models\Branch::whereKey($branchId)->increment('digi_cash_balance', round($grandTotal, 2));
+        // The dealer's cash stock is not touched (user 2026-12-06), so the cash part of the bill owes the
+        // branch nothing. Only gold / silver the branch HANDED OVER without taking money is made good
+        // to its Digi cash (Head Office does not pay itself).
+        if ($branch && $branch->level !== 'hq' && $metalGrand > 0) {
+            \App\Models\Branch::whereKey($branchId)->increment('digi_cash_balance', round($metalGrand, 2));
         }
 
         return $due;
+    }
+
+    /** The gold / silver part of a cart, tax included (branch currency) — everything that is not cash stock. */
+    protected function metalGrand(array $cart): float
+    {
+        $sum = 0.0;
+        foreach ($cart as $line) {
+            $material = $line['material'] ?? (! empty($line['catalog_product_id']) ? CatalogProduct::find($line['catalog_product_id'])?->material : null);
+            if ($material !== 'cash') {
+                $sum += (float) ($line['grand_total'] ?? 0);
+            }
+        }
+
+        return round($sum, 2);
     }
 
     public const WALLET_CODE_TTL_MINUTES = 10;
@@ -189,7 +206,10 @@ class SalesService
 
             // --- totals from cart (in the BRANCH currency) ---
             $cart = $this->cashLinesAsAmounts($data['cart'] ?? []);
-            $this->assertStockCovers($cart, (int) $branchId);
+            // User 2026-12-06: a bill paid from the distributor's cash wallet takes NOTHING from the dealer's
+            // cash stock — the money already left the wallet, deducting the stock as well took it twice.
+            $viaWallet = ($data['payment_type'] ?? 'cash') === self::PAY_WALLET;
+            $this->assertStockCovers($cart, (int) $branchId, $viaWallet);
             $this->assertMetalLinesCarryCharges($cart, $branch);
             $crossTotal = round(array_sum(array_map(fn ($l) => (float) ($l['net_total'] ?? 0), $cart)), 2);
             $cartGrand = round(array_sum(array_map(fn ($l) => (float) ($l['grand_total'] ?? 0), $cart)), 2);
@@ -222,8 +242,8 @@ class SalesService
             // included — which legacy kept on the bond as epinvalue. Same INR base here.
             $grandBase = round($grandTotal * $fx, 2);
 
-            $walletPaid = ($data['payment_type'] ?? 'cash') === self::PAY_WALLET
-                ? $this->payFromWallet($member, $isNew, $grandTotal, $fx, (int) $branchId, $branch, $data['wallet_code'] ?? null)
+            $walletPaid = $viaWallet
+                ? $this->payFromWallet($member, $isNew, $grandTotal, $fx, (int) $branchId, $branch, $data['wallet_code'] ?? null, $this->metalGrand($cart))
                 : null;
 
             // --- invoice (amounts stored in the branch currency, stamped with code + rate) ---
@@ -310,7 +330,7 @@ class SalesService
             $this->applyNetworkDeltas($member, $plan, $grandBase, $isNew);
             $this->payBillMargin($plan, $invoice, $branchId, $userId, $crossTotal, $member);
             $this->payGmMargin($cart, $invoice, $branchId, $userId, $member);
-            $this->deductStock($cart, $branchId, $billDate, $userId, $invoice->id);
+            $this->deductStock($cart, $branchId, $billDate, $userId, $invoice->id, $viaWallet);
             // Legacy parity (complaint 2026-11-11): the Area Distributor scheme opens the
             // dealer's branch + login on the spot and the billed items become its stock.
             $this->openedDealer = app(AreaDistributorService::class)
@@ -883,7 +903,7 @@ class SalesService
      * gold, silver, vessels, custom pieces alike, Head Office included. Checked per stock row,
      * with the rows locked so two bills at once cannot both pass.
      */
-    protected function assertStockCovers(array $cart, int $branchId): void
+    protected function assertStockCovers(array $cart, int $branchId, bool $cashFromWallet = false): void
     {
         $need = [];
         foreach ($cart as $line) {
@@ -900,6 +920,9 @@ class SalesService
             abort_if($material === 'cash' && $value > $pieces + 0.5, 422,
                 'A cash line is billed for exactly its amount: ₹' . \App\Support\Money::group($pieces) . ' of cash stock cannot be billed as ₹'
                 . \App\Support\Money::group($value) . '.');
+            if ($cashFromWallet && $material === 'cash') {
+                continue;   // paid from the cash wallet: no cash stock is needed or taken
+            }
             $key = $line['catalog_product_id'] . '|' . (int) ($line['order_line_id'] ?? 0);
             $need[$key] = ($need[$key] ?? 0) + $pieces;
         }
@@ -924,11 +947,14 @@ class SalesService
         }
     }
 
-    protected function deductStock(array $cart, int $branchId, string $billDate, ?int $userId, ?int $invoiceId = null): void
+    protected function deductStock(array $cart, int $branchId, string $billDate, ?int $userId, ?int $invoiceId = null, bool $cashFromWallet = false): void
     {
         foreach ($cart as $line) {
             if (empty($line['catalog_product_id'])) {
                 continue;
+            }
+            if ($cashFromWallet && ($line['material'] ?? CatalogProduct::find($line['catalog_product_id'])?->material) === 'cash') {
+                continue;   // paid from the cash wallet: the dealer's cash stock stays as it is
             }
             $qty = $this->linePieces($line);
             // Custom pieces are keyed by their order line (board 2026-08-27); ordinary rows = 0.

@@ -83,7 +83,7 @@ class SupportTicketResource extends BaseResource
                     ->icon('heroicon-o-ticket')
                     ->sort(1)
                     ->url(static::getUrl('index'))
-                    ->badge(fn () => ($n = SupportTicket::where('status', 'open')->count()) > 0 ? (string) $n : null)
+                    ->badge(fn () => \App\Filament\Resources\WalletWithdrawalResource::isHq() && ($n = SupportTicket::where('status', 'open')->count()) > 0 ? (string) $n : null)
                     ->isActiveWhen(fn (): bool => request()->routeIs(static::getRouteBaseName() . '.*'))
                     ->visible($visible),
             ];

@@ -143,19 +143,19 @@ class Board20261205Test extends TestCase
             'customer_member_id' => $this->member->id, 'customer_name' => 'Buyer', 'branch_id' => $this->branch->id, 'grand_total' => $amount,
             'status' => 'paid', 'created_at' => now(), 'updated_at' => now()]);
 
-        $bill('INV-T-1', 15000);   // 15,000 of the 45,000 needed
+        $bill('INV-T-1', 15000);   // 15,000 of the 30,000 needed
         BranchOrderService::forgetRestockHolds();
         $hold = BranchOrderService::restockHold($this->branch->id);
-        $this->assertEquals(45000.0, $hold['need']);
+        $this->assertEquals(30000.0, $hold['need']);     // 20 % of 1,50,000 (board 2026-12-06, was 30 %)
         $this->assertEquals(15000.0, $hold['billed']);
         try {
             app(BranchOrderService::class)->createFromRedemption($invoice, $this->admin->id);
-            $this->fail('restock raised below 30 %');
+            $this->fail('restock raised below 20 %');
         } catch (HttpException $e) {
             $this->assertStringContainsString('Restock opens once this branch has billed', $e->getMessage());
         }
 
-        $bill('INV-T-2', 30000);   // 45,000 reached
+        $bill('INV-T-2', 30000);   // 45,000 billed — over the 30,000
         BranchOrderService::forgetRestockHolds();
         $this->assertNull(BranchOrderService::restockHold($this->branch->id));
         $order = app(BranchOrderService::class)->createFromRedemption($invoice, $this->admin->id);
@@ -543,23 +543,134 @@ class Board20261205Test extends TestCase
         $this->assertSame('wallet', $invoice->fresh()->payment_type);
         $this->assertEquals(10000.0, (float) $invoice->fresh()->wallet_paid);
         $this->assertEquals(5000.0, $wallet());
-        $this->assertEquals(10000.0, $digi());       // the counter took no cash: the branch is credited
+        // user 2026-12-06: only the wallet pays — the dealer's cash stock is NOT deducted as well,
+        // and so nothing is owed to the branch Digi cash either
+        $this->assertEquals(1000000.0, $this->cashStock());
+        $this->assertEquals(0.0, $digi());
         $this->assertSame(1, Bond::where('invoice_no', $invoice->invoice_no)->count());   // an ordinary bill
-
-        // 2026-12-06: the branch spent the Digi cash it got for the bill → the bill is not cancelled into a minus
-        Branch::whereKey($this->branch->id)->update(['digi_cash_balance' => 4000]);
-        try {
-            app(\App\Services\SalesCancelService::class)->cancel($invoice->fresh(), $this->admin->id, 'test');
-            $this->fail('cancelled into a negative Digi cash');
-        } catch (HttpException $e) {
-            $this->assertStringContainsString('must be topped up before the bill can be cancelled', $e->getMessage());
-        }
-        $this->assertEquals(5000.0, $wallet());
-        Branch::whereKey($this->branch->id)->update(['digi_cash_balance' => 10000]);
 
         app(\App\Services\SalesCancelService::class)->cancel($invoice->fresh(), $this->admin->id, 'test', false, ['force' => true]);
         $this->assertEquals(15000.0, $wallet());
         $this->assertEquals(0.0, $digi());
+        $this->assertEquals(1000000.0, $this->cashStock());   // none was taken, none is put back
+
+        // a branch with NO cash stock at all bills from the wallet too — and cannot bill for cash
+        Stock::where('branch_id', $this->branch->id)->where('catalog_product_id', $this->cash->id)->update(['quantity' => 0]);
+        $plant(5000);
+        $second = $bill(5000, ['member_id' => $this->member->id]);
+        $this->assertEquals(10000.0, $wallet());
+        $this->assertEquals(0.0, $this->cashStock());
+        try {
+            app(\App\Services\SalesService::class)->generateInvoice(['branch_id' => $this->branch->id, 'plan_id' => $plan->id,
+                'customer' => ['member_id' => $this->member->id], 'payment_type' => 'cash',
+                'cart' => [['catalog_product_id' => $this->cash->id, 'material' => 'cash', 'weight' => 5000, 'rate' => 1, 'net_total' => 5000, 'grand_total' => 5000]]]);
+            $this->fail('a cash bill without cash stock');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('Not enough stock', $e->getMessage());
+        }
+        app(\App\Services\SalesCancelService::class)->cancel($second->fresh(), $this->admin->id, 'test');
+        $this->assertEquals(15000.0, $wallet());
+        $this->assertEquals(0.0, $this->cashStock());
+    }
+
+    /** Board 2026-12-06: several items of one bill returned at once, each with its PCR amount, on one code. */
+    public function test_several_items_of_one_bill_are_returned_together(): void
+    {
+        $svc = app(SalesReturnService::class);
+        $mg = CatalogProduct::create(['code' => 'G100', 'name' => ['en' => '100 mg Gold'], 'material' => 'gold', 'default_weight' => 0.1,
+            'gm_margin' => 50, 'making_charge_pct' => 10, 'wastage_charge_pct' => 5, 'hallmark_charge' => 0, 'gst_pct' => 3, 'is_active' => true]);
+        $invoiceId = DB::table('sales_invoices')->insertGetId(['invoice_no' => 'OLD-77', 'date' => '2026-11-01', 'customer_member_id' => $this->member->id,
+            'customer_name' => 'Buyer', 'branch_id' => $this->branch->id, 'grand_total' => 210000, 'status' => 'paid', 'created_at' => now(), 'updated_at' => now()]);
+        // an old-system bill holds pieces: 100 mg × 10 and 1 g × 20, and some cash stock that is never returned
+        DB::table('sale_lines')->insert([
+            ['invoice_id' => $invoiceId, 'catalog_product_id' => $mg->id, 'material' => 'gold', 'description' => 'g', 'qty' => 10, 'rate' => 10000, 'line_total' => 10000],
+            ['invoice_id' => $invoiceId, 'catalog_product_id' => $this->coin->id, 'material' => 'gold', 'description' => 'g', 'qty' => 20, 'rate' => 10000, 'line_total' => 200000],
+            ['invoice_id' => $invoiceId, 'catalog_product_id' => $this->cash->id, 'material' => 'cash', 'description' => 'c', 'qty' => 500, 'rate' => 1, 'line_total' => 500],
+        ]);
+
+        $rows = $svc->billRows('OLD-77', $this->member->id, $this->branch->id);
+        $this->assertEquals([$mg->id => '10', $this->coin->id => '20'], collect($rows)->pluck('left', 'catalog_product_id')->all());
+
+        // 100 mg × 2 = 0.2 g and 1 g × 3 = 3 g → 3.2 g: 32,000 of gold + PCR ₹50 a gram = 160
+        $lines = [['catalog_product_id' => $mg->id, 'quantity' => 2], ['catalog_product_id' => $this->coin->id, 'quantity' => 3]];
+        $quote = $svc->quoteBill($lines);
+        $this->assertEquals([3.2, 32000.0, 160.0, 32160.0], [$quote['grams'], $quote['value'], $quote['charge'], $quote['total']]);
+
+        $data = ['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'bill_no' => 'OLD-77', 'lines' => $lines, 'otp_code' => '123456'];
+        $refused = function (array $data, string $why) use ($svc) {
+            try {
+                $svc->createForBill($data);
+                $this->fail('saved: ' . $why);
+            } catch (HttpException $e) {
+                $this->assertStringContainsString($why, $e->getMessage());
+            }
+        };
+        $refused($data, 'send the code first');
+        $refused(['lines' => []] + $data, 'at least one item');
+        $refused(['lines' => [['catalog_product_id' => $mg->id, 'quantity' => 11]]] + $data, 'left to return');
+        $refused(['lines' => [['catalog_product_id' => $this->cash->id, 'quantity' => 100]]] + $data, 'not on bill');
+
+        $svc->sendBillCode($this->branch->id, $this->member->id, 'OLD-77', $lines);
+        $this->assertStringContainsString('2 × G100', $this->member->notifications()->latest()->first()->data['body']);
+        // the code is for exactly these pieces
+        $plant = fn (array $l) => Cache::put('sales-return-code:' . $this->branch->id . ':' . $this->member->id, ['hash' => Hash::make('123456'),
+            'for' => 'OLD-77|' . implode(',', array_map(fn ($x) => $x['catalog_product_id'] . '|' . $x['quantity'], $l)), 'attempts' => 0], now()->addMinutes(10));
+        $plant([['catalog_product_id' => $this->coin->id, 'quantity' => 3], ['catalog_product_id' => $mg->id, 'quantity' => 1]]);
+        $refused($data, 'changed after the code was sent');
+        $this->assertSame(0, SalesReturn::count());
+
+        $plant([['catalog_product_id' => $this->coin->id, 'quantity' => 3], ['catalog_product_id' => $mg->id, 'quantity' => 2]]);
+        $returns = $svc->createForBill($data);
+        $this->assertCount(2, $returns);
+        $this->assertEquals(32160.0, array_sum(array_map(fn ($r) => (float) $r->total_value, $returns)));
+        $this->assertEquals(160.0, (float) SalesReturn::sum('convenience_charge'));
+        $this->assertSame(2, SalesReturn::where('bill_no', 'OLD-77')->whereNotNull('otp_verified_at')->where('status', SalesReturn::STATUS_PENDING)->count());
+        // what is left on the bill
+        $this->assertEquals([$mg->id => '8', $this->coin->id => '17'],
+            collect($svc->billRows('OLD-77', $this->member->id, $this->branch->id))->pluck('left', 'catalog_product_id')->all());
+    }
+
+    /** User 2026-12-06: a dealer login shows only the badges that are its own. */
+    public function test_a_dealer_sees_no_head_office_badges(): void
+    {
+        \App\Models\StockReturn::forceCreate(['return_no' => 'STR-1', 'branch_id' => $this->hq->id, 'status' => 'pending']);
+        \App\Models\Expense::forceCreate(['expense_no' => 'EXP-1', 'expense_date' => now()->toDateString(), 'category' => 'rent', 'title' => 'Rent', 'amount' => 100,
+            'status' => \App\Models\Expense::SUBMITTED]);
+        $this->assertSame('1', \App\Filament\Resources\StockReturnResource::getNavigationBadge());
+        $this->assertSame('1', \App\Filament\Resources\ExpenseResource::getNavigationBadge());
+
+        $this->actingAs($this->dealerLogin());
+        foreach ([\App\Filament\Resources\StockReturnResource::class, \App\Filament\Resources\ExpenseResource::class,
+            \App\Filament\Resources\LeaveRequestResource::class, \App\Filament\Resources\TaskSubmissionResource::class,
+            \App\Filament\Resources\ContactMessageResource::class, \App\Filament\Resources\SupportThreadResource::class,
+            \App\Filament\Resources\MemberContractResource::class] as $resource) {
+            $this->assertNull($resource::getNavigationBadge(), $resource);
+        }
+        // its own pending return is still counted
+        \App\Models\StockReturn::forceCreate(['return_no' => 'STR-2', 'branch_id' => $this->branch->id, 'status' => 'pending']);
+        $this->assertSame('1', \App\Filament\Resources\StockReturnResource::getNavigationBadge());
+    }
+
+    /** User 2026-12-06: the invoice of a QR sales return is a RE-SALES INVOICE, with its own filter. */
+    public function test_the_invoice_of_a_qr_sales_return_is_a_re_sales_invoice(): void
+    {
+        $qr = $this->qr('QRX1', 11000);
+        $this->plantQrCode($qr, 1);
+        $return = app(SalesReturnService::class)->createFromQr(['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'qr_id' => $qr->id, 'otp_code' => '123456']);
+        $resale = RedemptionInvoice::withTrashed()->findOrFail($return->redemption_invoice_id);
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 5]);
+        $plain = $this->redeem($this->qr('QRX2', 11845), 1);
+        $cancelled = $this->redeem($this->qr('QRX3', 11845), 1);
+        app(RedemptionCancelService::class)->cancel($cancelled, $this->admin->id, 'mistake');
+
+        $this->assertTrue($resale->isResale());
+        $this->assertFalse($plain->isResale());
+        $this->get(route('redemption.pdf', $resale))->assertOk();
+        \Livewire\Livewire::test(\App\Filament\Resources\RedemptionInvoiceResource\Pages\ListRedemptionInvoices::class)
+            ->filterTable('branch_id', $this->branch->id)
+            ->assertCanSeeTableRecords([$plain])->assertCanNotSeeTableRecords([$resale, $cancelled])
+            ->filterTable('trashed', 'resale')->assertCanSeeTableRecords([$resale])->assertCanNotSeeTableRecords([$plain, $cancelled])
+            ->filterTable('trashed', 'cancelled')->assertCanSeeTableRecords([$cancelled])->assertCanNotSeeTableRecords([$plain, $resale]);
     }
 
     // ---- items 4 and 5 ----

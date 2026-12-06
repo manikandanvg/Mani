@@ -24,6 +24,9 @@ class AdvanceBooking extends Model
 
     public const KINDS = ['gold' => 'Gold', 'silver' => 'Silver', 'cash' => 'Cash stock'];
 
+    /** What a NEW booking may be for (user 2026-12-06: gold and silver removed). */
+    public const BOOKABLE = ['cash' => 'Cash stock'];
+
     protected $guarded = [];
 
     protected $casts = [

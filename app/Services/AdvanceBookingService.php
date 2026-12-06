@@ -29,7 +29,7 @@ class AdvanceBookingService
     public function create(array $data): AdvanceBooking
     {
         $kind = (string) ($data['kind'] ?? '');
-        abort_unless(isset(AdvanceBooking::KINDS[$kind]), 422, 'Choose what is being booked — gold, silver or cash stock.');
+        abort_unless(isset(AdvanceBooking::BOOKABLE[$kind]), 422, 'An advance booking is for cash stock only.');
         $target = round((float) ($data['target_amount'] ?? 0), 2);
         abort_if($target <= 0, 422, 'Enter the amount to be collected.');
         abort_if(blank($data['purpose'] ?? null), 422, 'Say what the booking is for.');

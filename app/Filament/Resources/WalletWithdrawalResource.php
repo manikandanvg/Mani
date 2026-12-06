@@ -125,7 +125,7 @@ class WalletWithdrawalResource extends BaseResource
                     ->formatStateUsing(fn ($state) => $state ? ucfirst($state) : '—')
                     ->color(fn ($state) => $state === 'gold' ? 'warning' : 'gray'),
                 Tables\Columns\TextColumn::make('disbursed_at')->dateTime('d M Y H:i')->sortable()->toggleable(isToggledHiddenByDefault: true),
-                Tables\Columns\TextColumn::make('note')->limit(30)->searchable()->toggleable(),
+                Tables\Columns\TextColumn::make('note')->wrap()->extraAttributes(['style' => 'min-width:16rem'])->searchable()->toggleable(),   // in full (user 2026-12-06)
             ])
             ->filters([
                 Tables\Filters\SelectFilter::make('status')

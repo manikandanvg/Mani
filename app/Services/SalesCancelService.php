@@ -188,19 +188,21 @@ class SalesCancelService
             // --- a bill paid from the cash wallet (user 2026-12-06): the money returns to the wallet,
             //     and what the billing branch was credited for it leaves its Digi cash again
             if ((float) $invoice->wallet_paid > 0 && $invoice->customer_member_id) {
-                $paidBranch = $invoice->branch && $invoice->branch->level !== 'hq'
+                // the branch was credited only for the gold / silver it handed over (the cash part took
+                // no cash stock and gave no Digi cash — user 2026-12-06)
+                $credited = round(max(0.0, (float) $invoice->grand_total - (float) $invoice->lines->where('material', 'cash')->sum('line_total')), 2);
+                $paidBranch = $credited > 0 && $invoice->branch && $invoice->branch->level !== 'hq'
                     ? \App\Models\Branch::whereKey($invoice->branch_id)->lockForUpdate()->first() : null;
-                abort_if($paidBranch && ! $force && (float) $paidBranch->digi_cash_balance + 0.005 < (float) $invoice->grand_total, 422,
-                    'This bill was paid from the distributor\'s cash wallet and ₹' . \App\Support\Money::group((float) $invoice->grand_total)
-                    . ' was credited to the branch Digi cash for it. The branch now holds only ₹' . \App\Support\Money::group((float) $paidBranch->digi_cash_balance)
+                abort_if($paidBranch && ! $force && (float) $paidBranch->digi_cash_balance + 0.005 < $credited, 422,
+                    'This bill was paid from the distributor\'s cash wallet and ₹' . \App\Support\Money::group($credited)
+                    . ' was credited to the branch Digi cash for it. The branch now holds only ₹' . \App\Support\Money::group((float) $paidBranch?->digi_cash_balance)
                     . ' — it must be topped up before the bill can be cancelled.');
                 \App\Models\MemberWallet::firstOrCreate(['member_id' => $invoice->customer_member_id])
                     ->increment('cash_balance', (float) $invoice->wallet_paid);
-                if ($invoice->branch && $invoice->branch->level !== 'hq') {
-                    DB::table('branches')->where('id', $invoice->branch_id)->decrement('digi_cash_balance', round((float) $invoice->grand_total, 2));
+                if ($paidBranch) {
+                    DB::table('branches')->where('id', $invoice->branch_id)->decrement('digi_cash_balance', $credited);
                 }
             }
-
             $invoice->update([
                 'status' => 'cancelled',
                 'cancelled_at' => Carbon::now(),
@@ -368,6 +370,10 @@ class SalesCancelService
         $member = $toBranch && $invoice->customer_member_id ? Member::find($invoice->customer_member_id) : null;
 
         foreach ($this->soldPieces($invoice) as $productId => $pieces) {
+            // a bill paid from the cash wallet took no cash stock — none is put back (user 2026-12-06)
+            if ((float) $invoice->wallet_paid > 0 && CatalogProduct::withTrashed()->find($productId)?->material === 'cash') {
+                continue;
+            }
             $stock = Stock::firstOrCreate(
                 ['branch_id' => $branchId, 'catalog_product_id' => $productId, 'order_line_id' => 0],
                 ['quantity' => 0],

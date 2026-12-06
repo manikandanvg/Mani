@@ -41,6 +41,9 @@ class LeaveRequestResource extends BaseResource
 
     public static function getNavigationBadge(): ?string
     {
+        if (! \App\Filament\Resources\WalletWithdrawalResource::isHq()) {
+            return null;   // Head Office's queue — not a dealer's (user 2026-12-06)
+        }
         $pending = LeaveRequest::where('status', 'pending')->count();
 
         return $pending > 0 ? (string) $pending : null;
