@@ -251,6 +251,15 @@ class RedeemQr extends Page implements HasForms
             return;
         }
 
+        // user 2026-12-07: a settlement QR is not redeemed here — straight to Sales Returns, QR picked
+        if ($svc->settlementBlock($lookup['qr'], $branchId) !== null) {
+            Notification::make()->warning()->title('Settlement QR — taken on Sales Returns')
+                ->body('This QR was issued from the Settlements page. It is opened on Sales Returns for you.')->send();
+            $this->redirect(\App\Filament\Resources\SalesReturnResource::getUrl('create', ['qr' => $lookup['qr']->id, 'branch' => $branchId]));
+
+            return;
+        }
+
         $member = $lookup['member'];
         $plan = $lookup['plan'];
 

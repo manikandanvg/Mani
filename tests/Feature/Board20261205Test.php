@@ -128,6 +128,48 @@ class Board20261205Test extends TestCase
         $this->assertEquals(0.0, $this->cashStock());
     }
 
+    /** User 2026-12-07 (final): a QR from the Settlements page is not redeemed on Redeem QR — the page opens Sales Returns with it picked. */
+    public function test_redeem_qr_sends_a_settlement_qr_to_sales_returns_and_other_qrs_work_as_before(): void
+    {
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 10]);
+        Stock::create(['branch_id' => $this->hq->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 10]);
+        $settlement = $this->qr('QRSET1', 11845, ['kind' => 'settlement', 'only_branch_id' => $this->branch->id]);
+
+        // at its own branch and at Head Office alike: nothing is fetched, the user lands on Sales Returns
+        foreach ([$this->branch->id, $this->hq->id] as $branchId) {
+            \Livewire\Livewire::test(\App\Filament\Pages\RedeemQr::class)
+                ->set('data.qr_code', 'QRSET1')->set('data.branch_id', $branchId)
+                ->call('fetch')
+                ->assertSet('ctx', null)
+                ->assertNotified('Settlement QR — taken on Sales Returns')
+                ->assertRedirect(\App\Filament\Resources\SalesReturnResource::getUrl('create', ['qr' => $settlement->id, 'branch' => $branchId]));
+            try {
+                $this->redeem($settlement, 1, $branchId);
+                $this->fail('a settlement QR must not be redeemed on Redeem QR');
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                $this->assertStringContainsString('use Sales Returns', $e->getMessage());
+            }
+        }
+        $this->assertSame('pending', $settlement->fresh()->status);
+
+        // Sales Returns opens with the branch, the distributor, the QR and its auto cart picked
+        $form = \Livewire\Livewire::withQueryParams(['qr' => $settlement->id, 'branch' => $this->branch->id])
+            ->test(\App\Filament\Resources\SalesReturnResource\Pages\CreateSalesReturn::class)
+            ->assertFormSet(['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'bill_no' => 'QR:' . $settlement->id]);
+        $this->assertEquals([$this->coin->id => 1], collect($form->get('data.qr_lines'))->pluck('quantity', 'catalog_product_id')->all());
+
+        // an ordinary QR: fetched, redeemed for coins and restocked as always
+        $bill = $this->qr('QRBIL1', 11845);
+        \Livewire\Livewire::test(\App\Filament\Pages\RedeemQr::class)
+            ->set('data.qr_code', 'QRBIL1')->set('data.branch_id', $this->branch->id)
+            ->call('fetch')
+            ->assertSet('ctx.qr_id', $bill->id)
+            ->assertNoRedirect();
+        $ordinary = $this->redeem($bill, 1);
+        $this->assertFalse($ordinary->isSettlementQr());
+        $this->assertSame('pending', app(BranchOrderService::class)->createFromRedemption($ordinary)->status);
+    }
+
     // ---- item 2 ----
 
     public function test_restock_is_shut_until_the_branch_has_billed_thirty_percent_of_its_limit(): void
@@ -382,15 +424,19 @@ class Board20261205Test extends TestCase
         CatalogProduct::create(['code' => 'G50', 'name' => ['en' => '50 g Gold'], 'material' => 'gold', 'default_weight' => 50,
             'gm_margin' => 50, 'making_charge_pct' => 10, 'wastage_charge_pct' => 5, 'hallmark_charge' => 0, 'gst_pct' => 3, 'is_active' => true]);
 
-        // board 2026-12-07: gold from the 500 mg coin to the 8 g coin only — never the 100 mg (or 300 mg) coin,
-        // never a bar. 1 g = 11,845 and 500 mg = 5,922.50: worth 30,000 → 2 × 1 g (23,690) + 2 × 500 mg (11,845)
+        // board 2026-12-07 (second ruling): the 1 g … 8 g coins first, never a bar; the coins below 1 g only
+        // finish the cart. 1 g = 11,845, 500 mg = 5,922.50, 100 mg = 1,184.50: worth 30,000 → 2 × 1 g (23,690),
+        // then 6,310 is left → 1 × 500 mg + 1 × 100 mg (7,107) — not 2 × 500 mg, not 6 × 100 mg
         $qr = $this->qr('QRA1', 30000);
         $cart = $svc->autoCart($qr->id, $this->branch->id);
-        $this->assertEquals([$this->coin->id => 2, $half->id => 2], collect($cart)->pluck('quantity', 'catalog_product_id')->all());
-        $this->assertNotContains($mg->id, collect($cart)->pluck('catalog_product_id')->all());
+        $this->assertEquals([$this->coin->id => 2, $half->id => 1, $mg->id => 1], collect($cart)->pluck('quantity', 'catalog_product_id')->all());
         $quote = $svc->quoteQr($qr->id, $this->branch->id, $cart);
         $this->assertTrue($quote['ok']);
-        $this->assertLessThan(5922.5, $quote['excess']);   // never a whole 500 mg coin over
+        $this->assertLessThan(1184.5, $quote['excess']);   // never a whole 100 mg coin over
+
+        // a worth the small coins alone would cover still takes the 1 g coin first: 13,000 → 1 × 1 g + 1 × 100 mg
+        $this->assertEquals([$this->coin->id => 1, $mg->id => 1],
+            collect($svc->autoCart($this->qr('QRA3', 13000)->id, $this->branch->id))->pluck('quantity', 'catalog_product_id')->all());
 
         // an exact worth takes no extra coin
         $this->assertEquals([$this->coin->id => 1], collect($svc->autoCart($this->qr('QRA2', 11845)->id, $this->branch->id))->pluck('quantity', 'catalog_product_id')->all());

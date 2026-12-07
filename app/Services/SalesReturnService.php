@@ -304,8 +304,13 @@ class SalesReturnService
 
     public const QR_MOVEMENT_REF = 'qr_cash_return';
 
-    /** Gold coins the auto cart of a QR take-back may use (board 2026-12-07): 500 mg … 8 g. */
-    public const QR_GOLD_MIN_G = 0.5;
+    /**
+     * Gold coins of the auto cart of a QR take-back (board 2026-12-07, second ruling): the MAIN
+     * coins are 1 g … 8 g, biggest first — their making / wastage is the low one. The coins below
+     * 1 g (500 / 300 / 100 mg, dearer making / wastage) only finish what no main coin fits into.
+     * Never a bar.
+     */
+    public const QR_GOLD_MAIN_MIN_G = 1.0;
 
     public const QR_GOLD_MAX_G = 8.0;
 
@@ -394,8 +399,8 @@ class SalesReturnService
         // one piece of every coin of that metal, at the price the invoice will carry (charges + tax)
         $coins = [];
         foreach (CatalogProduct::whereIn('id', array_keys($this->qrCoinOptions()))->where('material', $metal)->get() as $cp) {
-            // board 2026-12-07: no 100 mg or 300 mg gold coin — gold goes from the 500 mg coin up to the 8 g coin
-            if ($metal === 'gold' && ((float) $cp->default_weight < self::QR_GOLD_MIN_G - 0.0001 || (float) $cp->default_weight > self::QR_GOLD_MAX_G + 0.0001)) {
+            // gold: never a bar (above the 8 g coin)
+            if ($metal === 'gold' && (float) $cp->default_weight > self::QR_GOLD_MAX_G + 0.0001) {
                 continue;
             }
             try {
@@ -405,24 +410,36 @@ class SalesReturnService
             }
             $price = $branch ? round((float) $line['taxable'] + (float) $branch->taxOn((float) $line['taxable'], (float) $line['gst'])['total'], 2) : (float) $line['line_total'];
             if ($price > 0) {
-                $coins[] = ['id' => (int) $cp->id, 'price' => $price];
+                $coins[] = ['id' => (int) $cp->id, 'price' => $price, 'grams' => (float) $cp->default_weight];
             }
         }
         if ($coins === [] || $left <= 0) {
             return [];
         }
         usort($coins, fn ($a, $b) => $b['price'] <=> $a['price']);
-        $smallest = array_pop($coins);
+        // gold: the coins below 1 g only finish the cart; silver has no such split
+        $small = $metal === 'gold'
+            ? array_values(array_filter($coins, fn ($c) => $c['grams'] < self::QR_GOLD_MAIN_MIN_G - 0.0001)) : [];
+        $main = $small === [] ? $coins : array_values(array_filter($coins, fn ($c) => $c['grams'] >= self::QR_GOLD_MAIN_MIN_G - 0.0001));
+        if ($main === []) {          // no 1 g … 8 g coin can be billed: the small coins are all there is
+            [$main, $small] = [$small, []];
+        }
+        $smallest = $small !== [] ? end($small) : array_pop($main);
         $rows = [];
-        foreach ($coins as $coin) {
+        foreach ($main as $coin) {
             $n = (int) floor(($left + 0.005) / $coin['price']);
             if ($n > 0) {
                 $rows[$coin['id']] = $n;
                 $left = round($left - $n * $coin['price'], 2);
             }
         }
-        if ($left > 0.01) {
-            $rows[$smallest['id']] = (int) ceil(($left - 0.01) / $smallest['price']);
+        if ($left > 0.01 && $small !== []) {
+            // what is left is less than one main coin: the small coins that cover it with the least over
+            foreach (self::cheapestCover($small, $left - 0.01) as $id => $n) {
+                $rows[$id] = $n;
+            }
+        } elseif ($left > 0.01) {
+            $rows[$smallest['id']] = ($rows[$smallest['id']] ?? 0) + (int) ceil(($left - 0.01) / $smallest['price']);
         }
         $out = fn () => collect($rows)->map(fn ($n, $id) => ['catalog_product_id' => $id, 'quantity' => $n])->values()->all();
         // per-line rounding can leave the invoice a few paise short of the worth: one more small coin
@@ -431,6 +448,38 @@ class SalesReturnService
         }
 
         return $out();
+    }
+
+    /**
+     * The pieces of these coins that come to at least `$amount` with the least over it — on a tie
+     * the fewer pieces. A handful of small coins and an amount below one main coin, so every
+     * combination is simply tried.
+     *
+     * @param  array<int, array{id: int, price: float}>  $coins
+     * @return array<int, int>  coin id => pieces
+     */
+    protected static function cheapestCover(array $coins, float $amount): array
+    {
+        $best = null;
+        $try = function (int $i, float $total, int $pieces, array $picked) use (&$try, &$best, $coins, $amount) {
+            if ($total >= $amount) {
+                if ($best === null || $total < $best['total'] - 0.005 || (abs($total - $best['total']) <= 0.005 && $pieces < $best['pieces'])) {
+                    $best = ['total' => $total, 'pieces' => $pieces, 'picked' => $picked];
+                }
+
+                return;
+            }
+            if ($i >= count($coins)) {
+                return;
+            }
+            $max = (int) ceil(($amount - $total) / $coins[$i]['price']);
+            for ($n = $max; $n >= 0; $n--) {
+                $try($i + 1, round($total + $n * $coins[$i]['price'], 2), $pieces + $n, $n > 0 ? $picked + [$coins[$i]['id'] => $n] : $picked);
+            }
+        };
+        $try(0, 0.0, 0, []);
+
+        return $best['picked'] ?? [];
     }
 
     /** Form rows → [{catalog_product_id, unit_weight, quantity}], one row per coin, whole pieces. */

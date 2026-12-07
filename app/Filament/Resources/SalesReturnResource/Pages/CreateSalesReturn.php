@@ -67,6 +67,34 @@ class CreateSalesReturn extends CreateRecord
         }
     }
 
+    /**
+     * User 2026-12-07: Redeem QR sends a settlement QR here (?qr=id&branch=id) — the form opens
+     * with the branch, the distributor, the QR and its auto cart already picked. A QR this branch
+     * may not take back (not pending, another branch's) fills nothing.
+     */
+    protected function afterFill(): void
+    {
+        $qr = ($id = (int) request()->query('qr')) ? \App\Models\RedeemableQr::find($id) : null;
+        if (! $qr || ! $qr->member_id) {
+            return;
+        }
+        $user = auth()->user();
+        $branchId = (int) ($user?->isDistributor() ? $user->branch_id : (request()->query('branch') ?: ($this->data['branch_id'] ?? 0)));
+        $key = SalesReturnService::QR_PREFIX . $qr->id;
+        $service = app(SalesReturnService::class);
+        if (! $branchId || ! isset($service->pendingQrOptions((int) $qr->member_id, $branchId)[$key])) {
+            return;
+        }
+
+        $this->form->fill([
+            'branch_id' => $branchId,
+            'member_id' => (int) $qr->member_id,
+            'bill_no' => $key,
+            'bill_lines' => [],
+            'qr_lines' => $service->autoCart($qr->id, $branchId),
+        ]);
+    }
+
     protected function getRedirectUrl(): string
     {
         return $this->getResource()::getUrl('index');

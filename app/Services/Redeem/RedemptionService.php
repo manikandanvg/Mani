@@ -268,6 +268,19 @@ class RedemptionService
         return filled($otp) && hash_equals((string) $qr->otp, (string) $otp);
     }
 
+    public const SETTLEMENT_USE_SALES_RETURNS = 'Settlement QR — use Sales Returns. A QR issued from the Settlements page is not redeemed here: it is taken on Sales Returns (pick the distributor, then this QR).';
+
+    /**
+     * User 2026-12-07 (final): a SETTLEMENT QR — one issued from the Settlements page — is never
+     * redeemed on Redeem QR, at any branch; the page sends the user to Sales Returns with the QR
+     * picked. Every other QR (a bill's, Gold Saving, old system) is redeemed as always.
+     * Returns the message, or null when the redemption may go on.
+     */
+    public function settlementBlock(RedeemableQr $qr, ?int $branchId = null): ?string
+    {
+        return $qr->kind === 'settlement' ? self::SETTLEMENT_USE_SALES_RETURNS : null;
+    }
+
     /**
      * Finalise a redemption.
      *
@@ -291,6 +304,9 @@ class RedemptionService
             // was checked by SalesReturnService, so the QR's own OTP is not asked for.
             $cashReturn = ! empty($data['cash_return']);
             abort_if($cashReturn && $modeA, 422, 'This QR is a gold / silver purchase bill — take the return on its bill number.');
+
+            $why = $cashReturn ? null : $this->settlementBlock($qr, $branchId);
+            abort_if($why !== null, 422, (string) $why);
 
             abort_unless($cashReturn || $this->verifyOtp($qr, $data['otp'] ?? null), 422, 'Invalid or missing OTP.');
 

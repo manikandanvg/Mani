@@ -181,6 +181,7 @@ class RedemptionInvoiceResource extends BaseResource
         return ! $record->trashed()   // a cancelled redemption gave out nothing
             && $record->restockOrder === null
             && ! static::restockedInLegacy($record)
+            && ! $record->isSettlementQr()          // user 2026-12-07: a settlement QR is never restocked
             && ! static::isCustomized($record);
     }
 
