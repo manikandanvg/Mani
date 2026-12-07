@@ -61,7 +61,7 @@ class RedemptionService
      *
      * @return array{qr:RedeemableQr,bond:?\App\Models\Bond,plan:mixed,member:?Member,mode:string,branch_locked:bool,worth:float,cart:array}
      */
-    public function lookup(string $qrCode, ?int $currentBranchId = null): array
+    public function lookup(string $qrCode, ?int $currentBranchId = null, bool $forSalesReturn = false): array
     {
         $qr = RedeemableQr::where('qr_code', $qrCode)->first();
         abort_unless($qr, 422, 'Invalid QR code.');
@@ -86,7 +86,17 @@ class RedemptionService
         // never redeem a settlement QR; one issued to such a branch earlier goes to the dealer above.
         $only = (int) ($qr->only_branch_id ?? 0);
         $only = $only ? (int) (Branch::settlementBranchId($only) ?: $only) : 0;
-        if ($qr->kind === 'settlement' && $currentBranchId !== null) {
+        // User 2026-12-07: on SALES RETURNS the branch that BILLED the contract may take its
+        // settlement QR back as well — whatever its level (a Reseller too): no coin leaves it, and a
+        // dealer's take-back waits for Head Office. Redeem QR and the Settlements page are unchanged.
+        $billedBranchId = (int) ($bond?->branch_id ?: $qr->branch_id);
+        $atBilledBranch = $forSalesReturn && $qr->kind === 'settlement' && $currentBranchId !== null
+            && (int) $currentBranchId === $billedBranchId
+            && (bool) Branch::whereKey($billedBranchId)->value('is_active');
+        if ($atBilledBranch) {
+            $only = (int) $currentBranchId;
+        }
+        if ($qr->kind === 'settlement' && $currentBranchId !== null && ! $atBilledBranch) {
             abort_if(in_array(Branch::whereKey($currentBranchId)->value('level'), Branch::noSettlementLevels(), true), 422,
                 'This branch has no access to the Settlement. A settlement QR is redeemed only by a dealer branch — this one at '
                 . (($only ? Branch::whereKey($only)->value('name') : null) ?: 'the dealer branch of the contract') . ' (or at Head Office).');
@@ -281,6 +291,27 @@ class RedemptionService
         return $qr->kind === 'settlement' ? self::SETTLEMENT_USE_SALES_RETURNS : null;
     }
 
+    /** Branch levels that cannot raise a restock order, so they give no stock out against a QR. */
+    public const NO_STOCK_REDEEM_LEVELS = ['area_dealer'];
+
+    public const NO_STOCK_REDEEM = 'An Area Distributor branch does not redeem a QR for stock — it cannot raise a restock order. This QR is redeemed at a dealer branch or at Head Office.';
+
+    /**
+     * User 2026-12-07: an Area Distributor has no right to redeem an invoice QR on Redeem QR — it
+     * cannot raise the restock order that replaces the coins. Mode B (stock out of the branch)
+     * only: a gold / silver purchase bill (Mode A) is handed over by the branch that billed it and
+     * nowhere else, so that stays. A settlement QR on Sales Returns is not a redemption for stock.
+     * Returns the message, or null when the redemption may go on.
+     */
+    public function stockRedeemBlock(?int $branchId, string $mode): ?string
+    {
+        if ($mode !== 'B' || ! $branchId) {
+            return null;
+        }
+
+        return in_array(Branch::whereKey($branchId)->value('level'), self::NO_STOCK_REDEEM_LEVELS, true) ? self::NO_STOCK_REDEEM : null;
+    }
+
     /**
      * Finalise a redemption.
      *
@@ -292,7 +323,7 @@ class RedemptionService
     {
         $invoice = DB::transaction(function () use ($data) {
             $branchId = (int) $data['branch_id'];
-            $ctx = $this->lookup($data['qr_code'], $branchId);
+            $ctx = $this->lookup($data['qr_code'], $branchId, ! empty($data['cash_return']));
             /** @var RedeemableQr $qr */
             $qr = $ctx['qr'];
             $plan = $ctx['plan'];
@@ -305,7 +336,7 @@ class RedemptionService
             $cashReturn = ! empty($data['cash_return']);
             abort_if($cashReturn && $modeA, 422, 'This QR is a gold / silver purchase bill — take the return on its bill number.');
 
-            $why = $cashReturn ? null : $this->settlementBlock($qr, $branchId);
+            $why = $cashReturn ? null : ($this->settlementBlock($qr, $branchId) ?? $this->stockRedeemBlock($branchId, $ctx['mode']));
             abort_if($why !== null, 422, (string) $why);
 
             abort_unless($cashReturn || $this->verifyOtp($qr, $data['otp'] ?? null), 422, 'Invalid or missing OTP.');

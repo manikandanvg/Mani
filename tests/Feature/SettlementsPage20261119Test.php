@@ -147,6 +147,16 @@ class SettlementsPage20261119Test extends TestCase
             $this->assertStringContainsString('Home Branch', $e->getMessage());
         }
 
+        // user 2026-12-07: on SALES RETURNS the Reseller that billed the contract may take the QR back
+        // (LJW2413332908 / PRAVEENKUMAR G) — and so may the dealer above and Head Office; no other branch
+        $returns = app(\App\Services\SalesReturnService::class);
+        $key = 'QR:' . $row->qr->id;
+        $this->assertSame($row->qr->id, $svc->lookup($row->qr->qr_code, $reseller->id, true)['qr']->id);
+        foreach ([$reseller, $this->home, $this->hq] as $at) {
+            $this->assertArrayHasKey($key, $returns->pendingQrOptions($contract->member_id, $at->id), $at->name);
+        }
+        $this->assertArrayNotHasKey($key, $returns->pendingQrOptions($contract->member_id, $this->other->id));
+
         // a QR issued to such a branch BEFORE the rule goes to the dealer above it
         $row->qr->update(['only_branch_id' => $reseller->id]);
         $this->assertSame($row->qr->id, $svc->lookup($row->qr->qr_code, $this->home->id)['qr']->id);
@@ -216,10 +226,21 @@ class SettlementsPage20261119Test extends TestCase
                 'lines' => [['catalog_product_id' => $cp->id, 'unit_weight' => 1, 'quantity' => 6]]]);
         };
 
-        // a settlement QR, redeemed and restocked
+        // user 2026-12-07: a settlement QR is no longer redeemed on Redeem QR (it goes to Sales Returns) …
         $contract = $this->contract($this->qrPlan(), 'SETRST1', '9000000061', now()->subDay()->toDateString());
         $row = app(\App\Services\ContractSettlementService::class)->generateQr($contract, null, null, null, stage: 'final');
-        $settlementOrder = $orders->createFromRedemption($redeem($row->qr), null);
+        try {
+            $redeem($row->qr);
+            $this->fail('A settlement QR must not be redeemed on Redeem QR.');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('use Sales Returns', $e->getMessage());
+        }
+        // … a restock order raised for one BEFORE that rule keeps its own type on the list
+        $old = $this->contract([], 'OLDSET1', '9000000063', now()->addYear()->toDateString());
+        $oldQr = RedeemableQr::create(['bond_id' => $old->bond_id, 'member_id' => $old->member_id, 'branch_id' => $this->home->id,
+            'invoice_no' => 'INV-OLDSET1', 'qr_code' => 'OLDSETQR', 'qr_mode' => 'cash', 'cash_worth' => 36000, 'status' => 'pending']);
+        $settlementOrder = $orders->createFromRedemption($redeem($oldQr), null);
+        $oldQr->update(['kind' => 'settlement']);
 
         // an ordinary QR, redeemed and restocked
         $plain = $this->contract([], 'PLAINR1', '9000000062', now()->addYear()->toDateString());

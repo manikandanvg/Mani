@@ -340,7 +340,7 @@ class SalesReturnService
         foreach (\App\Models\RedeemableQr::where('member_id', $memberId)->where('status', 'pending')->where('cash_worth', '>', 0)
             ->orderByDesc('id')->limit(200)->get() as $qr) {
             try {
-                if ($redeem->lookup($qr->qr_code, $branchId)['mode'] !== 'B') {
+                if ($redeem->lookup($qr->qr_code, $branchId, true)['mode'] !== 'B') {
                     continue;
                 }
             } catch (\Symfony\Component\HttpKernel\Exception\HttpException) {
@@ -640,7 +640,7 @@ class SalesReturnService
         $quote = $this->quoteQr($qr->id, $branchId, $lines);
         abort_unless($quote['ok'], 422, (string) $quote['message']);
         // everything else is checked before the code is spent — a code is good for one return
-        app(\App\Services\Redeem\RedemptionService::class)->lookup($qr->qr_code, $branchId);
+        app(\App\Services\Redeem\RedemptionService::class)->lookup($qr->qr_code, $branchId, true);
         $this->checkCodeFor($branchId, $memberId, self::qrSubject($qr->id, $lines), (string) ($data['otp_code'] ?? ''));
 
         $actor = $userId ? \App\Models\User::find($userId) : null;

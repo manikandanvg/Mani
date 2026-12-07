@@ -352,6 +352,82 @@ class Board20261205Test extends TestCase
         }
     }
 
+    /**
+     * Lord's board, relayed by the user 2026-12-07: a Dealer, a Reseller and an Area Distributor handle
+     * the settlement QR of a contract THEY billed on Sales Returns — the 2026-11-25 "takes no part in a
+     * settlement" switch no longer shuts that page. Head Office still approves; Redeem QR stays shut.
+     */
+    public function test_a_reseller_and_an_area_distributor_take_back_the_settlement_qr_they_billed(): void
+    {
+        foreach ([5, 6, 8] as $hid) {      // Settlement access OFF for Reseller, Sub Dealer, Area Distributor
+            Plan::create(['code' => 'DS' . $hid, 'name' => ['en' => 'Dealership ' . $hid], 'plan_type' => 2, 'type' => 'digital', 'hid' => $hid,
+                'min_value' => 0, 'allocation_bv' => 100, 'is_active' => true, 'settlement_enabled' => false]);
+        }
+        $svc = app(SalesReturnService::class);
+        $dealer = $this->dealerLogin('LJT99');
+        $elsewhere = Branch::create(['name' => 'Elsewhere', 'country' => 'IN', 'level' => 'reseller', 'is_active' => true]);
+
+        foreach (['reseller' => 'QRLVL1', 'area_dealer' => 'QRLVL2', 'taluk' => 'QRLVL3'] as $level => $code) {
+            $this->branch->update(['level' => $level]);
+            $this->assertSame($level !== 'taluk', in_array($level, Branch::noSettlementLevels(), true));
+            // issued from the Settlements page: locked to Head Office, because the billing branch does not settle
+            $qr = $this->qr($code, 11000, ['kind' => 'settlement', 'only_branch_id' => $level === 'taluk' ? $this->branch->id : $this->hq->id]);
+            $key = 'QR:' . $qr->id;
+
+            $this->assertArrayHasKey($key, $svc->pendingQrOptions($this->member->id, $this->branch->id), $level);
+            $this->assertArrayHasKey($key, $svc->pendingQrOptions($this->member->id, $this->hq->id), $level);
+            $this->assertArrayNotHasKey($key, $svc->pendingQrOptions($this->member->id, $elsewhere->id), $level);   // not a branch that did not bill it
+
+            $this->plantQrCode($qr, 1);
+            $return = $svc->createFromQr(['branch_id' => $this->branch->id, 'member_id' => $this->member->id, 'qr_id' => $qr->id,
+                'otp_code' => '123456', 'created_by' => $dealer->id]);
+            $this->assertSame(SalesReturn::STATUS_QR_APPROVAL, $return->status, $level);
+            $this->assertSame('pending', $qr->fresh()->status);
+
+            $before = (float) (\App\Models\MemberWallet::find($this->member->id)->cash_balance ?? 0);
+            $svc->approveQr($return, $this->admin->id);
+            $this->assertSame('redeemed', $qr->fresh()->status, $level);
+            $this->assertEquals(9155.0, (float) \App\Models\MemberWallet::find($this->member->id)->cash_balance - $before, $level);
+
+            // Redeem QR stays shut for it at that branch
+            try {
+                app(RedemptionService::class)->lookup($this->qr($code . 'X', 11000, ['kind' => 'settlement', 'only_branch_id' => $this->hq->id])->qr_code, $elsewhere->id);
+                $this->fail('another branch reached a settlement QR');
+            } catch (HttpException) {
+            }
+        }
+    }
+
+    /** User 2026-12-07: an Area Distributor cannot raise a restock order, so it redeems no invoice QR for stock. */
+    public function test_an_area_distributor_does_not_redeem_an_invoice_qr_for_stock(): void
+    {
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 10]);
+        $qr = $this->qr('QRAREA1', 11845);
+        $this->branch->update(['level' => 'area_dealer']);
+
+        \Livewire\Livewire::test(\App\Filament\Pages\RedeemQr::class)
+            ->set('data.qr_code', 'QRAREA1')->set('data.branch_id', $this->branch->id)
+            ->call('fetch')
+            ->assertSet('ctx', null)
+            ->assertNotified('Cannot redeem this QR here');
+        try {
+            $this->redeem($qr, 1);
+            $this->fail('an Area Distributor redeemed a QR for stock');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('Area Distributor branch does not redeem', $e->getMessage());
+        }
+        $this->assertSame('pending', $qr->fresh()->status);
+        $this->assertEquals(10.0, (float) Stock::where('branch_id', $this->branch->id)->where('catalog_product_id', $this->coin->id)->value('quantity'));
+
+        // user 2026-12-07: "G10 allow, no restriction" — a gold / silver purchase bill (Mode A) is not held back
+        $this->assertNull(app(RedemptionService::class)->stockRedeemBlock($this->branch->id, 'A'));
+        $this->assertNotNull(app(RedemptionService::class)->stockRedeemBlock($this->branch->id, 'B'));
+
+        // the same QR at a dealer branch (and every other level) is redeemed as always
+        $this->branch->update(['level' => 'reseller']);
+        $this->assertSame('redeemed', tap($this->redeem($qr, 1), fn () => null)->qr->fresh()->status);
+    }
+
     public function test_a_dealer_taking_back_another_distributors_qr_pays_that_distributor_and_a_rejection_moves_nothing(): void
     {
         $svc = app(SalesReturnService::class);

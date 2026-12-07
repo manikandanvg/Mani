@@ -244,7 +244,9 @@ class RedeemQr extends Page implements HasForms
 
         try {
             $svc = app(RedemptionService::class);
-            $lookup = $svc->lookup($code, $branchId);
+            // a settlement QR only passes through here on its way to Sales Returns, so it is checked
+            // by the Sales Returns rule (its billed branch may take it back too)
+            $lookup = $svc->lookup($code, $branchId, RedeemableQr::where('qr_code', $code)->value('kind') === 'settlement');
         } catch (\Throwable $e) {
             Notification::make()->danger()->title('Cannot redeem this QR')->body($e->getMessage())->send();
 
@@ -256,6 +258,13 @@ class RedeemQr extends Page implements HasForms
             Notification::make()->warning()->title('Settlement QR — taken on Sales Returns')
                 ->body('This QR was issued from the Settlements page. It is opened on Sales Returns for you.')->send();
             $this->redirect(\App\Filament\Resources\SalesReturnResource::getUrl('create', ['qr' => $lookup['qr']->id, 'branch' => $branchId]));
+
+            return;
+        }
+
+        // user 2026-12-07: an Area Distributor cannot raise a restock order, so it redeems no QR for stock
+        if (($why = $svc->stockRedeemBlock($branchId, $lookup['mode'])) !== null) {
+            Notification::make()->danger()->persistent()->title('Cannot redeem this QR here')->body($why)->send();
 
             return;
         }
