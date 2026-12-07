@@ -143,19 +143,19 @@ class Board20261205Test extends TestCase
             'customer_member_id' => $this->member->id, 'customer_name' => 'Buyer', 'branch_id' => $this->branch->id, 'grand_total' => $amount,
             'status' => 'paid', 'created_at' => now(), 'updated_at' => now()]);
 
-        $bill('INV-T-1', 15000);   // 15,000 of the 30,000 needed
+        $bill('INV-T-1', 15000);   // 15,000 of the 60,000 needed
         BranchOrderService::forgetRestockHolds();
         $hold = BranchOrderService::restockHold($this->branch->id);
-        $this->assertEquals(30000.0, $hold['need']);     // 20 % of 1,50,000 (board 2026-12-06, was 30 %)
+        $this->assertEquals(60000.0, $hold['need']);     // 40 % of 1,50,000 (board 2026-12-07; 30 % then 20 % before)
         $this->assertEquals(15000.0, $hold['billed']);
         try {
             app(BranchOrderService::class)->createFromRedemption($invoice, $this->admin->id);
-            $this->fail('restock raised below 20 %');
+            $this->fail('restock raised below 40 %');
         } catch (HttpException $e) {
             $this->assertStringContainsString('Restock opens once this branch has billed', $e->getMessage());
         }
 
-        $bill('INV-T-2', 30000);   // 45,000 billed — over the 30,000
+        $bill('INV-T-2', 45000);   // 60,000 billed — the 40 % is reached
         BranchOrderService::forgetRestockHolds();
         $this->assertNull(BranchOrderService::restockHold($this->branch->id));
         $order = app(BranchOrderService::class)->createFromRedemption($invoice, $this->admin->id);
@@ -377,13 +377,20 @@ class Board20261205Test extends TestCase
         CatalogProduct::create(['code' => 'S10', 'name' => ['en' => '10 g Silver'], 'material' => 'silver', 'default_weight' => 10,
             'making_charge_pct' => 10, 'wastage_charge_pct' => 5, 'gst_pct' => 3, 'is_active' => true]);
 
-        // 1 g = 11,845 and 100 mg = 1,184.50: worth 30,000 → 2 × 1 g (23,690) + 6 × 100 mg (7,107) = 30,797
+        $half = CatalogProduct::create(['code' => 'G500', 'name' => ['en' => '500 mg Gold'], 'material' => 'gold', 'default_weight' => 0.5,
+            'gm_margin' => 50, 'making_charge_pct' => 10, 'wastage_charge_pct' => 5, 'hallmark_charge' => 0, 'gst_pct' => 3, 'is_active' => true]);
+        CatalogProduct::create(['code' => 'G50', 'name' => ['en' => '50 g Gold'], 'material' => 'gold', 'default_weight' => 50,
+            'gm_margin' => 50, 'making_charge_pct' => 10, 'wastage_charge_pct' => 5, 'hallmark_charge' => 0, 'gst_pct' => 3, 'is_active' => true]);
+
+        // board 2026-12-07: gold from the 500 mg coin to the 8 g coin only — never the 100 mg (or 300 mg) coin,
+        // never a bar. 1 g = 11,845 and 500 mg = 5,922.50: worth 30,000 → 2 × 1 g (23,690) + 2 × 500 mg (11,845)
         $qr = $this->qr('QRA1', 30000);
         $cart = $svc->autoCart($qr->id, $this->branch->id);
-        $this->assertEquals([$this->coin->id => 2, $mg->id => 6], collect($cart)->pluck('quantity', 'catalog_product_id')->all());
+        $this->assertEquals([$this->coin->id => 2, $half->id => 2], collect($cart)->pluck('quantity', 'catalog_product_id')->all());
+        $this->assertNotContains($mg->id, collect($cart)->pluck('catalog_product_id')->all());
         $quote = $svc->quoteQr($qr->id, $this->branch->id, $cart);
         $this->assertTrue($quote['ok']);
-        $this->assertLessThan(1184.5, $quote['excess']);   // never a whole small coin over
+        $this->assertLessThan(5922.5, $quote['excess']);   // never a whole 500 mg coin over
 
         // an exact worth takes no extra coin
         $this->assertEquals([$this->coin->id => 1], collect($svc->autoCart($this->qr('QRA2', 11845)->id, $this->branch->id))->pluck('quantity', 'catalog_product_id')->all());
@@ -427,6 +434,23 @@ class Board20261205Test extends TestCase
 
         $rate = app(RedemptionService::class)->rateForCashReturn($qr->fresh(), 'IN');
         $this->assertEquals(8000.0, (float) $rate->gold);
+
+        // board 2026-12-07: not the day the settlement was generated — the day the CONTRACT ENDED
+        LiveRate::create(['country' => 'IN', 'gold' => 7000, 'silver' => 80, 'diamond' => 0, 'source' => 'manual', 'effective_at' => '2026-10-01 10:00:00']);
+        $contract = \App\Models\MemberContract::forceCreate(['contract_no' => 'C-1', 'bond_id' => $qr->bond_id, 'member_id' => $this->member->id,
+            'plan_id' => $qr->bond->plan_id, 'branch_id' => $this->branch->id, 'invoice_no' => 'INV-QRS3', 'amount' => 9000,
+            'start_date' => '2025-10-05', 'end_date' => '2026-10-05', 'status' => 'closed', 'source' => 'system']);
+        $this->assertSame('2026-10-05', app(RedemptionService::class)->cashReturnDay($qr->fresh())->toDateString());
+        $this->assertEquals(7000.0, (float) app(RedemptionService::class)->rateForCashReturn($qr->fresh(), 'IN')->gold);
+        // a contract settled BEFORE its end date: no price of a day still to come — the day the QR was issued
+        $contract->update(['end_date' => '2027-01-01']);
+        $this->assertSame('2026-10-12', app(RedemptionService::class)->cashReturnDay($qr->fresh())->toDateString());
+        // with no price history, the price the QRs of that day were frozen at is used
+        $contract->update(['end_date' => '2026-09-20']);
+        LiveRate::where('effective_at', '<', '2026-10-10')->delete();
+        DB::table('live_rate_history')->delete();
+        $this->qr('QRS4', 5000, ['qr_mode' => 'gold', 'frozen_rate' => 6500, 'priced_on' => '2026-09-19']);
+        $this->assertEquals(6500.0, (float) app(RedemptionService::class)->rateForCashReturn($qr->fresh(), 'IN')->gold);
         $this->assertEquals(10000.0, (float) app(RedemptionService::class)->rateFor($qr->fresh(), 'IN')->gold);   // Redeem QR itself is unchanged
     }
 
@@ -535,7 +559,7 @@ class Board20261205Test extends TestCase
         $plant(20000);
         $refused(20000, ['member_id' => $this->member->id], 'this bill needs');     // wallet too small — no part payment
         $plant(10000);
-        $refused(1000, ['name' => 'New one', 'phone' => '9000000999', 'pan' => 'ABCDE1234F'], 'existing distributor only');
+        $refused(1000, ['name' => 'New one', 'phone' => '9000000999', 'pan' => 'ABCDE1234F'], 'Enter the ID of the distributor whose cash wallet pays');
         $this->assertEquals(15000.0, $wallet());
         $this->assertSame(0, \App\Models\SalesInvoice::count());
 
@@ -571,6 +595,45 @@ class Board20261205Test extends TestCase
         app(\App\Services\SalesCancelService::class)->cancel($second->fresh(), $this->admin->id, 'test');
         $this->assertEquals(15000.0, $wallet());
         $this->assertEquals(0.0, $this->cashStock());
+
+        // Board 2026-12-07: a distributor spends the wallet on SOMEBODY ELSE's bill — with their own code
+        $other = Member::forceCreate(['member_code' => 'LJT02', 'name' => 'Other', 'phone' => '9000000002', 'branch_id' => $this->branch->id,
+            'joined_on' => '2026-01-01', 'placement' => 'level', 'status' => 'active', 'rank_id' => $this->member->rank_id]);
+        $for = fn (array $extra) => app(\App\Services\SalesService::class)->generateInvoice($extra + ['branch_id' => $this->branch->id, 'plan_id' => $plan->id,
+            'customer' => ['member_id' => $other->id], 'payment_type' => 'wallet', 'wallet_code' => '654321',
+            'cart' => [['catalog_product_id' => $this->cash->id, 'material' => 'cash', 'weight' => 4000, 'rate' => 1, 'net_total' => 4000, 'grand_total' => 4000]]]);
+        $plant(4000);   // the code is the wallet HOLDER's
+        try {
+            $for(['wallet_member_code' => 'NOBODY']);
+            $this->fail('billed on an unknown wallet');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('No distributor has the ID', $e->getMessage());
+        }
+        try {
+            $for([]);   // no ID typed: the customer's own wallet — it is empty and has no code
+            $this->fail('billed on the customer\'s empty wallet');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('send the code first', $e->getMessage());
+        }
+        $paid = $for(['wallet_member_code' => 'ljt01'])->fresh();
+        $this->assertSame($other->id, (int) $paid->customer_member_id);
+        $this->assertSame($this->member->id, (int) $paid->wallet_member_id);
+        $this->assertEquals(11000.0, $wallet());
+        $this->assertNull(\App\Models\MemberWallet::find($other->id));
+        // a wallet too small is refused
+        $plant(50000);
+        try {
+            app(\App\Services\SalesService::class)->generateInvoice(['branch_id' => $this->branch->id, 'plan_id' => $plan->id, 'customer' => ['member_id' => $other->id],
+                'payment_type' => 'wallet', 'wallet_code' => '654321', 'wallet_member_code' => 'LJT01',
+                'cart' => [['catalog_product_id' => $this->cash->id, 'material' => 'cash', 'weight' => 50000, 'rate' => 1, 'net_total' => 50000, 'grand_total' => 50000]]]);
+            $this->fail('billed over the wallet');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('this bill needs', $e->getMessage());
+        }
+        // cancelled: the money goes back to the wallet that paid, not to the customer
+        app(\App\Services\SalesCancelService::class)->cancel($paid, $this->admin->id, 'test');
+        $this->assertEquals(15000.0, $wallet());
+        $this->assertNull(\App\Models\MemberWallet::find($other->id));
     }
 
     /** Board 2026-12-06: several items of one bill returned at once, each with its PCR amount, on one code. */

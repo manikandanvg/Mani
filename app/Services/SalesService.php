@@ -45,15 +45,33 @@ class SalesService
     public const PAY_WALLET = 'wallet';
 
     /**
-     * Pay a bill from the distributor's CASH WALLET (user 2026-12-06) — e.g. the money a sales
-     * return put there, used for a dealer top-up. The WHOLE bill comes out of the wallet (no part
-     * payment); an existing distributor only. The counter collected no cash, so the bill amount is
-     * NOT taken from the dealer's cash stock (see below). Returns what
-     * left the wallet, in INR base.
+     * Whose cash wallet pays a "Distributor's cash wallet" bill: the distributor ID typed on the
+     * bill (wallet_member_code / wallet_member_id) — it may be the customer or anybody else. With
+     * no ID given an existing customer pays from their own wallet.
      */
-    protected function payFromWallet(Member $member, bool $isNew, float $grandTotal, float $fx, int $branchId, ?\App\Models\Branch $branch, ?string $code = null, float $metalGrand = 0.0): float
+    public function walletPayer(array $data, ?Member $customer = null, bool $isNew = false): Member
     {
-        abort_if($isNew, 422, 'Cash wallet can pay the bill of an existing distributor only.');
+        $payer = match (true) {
+            ! empty($data['wallet_member_id']) => Member::find((int) $data['wallet_member_id']),
+            filled($data['wallet_member_code'] ?? null) => $this->memberByCode((string) $data['wallet_member_code']),
+            default => $isNew ? null : $customer,
+        };
+        abort_unless($payer, 422, filled($data['wallet_member_code'] ?? null)
+            ? 'No distributor has the ID ' . strtoupper(trim((string) $data['wallet_member_code'])) . ' — check the ID of the cash wallet holder.'
+            : 'Enter the ID of the distributor whose cash wallet pays this bill.');
+
+        return $payer;
+    }
+
+    /**
+     * Pay a bill from a distributor's CASH WALLET (user 2026-12-06; board 2026-12-07: the wallet
+     * of ANY distributor — a distributor keeps the earnings in the wallet and may spend them on
+     * other people's bills). The WHOLE bill comes out of the wallet (no part payment), and only
+     * with the code sent to the wallet holder. The amount is NOT taken from the dealer's cash
+     * stock (see below). Returns what left the wallet, in INR base.
+     */
+    protected function payFromWallet(Member $member, ?Member $customer, float $grandTotal, float $fx, int $branchId, ?\App\Models\Branch $branch, ?string $code = null, float $metalGrand = 0.0): float
+    {
         $due = round($grandTotal * $fx, 2);
         // The wallet is the DISTRIBUTOR's money: nothing leaves it on the biller's word alone.
         $this->checkWalletCode($branchId, (int) $member->id, $due, (string) $code);
@@ -65,7 +83,8 @@ class SalesService
         $wallet->decrement('cash_balance', $due);
         DB::afterCommit(fn () => \App\Services\Push\Notifier::to($member, 'wallet',
             'Bill paid from your cash wallet — ₹' . \App\Support\Money::group($due),
-            '₹' . \App\Support\Money::group($due) . ' left your cash wallet for a bill at ' . ($branch?->name ?? 'the branch')
+            '₹' . \App\Support\Money::group($due) . ' left your cash wallet for a bill'
+                . ($customer && $customer->id !== $member->id ? ' of ' . $customer->name . ' (' . $customer->member_code . ')' : '') . ' at ' . ($branch?->name ?? 'the branch')
                 . '. Balance ₹' . \App\Support\Money::group($held - $due) . '.',
             route: '/wallet'));
         // The dealer's cash stock is not touched (user 2026-12-06), so the cash part of the bill owes the
@@ -106,10 +125,10 @@ class SalesService
      * for a bill — to their app inbox, like the sales return code. Without it a biller could pay
      * any bill out of any distributor's wallet.
      */
-    public function sendWalletCode(int $branchId, int $memberId, float $amountBase): void
+    public function sendWalletCode(int $branchId, int $memberId, float $amountBase, ?string $billFor = null): void
     {
         $member = Member::find($memberId);
-        abort_unless($member, 422, 'Pick the existing distributor first.');
+        abort_unless($member, 422, 'Enter the ID of the distributor whose cash wallet pays this bill.');
         $amountBase = round($amountBase, 2);
         abort_if($amountBase <= 0, 422, 'Add the items to the cart first — the code is for the bill amount.');
         $held = (float) (\App\Models\MemberWallet::where('member_id', $memberId)->value('cash_balance') ?? 0);
@@ -123,7 +142,7 @@ class SalesService
 
         \App\Services\Push\Notifier::to($member, 'system', 'Cash wallet payment code',
             (\App\Models\Branch::find($branchId)?->name ?? 'A branch') . ' is billing ₹' . \App\Support\Money::group($amountBase)
-                . ' to be paid from YOUR cash wallet. Give the code ' . $code . ' at the counter only if you agree. Valid for '
+                . (filled($billFor) ? ' for ' . $billFor : '') . ' to be paid from YOUR cash wallet. Give the code ' . $code . ' at the counter only if you agree. Valid for '
                 . self::WALLET_CODE_TTL_MINUTES . ' minutes.',
             route: '/inbox', data: ['sensitive' => true]);
     }
@@ -242,8 +261,11 @@ class SalesService
             // included — which legacy kept on the bond as epinvalue. Same INR base here.
             $grandBase = round($grandTotal * $fx, 2);
 
-            $walletPaid = $viaWallet
-                ? $this->payFromWallet($member, $isNew, $grandTotal, $fx, (int) $branchId, $branch, $data['wallet_code'] ?? null, $this->metalGrand($cart))
+            // Board 2026-12-07: the wallet that pays may be ANOTHER distributor's — they spend their
+            // earnings on somebody else's bill, with their own code.
+            $walletPayer = $viaWallet ? $this->walletPayer($data, $member, $isNew) : null;
+            $walletPaid = $walletPayer
+                ? $this->payFromWallet($walletPayer, $member, $grandTotal, $fx, (int) $branchId, $branch, $data['wallet_code'] ?? null, $this->metalGrand($cart))
                 : null;
 
             // --- invoice (amounts stored in the branch currency, stamped with code + rate) ---
@@ -267,6 +289,7 @@ class SalesService
                 'fx_rate' => $fx,
                 'payment_type' => $data['payment_type'] ?? 'cash',
                 'wallet_paid' => $walletPaid,
+                'wallet_member_id' => $walletPayer?->id,
                 'payment_reference' => $data['payment_reference'] ?? null,
                 'gold_rate' => $data['gold_rate'] ?? 0,
                 'silver_rate' => $data['silver_rate'] ?? 0,

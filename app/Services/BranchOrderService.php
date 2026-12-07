@@ -135,7 +135,7 @@ class BranchOrderService
     }
 
     /** Board 2026-12-05: share of its order limit a branch must have BILLED before it may restock a redemption. */
-    public const RESTOCK_MIN_BILLED_PCT = 20;   // board 2026-12-06: 20 %, was 30 %
+    public const RESTOCK_MIN_BILLED_PCT = 40;   // board 2026-12-07: 40 % (30 % on 05-12, 20 % on 06-12)
 
     public const RESTOCK_RULE_FROM = '2026-12-05';
 

@@ -644,21 +644,41 @@ class RedemptionService
     public const EXCESS_REF = 'redemption_excess';
 
     /**
-     * The price a pending QR is taken back at on Sales Returns (board 2026-12-05): a bill QR at
-     * the price of the day it was billed — rateFor() — and a SETTLEMENT QR at the price of the day
-     * its settlement was closed (the day the QR was issued). A settlement QR that carries its own
-     * frozen price keeps it; when no price of that day is on record the billed-date price stands.
+     * The day a SETTLEMENT QR is priced at when it is taken back on Sales Returns (board
+     * 2026-12-07): the day its CONTRACT ENDED (the contract's end date) — not the day the
+     * settlement was generated. A contract settled before its end date has no price of a day
+     * still to come, so the day the QR was issued stands. Null for any other QR.
+     */
+    public function cashReturnDay(?RedeemableQr $qr): ?\Illuminate\Support\Carbon
+    {
+        if (! $qr || $qr->kind !== 'settlement') {
+            return null;
+        }
+        $issued = $qr->priced_on ? \Illuminate\Support\Carbon::parse($qr->priced_on) : $qr->created_at?->copy();
+        $end = $qr->bond_id ? \Illuminate\Support\Facades\DB::table('member_contracts')->where('bond_id', $qr->bond_id)->orderByDesc('id')->value('end_date') : null;
+        $end = $end ? \Illuminate\Support\Carbon::parse($end) : null;
+        if ($end && $issued && $end->gt($issued)) {
+            $end = null;
+        }
+
+        return ($end ?: $issued)?->startOfDay();
+    }
+
+    /**
+     * The price a pending QR is taken back at on Sales Returns: a bill QR at the price of the day
+     * it was billed — rateFor() — and a SETTLEMENT QR at the price of the day its contract ended
+     * (cashReturnDay). When no price of that day is on record the QR's own price stands.
      */
     public function rateForCashReturn(?RedeemableQr $qr, string $country = 'IN'): LiveRate
     {
         $rate = $this->rateFor($qr, $country);
-        if (! $qr || $qr->kind !== 'settlement' || (float) $qr->frozen_rate > 0 || ! $qr->created_at) {
+        $on = $this->cashReturnDay($qr);
+        if (! $on) {
             return $rate;
         }
-        $day = LiveRate::where('country', $country)
-            ->where('effective_at', '<=', $qr->created_at->copy()->endOfDay())
-            ->latest('effective_at')->first();
-        if (! $day) {
+        $prices = LiveRate::pricesOn($on, $country);
+        $day = (object) $prices;
+        if (! $prices['gold'] && ! $prices['silver']) {
             return $rate;
         }
         $r = $rate->replicate();

@@ -123,13 +123,22 @@ class Sales extends Page implements HasForms
                             ->helperText(fn (Get $get) => self::codeHint($get('referrer_code'))),
                         Hidden::make('upline_code'),
                         Select::make('payment_type')->label('Pay Mode')
-                            // user 2026-12-06: "Cash wallet" — an existing distributor pays the whole bill from their cash wallet
-                            ->options(fn (Get $get) => ['cash' => 'Cash', 'cheque' => 'Cheque', 'upi' => 'UPI', 'fx' => 'FX']
-                                + ($get('mode') === 'existing' ? [\App\Services\SalesService::PAY_WALLET => 'Cash wallet'] : []))
+                            // Board 2026-12-07: "Distributor's cash wallet" — ANY distributor may pay a bill (their own
+                            // or somebody else's, new customer too) from their cash wallet, with their own code.
+                            ->options(['cash' => 'Cash', 'cheque' => 'Cheque', 'upi' => 'UPI', 'fx' => 'FX',
+                                \App\Services\SalesService::PAY_WALLET => "Distributor's cash wallet"])
                             ->default('cash')->required()->live()
-                            ->helperText(fn (Get $get) => $get('payment_type') === \App\Services\SalesService::PAY_WALLET && $get('customer.member_id')
-                                ? 'Cash wallet: ₹' . \App\Support\Money::group((float) (\App\Models\MemberWallet::where('member_id', $get('customer.member_id'))->value('cash_balance') ?? 0))
-                                : null),
+                            ->afterStateUpdated(function ($state, Set $set, Get $get) {
+                                // an existing customer most often pays from their own wallet — the ID can be changed
+                                if ($state === \App\Services\SalesService::PAY_WALLET && blank($get('wallet_member_code')) && $get('customer.member_id')) {
+                                    $set('wallet_member_code', Member::whereKey($get('customer.member_id'))->value('member_code'));
+                                }
+                            }),
+                        TextInput::make('wallet_member_code')->label('Distributor ID (cash wallet holder)')
+                            ->visible(fn (Get $get) => $get('payment_type') === \App\Services\SalesService::PAY_WALLET)
+                            ->required()->live(onBlur: true)->maxLength(30)
+                            ->afterStateUpdated(fn ($state, Set $set) => $set('wallet_member_code', filled($state) ? strtoupper(trim((string) $state)) : null))
+                            ->helperText(fn (Get $get) => self::walletHint($get('wallet_member_code'), $get('cart') ?? [], $get('branch_id'))),
                         // The wallet is the distributor's money: the bill needs the code sent to their app inbox.
                         TextInput::make('wallet_code')->label("Distributor's code (cash wallet)")
                             ->visible(fn (Get $get) => $get('payment_type') === \App\Services\SalesService::PAY_WALLET)
@@ -139,14 +148,19 @@ class Sales extends Page implements HasForms
                                 ->action(function (Get $get) {
                                     $branch = Branch::find($get('branch_id'));
                                     try {
-                                        app(\App\Services\SalesService::class)->sendWalletCode((int) $get('branch_id'), (int) $get('customer.member_id'),
-                                            round(self::totals($get('cart') ?? [])['grand'] * ($branch?->fxRateToBase() ?? 1.0), 2));
+                                        $sales = app(\App\Services\SalesService::class);
+                                        $payer = $sales->walletPayer(['wallet_member_code' => $get('wallet_member_code')], null, true);
+                                        $customer = $get('mode') === 'existing' ? Member::find($get('customer.member_id')) : null;
+                                        $for = $customer ? ($customer->id === $payer->id ? null : $customer->name . ' (' . $customer->member_code . ')')
+                                            : (filled($get('customer.name')) ? (string) $get('customer.name') : null);
+                                        $sales->sendWalletCode((int) $get('branch_id'), (int) $payer->id,
+                                            round(self::totals($get('cart') ?? [])['grand'] * ($branch?->fxRateToBase() ?? 1.0), 2), $for);
                                     } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
                                         Notification::make()->danger()->title($e->getMessage())->send();
 
                                         return;
                                     }
-                                    Notification::make()->success()->title('Code sent to the distributor\'s app inbox')->send();
+                                    Notification::make()->success()->title('Code sent to the app inbox of ' . $payer->name . ' (' . $payer->member_code . ')')->send();
                                 })),
                         Textarea::make('payment_reference')->label('Payment Information')->rows(2),
                         // HQ super admin only (user 2026-11-01: the migration day stacked up bills that
@@ -981,6 +995,24 @@ class Sales extends Page implements HasForms
         return new HtmlString($html);
     }
 
+    /** Under the wallet holder's ID: who it is, what the wallet holds, and whether it covers the bill. */
+    protected static function walletHint(?string $code, array $cart, $branchId): ?HtmlString
+    {
+        if (blank($code)) {
+            return null;
+        }
+        $member = Member::where('member_code', strtoupper(trim($code)))->first();
+        if (! $member) {
+            return new HtmlString('<span style="color:#dc2626">No distributor has this ID.</span>');
+        }
+        $held = (float) (\App\Models\MemberWallet::where('member_id', $member->id)->value('cash_balance') ?? 0);
+        $due = round(self::totals($cart)['grand'] * (Branch::find($branchId)?->fxRateToBase() ?? 1.0), 2);
+        $short = $due > 0 && $held + 0.005 < $due;
+
+        return new HtmlString(e($member->name) . ' — cash wallet <b>₹' . \App\Support\Money::group($held) . '</b>'
+            . ($short ? ' <span style="color:#dc2626">— not enough for this bill of ₹' . \App\Support\Money::group($due) . '</span>' : ''));
+    }
+
     protected static function stockOptions($branchId, array $exclude = []): array
     {
         if (! $branchId) {
@@ -1004,7 +1036,7 @@ class Sales extends Page implements HasForms
             return [];
         }
 
-        return [$cash->id => Translatable::pick($cash->name, $default) . " [{$cash->code}] · no cash stock — Cash wallet pay mode only"];
+        return [$cash->id => Translatable::pick($cash->name, $default) . " [{$cash->code}] · no cash stock — Distributor's cash wallet pay mode only"];
     }
 
     protected static function heldStockOptions($branchId, array $exclude, string $default): array

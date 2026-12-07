@@ -148,7 +148,8 @@ class SalesCancelService
             if ($deleteMember && ($why = $this->memberDeleteBlocker($invoice))) {
                 abort(422, 'Member profile cannot be deleted: ' . $why . ' Untick the option to cancel the bill only.');
             }
-            abort_if($deleteMember && (float) $invoice->wallet_paid > 0, 422,
+            abort_if($deleteMember && (float) $invoice->wallet_paid > 0
+                && (int) ($invoice->wallet_member_id ?: $invoice->customer_member_id) === (int) $invoice->customer_member_id, 422,
                 'This bill was paid from the distributor\'s cash wallet — the money returns to that wallet. Untick the option to cancel the bill only.');
             $this->memberLeaves = $deleteMember;
 
@@ -187,7 +188,8 @@ class SalesCancelService
 
             // --- a bill paid from the cash wallet (user 2026-12-06): the money returns to the wallet,
             //     and what the billing branch was credited for it leaves its Digi cash again
-            if ((float) $invoice->wallet_paid > 0 && $invoice->customer_member_id) {
+            // (board 2026-12-07: the wallet that paid may be another distributor's — wallet_member_id)
+            if ((float) $invoice->wallet_paid > 0 && ($walletOf = (int) ($invoice->wallet_member_id ?: $invoice->customer_member_id))) {
                 // the branch was credited only for the gold / silver it handed over (the cash part took
                 // no cash stock and gave no Digi cash — user 2026-12-06)
                 $credited = round(max(0.0, (float) $invoice->grand_total - (float) $invoice->lines->where('material', 'cash')->sum('line_total')), 2);
@@ -197,7 +199,7 @@ class SalesCancelService
                     'This bill was paid from the distributor\'s cash wallet and ₹' . \App\Support\Money::group($credited)
                     . ' was credited to the branch Digi cash for it. The branch now holds only ₹' . \App\Support\Money::group((float) $paidBranch?->digi_cash_balance)
                     . ' — it must be topped up before the bill can be cancelled.');
-                \App\Models\MemberWallet::firstOrCreate(['member_id' => $invoice->customer_member_id])
+                \App\Models\MemberWallet::firstOrCreate(['member_id' => $walletOf])
                     ->increment('cash_balance', (float) $invoice->wallet_paid);
                 if ($paidBranch) {
                     DB::table('branches')->where('id', $invoice->branch_id)->decrement('digi_cash_balance', $credited);

@@ -200,6 +200,11 @@ class BranchResource extends BaseResource
                     ->searchable(),
                 Tables\Columns\TextColumn::make('incharge')
                     ->searchable(),
+                // board 2026-12-07: the distributor ID the branch's staff login is mapped to
+                Tables\Columns\TextColumn::make('map_id')->label('MAP ID')
+                    ->state(fn (Branch $record) => $record->mapId())->placeholder('—')->copyable()
+                    ->searchable(query: fn ($query, string $search) => $query->whereIn('branches.id',
+                        \Illuminate\Support\Facades\DB::table('users')->select('branch_id')->whereNotNull('branch_id')->where('member_code', 'like', "%{$search}%"))),
                 Tables\Columns\TextColumn::make('legacy_brid')
                     ->label('Legacy id')->sortable()->searchable()->placeholder('—')
                     ->toggleable(isToggledHiddenByDefault: true),

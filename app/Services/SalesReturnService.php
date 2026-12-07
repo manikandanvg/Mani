@@ -304,6 +304,11 @@ class SalesReturnService
 
     public const QR_MOVEMENT_REF = 'qr_cash_return';
 
+    /** Gold coins the auto cart of a QR take-back may use (board 2026-12-07): 500 mg … 8 g. */
+    public const QR_GOLD_MIN_G = 0.5;
+
+    public const QR_GOLD_MAX_G = 8.0;
+
     /** The QR id behind a "Branch bill number" value — null when the value is an ordinary bill number. */
     public static function qrIdFromBill($billNo): ?int
     {
@@ -389,6 +394,10 @@ class SalesReturnService
         // one piece of every coin of that metal, at the price the invoice will carry (charges + tax)
         $coins = [];
         foreach (CatalogProduct::whereIn('id', array_keys($this->qrCoinOptions()))->where('material', $metal)->get() as $cp) {
+            // board 2026-12-07: no 100 mg or 300 mg gold coin — gold goes from the 500 mg coin up to the 8 g coin
+            if ($metal === 'gold' && ((float) $cp->default_weight < self::QR_GOLD_MIN_G - 0.0001 || (float) $cp->default_weight > self::QR_GOLD_MAX_G + 0.0001)) {
+                continue;
+            }
             try {
                 $line = $redeem->priceLine($cp, (float) $cp->default_weight, 1, $rate);
             } catch (\Symfony\Component\HttpKernel\Exception\HttpException) {
@@ -474,9 +483,7 @@ class SalesReturnService
         $out['worth'] = round((float) $qr->cash_worth / ($fx ?: 1.0), 2);
         $out['gold_rate'] = (float) ($rate->gold ?? 0);
         $out['silver_rate'] = (float) ($rate->silver ?? 0);
-        $out['date'] = $qr->kind === 'settlement' && (float) $qr->frozen_rate <= 0
-            ? $qr->created_at?->toDateString()
-            : $redeem->billedRates($qr, $rate)['date'];
+        $out['date'] = $redeem->cashReturnDay($qr)?->toDateString() ?? $redeem->billedRates($qr, $rate)['date'];
 
         $taxable = 0.0;
         $gst = 0.0;
@@ -676,8 +683,8 @@ class SalesReturnService
             $toStock = self::qrGoesToCashStock($branchId, $member);
 
             // 2) … cancelled at once; the QR stays USED
-            if ($qr->kind === 'settlement' && (float) $qr->frozen_rate <= 0 && $qr->created_at) {
-                $invoice->forceFill(['frozen_on' => $qr->created_at->toDateString()]);
+            if ($day = app(\App\Services\Redeem\RedemptionService::class)->cashReturnDay($qr)) {
+                $invoice->forceFill(['frozen_on' => $day->toDateString()]);   // the day the contract ended
             }
             $invoice->forceFill([
                 'cancelled_by' => $userId,
