@@ -93,6 +93,50 @@ class SupportBot
         return static::inLanguageOf(static::suggestFor($thread), static::userText($thread));
     }
 
+    // ── Tickets (user 2026-12-07): the same ready replies in the ticket popup ───────────────
+
+    /** Ticket category → the ready reply to offer when the wording itself names no topic. */
+    protected const TICKET_CATEGORY_TOPIC = [
+        'commission' => 'incentive',
+        'billing' => 'documents',
+        'scheme' => 'documents',
+        'cancel' => 'documents',
+        'stock' => 'dealer',
+        'app' => 'app',
+    ];
+
+    /**
+     * The reply the desk is most likely to need for this ticket: from what was written (the
+     * subject and the dealer's own replies), else from the ticket's category — in the
+     * writer's language.
+     */
+    public static function suggestReplyForTicket(\App\Models\SupportTicket $ticket): string
+    {
+        $text = trim($ticket->subject . "\n" . $ticket->replies()
+            ->whereHas('user', fn ($u) => $u->whereHas('roles', fn ($r) => $r->where('name', 'distributor')))
+            ->orderBy('id')->pluck('body')->implode("\n"));
+
+        $fallback = (string) config('support_replies.bot.fallback', 'general');
+        $topic = static::topicOf($text);
+        if ($topic === $fallback) {
+            $topic = self::TICKET_CATEGORY_TOPIC[$ticket->category] ?? $fallback;
+        }
+
+        return static::inLanguageOf($topic, $text);
+    }
+
+    /** The picker for a ticket: the same replies, titled for a ticket. */
+    public static function ticketOptions(): array
+    {
+        return array_map(fn ($title) => str_replace('chat', 'ticket', $title), static::options());
+    }
+
+    /** A fixed reply as editor HTML, worded for a ticket ("in this chat" → "in this ticket"). */
+    public static function ticketHtml(?string $key): string
+    {
+        return str_replace('this chat', 'this ticket', static::html($key));
+    }
+
     public static function enabled(): bool
     {
         return (bool) config('support_replies.bot.auto_reply', false);
@@ -194,10 +238,18 @@ class SupportBot
     public static function factsFor(SupportThread $thread): array
     {
         $member = $thread->owner;
-        if (! $member instanceof \App\Models\Member) {
-            return [];
-        }
-        $money = fn ($v) => '₹' . \App\Support\Money::group((float) $v);
+
+        return $member instanceof \App\Models\Member ? static::factsForMember($member) : [];
+    }
+
+    /**
+     * The same desk-only figures for a known member (the ticket popup uses it too).
+     *
+     * @return array<string, string>
+     */
+    public static function factsForMember(\App\Models\Member $member): array
+    {
+        $money =fn ($v) => '₹' . \App\Support\Money::group((float) $v);
         $w = \Illuminate\Support\Facades\DB::table('member_wallets')->where('member_id', $member->id)->first();
         $wd = \Illuminate\Support\Facades\DB::table('wallet_withdrawals')->where('member_id', $member->id)
             ->selectRaw('status, count(*) n, sum(amount) total, max(created_at) latest')->groupBy('status')->get()->keyBy('status');

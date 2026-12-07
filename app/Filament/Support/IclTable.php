@@ -53,9 +53,23 @@ class IclTable extends Table
         return null;
     }
 
+    /** The one action a row click opens — only where a screen asked for it by name. */
+    protected ?string $rowClickAction = null;
+
+    /**
+     * Opt-in exception to "no row click" (user 2026-12-07, ticket list): the click opens this
+     * table action — a popup, never a page. Every other table stays click-free.
+     */
+    public function rowClickOpens(?string $action): static
+    {
+        $this->rowClickAction = $action;
+
+        return $this;
+    }
+
     public function getRecordAction(Model $record): ?string
     {
-        return null;
+        return $this->rowClickAction;
     }
 
     // ── lazy hook ────────────────────────────────────────────────────────────────────

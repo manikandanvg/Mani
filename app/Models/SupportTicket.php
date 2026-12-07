@@ -112,4 +112,10 @@ class SupportTicket extends Model
     {
         return $this->hasMany(SupportTicketReply::class, 'ticket_id');
     }
+
+    /** The newest reply — the list shows who spoke last, so the desk sees what waits for it. */
+    public function latestReply(): \Illuminate\Database\Eloquent\Relations\HasOne
+    {
+        return $this->hasOne(SupportTicketReply::class, 'ticket_id')->latestOfMany();
+    }
 }

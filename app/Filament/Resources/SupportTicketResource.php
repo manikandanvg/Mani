@@ -183,8 +183,14 @@ class SupportTicketResource extends BaseResource
 
     public static function table(Table $table): Table
     {
+        // User 2026-12-07: a click anywhere on the row opens the ticket popup.
+        if ($table instanceof \App\Filament\Support\IclTable) {
+            $table->rowClickOpens('chat');
+        }
+
         return $table
             ->defaultSort('created_at', 'desc')
+            ->modifyQueryUsing(fn (\Illuminate\Database\Eloquent\Builder $query) => $query->with('latestReply.user.roles'))
             ->columns([
                 Tables\Columns\TextColumn::make('ticket_no')->label('Ticket #')->searchable()->sortable(),
                 Tables\Columns\TextColumn::make('subject')->searchable()->limit(45)->wrap(),
@@ -213,6 +219,15 @@ class SupportTicketResource extends BaseResource
                     ->state(fn (SupportTicket $r) => count($r->attachments ?? []))
                     ->icon('heroicon-m-paper-clip')->alignCenter(),
                 Tables\Columns\TextColumn::make('replies_count')->counts('replies')->label('Replies'),
+                // User 2026-12-07: who spoke last — a dealer's word (or no reply yet) waits for Head Office.
+                Tables\Columns\TextColumn::make('last_reply')->label('Last reply')->badge()
+                    ->state(fn (SupportTicket $r) => match (true) {
+                        $r->latestReply === null => 'No reply',
+                        (bool) $r->latestReply->user?->isDistributor() => 'Dealer',
+                        default => 'HQ',
+                    })
+                    ->color(fn (string $state) => $state === 'HQ' ? 'success' : 'warning')
+                    ->description(fn (SupportTicket $r) => $r->latestReply?->created_at?->format('d M Y H:i')),
                 Tables\Columns\TextColumn::make('created_at')->dateTime('d M Y H:i')->sortable(),
             ])
             ->filters([
@@ -222,21 +237,17 @@ class SupportTicketResource extends BaseResource
                 Tables\Filters\SelectFilter::make('assigned_to')->label('Assigned to')->relationship('assignee', 'name'),
             ])
             ->actions([
-                Tables\Actions\EditAction::make(),
-                Tables\Actions\Action::make('close')
-                    ->icon('heroicon-o-check-circle')->color('success')
-                    ->visible(fn (SupportTicket $r) => $r->status === 'open' && ! auth()->user()?->isDistributor())
-                    ->requiresConfirmation()
-                    ->action(fn (SupportTicket $r) => $r->update([
-                        'status' => 'closed', 'closed_by' => auth()->id(), 'closed_at' => now(),
-                    ])),
-                Tables\Actions\Action::make('reopen')
-                    ->icon('heroicon-o-arrow-path')->color('warning')
-                    ->visible(fn (SupportTicket $r) => $r->status === 'closed' && ! auth()->user()?->isDistributor())
-                    ->requiresConfirmation()
-                    ->action(fn (SupportTicket $r) => $r->update([
-                        'status' => 'open', 'closed_by' => null, 'closed_at' => null,
-                    ])),
+                // User 2026-12-07: the ticket opens in a POPUP like the Support Chat — the whole
+                // conversation in full, rich-text reply, send & close — for Head Office and the dealer.
+                Tables\Actions\Action::make('chat')
+                    ->label('Open')
+                    ->icon('heroicon-o-chat-bubble-left-ellipsis')
+                    ->modalHeading(fn (SupportTicket $record) => $record->ticket_no . ' · ' . str($record->subject)->limit(70))
+                    ->modalWidth('4xl')
+                    ->modalContent(fn (SupportTicket $record) => view('filament.modals.support-ticket', ['record' => $record]))
+                    ->modalSubmitAction(false)
+                    ->modalCancelActionLabel('Close'),
+                // ONE button per row (user 2026-12-07): close / reopen and "Edit details" are in the popup.
             ]);
     }
 

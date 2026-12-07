@@ -41,6 +41,19 @@ class ListSupportTickets extends ListRecords
         ];
     }
 
+    /**
+     * A ticket was closed / reopened INSIDE the popup (SupportTicketPanel): shut the popup — the
+     * ticket has left the tab it was opened from — and draw the list again.
+     */
+    #[\Livewire\Attributes\On('support-ticket-changed')]
+    public function ticketChanged(): void
+    {
+        if (filled($this->mountedTableActions)) {
+            $this->unmountTableAction();
+        }
+        $this->resetPage();
+    }
+
     public function getDefaultActiveTab(): string
     {
         return 'open';
