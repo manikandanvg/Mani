@@ -130,7 +130,11 @@ class SupportTicketResource extends BaseResource
                         ->limit(25)->pluck('name', 'id')
                         ->map(fn ($name, $id) => Member::find($id)?->member_code . ' — ' . $name))
                     ->getOptionLabelUsing(fn ($value) => ($m = Member::find($value)) ? "{$m->member_code} — {$m->name}" : null)
-                    ->searchable()->preload(false),
+                    ->searchable()->preload(false)
+                    // User 2026-12-08: a ticket is always raised FOR a distributor. Tickets from
+                    // before the rule (no distributor) can still have their details edited.
+                    ->required(fn (string $operation, ?SupportTicket $record) => $operation === 'create' || filled($record?->member_id))
+                    ->validationMessages(['required' => 'Choose the distributor this ticket is for.']),
                 Forms\Components\Select::make('branch_id')->relationship('branch', 'name')->native(false)
                     ->getOptionLabelFromRecordUsing(fn (\App\Models\Branch $record) => $record->pickLabel())
                     ->searchable(['name', 'incharge', 'city', 'phone'])
@@ -193,10 +197,11 @@ class SupportTicketResource extends BaseResource
             ->modifyQueryUsing(fn (\Illuminate\Database\Eloquent\Builder $query) => $query->with('latestReply.user.roles'))
             ->columns([
                 Tables\Columns\TextColumn::make('ticket_no')->label('Ticket #')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('subject')->searchable()->limit(45)->wrap(),
-                Tables\Columns\TextColumn::make('member.member_code')->label('Distributor')->searchable()->toggleable()
+                // User 2026-12-08: every column sorts.
+                Tables\Columns\TextColumn::make('subject')->searchable()->sortable()->limit(45)->wrap(),
+                Tables\Columns\TextColumn::make('member.member_code')->label('Distributor')->searchable()->sortable()->toggleable()
                     ->description(fn (SupportTicket $r) => $r->member?->name),
-                Tables\Columns\TextColumn::make('branch.name')->label('Branch')->toggleable()
+                Tables\Columns\TextColumn::make('branch.name')->label('Branch')->sortable()->toggleable()
                     ->visible(fn () => ! static::forDealer())
                     ->description(fn (SupportTicket $r) => trim(($r->branch?->city ?? '') . ' ' . ($r->branch?->phone ?? '')) ?: null),
                 Tables\Columns\TextColumn::make('category')->badge()
@@ -204,21 +209,27 @@ class SupportTicketResource extends BaseResource
                     ->color(fn (?string $state) => match ($state) {
                         SupportTicket::CATEGORY_CANCEL => 'danger', 'settlement' => 'warning', default => 'gray',
                     })
+                    ->sortable()
                     ->toggleable(),
                 Tables\Columns\TextColumn::make('priority')->badge()
+                    // by urgency (low → urgent), not by the alphabet
+                    ->sortable(query: fn (\Illuminate\Database\Eloquent\Builder $query, string $direction) => $query
+                        ->orderByRaw("FIELD(priority, 'low', 'medium', 'high', 'urgent') " . ($direction === 'desc' ? 'desc' : 'asc')))
                     ->color(fn (?string $state) => match ($state) {
                         'urgent' => 'danger',
                         'high' => 'warning',
                         'low' => 'gray',
                         default => 'info',
                     }),
-                Tables\Columns\TextColumn::make('status')->badge()
+                Tables\Columns\TextColumn::make('status')->badge()->sortable()
                     ->color(fn (?string $state) => $state === 'open' ? 'warning' : 'success'),
-                Tables\Columns\TextColumn::make('assignee.name')->label('Assigned')->toggleable(),
+                Tables\Columns\TextColumn::make('assignee.name')->label('Assigned')->sortable()->toggleable(),
                 Tables\Columns\TextColumn::make('attachments')->label('Files')
                     ->state(fn (SupportTicket $r) => count($r->attachments ?? []))
+                    ->sortable(query: fn (\Illuminate\Database\Eloquent\Builder $query, string $direction) => $query
+                        ->orderByRaw('COALESCE(JSON_LENGTH(attachments), 0) ' . ($direction === 'desc' ? 'desc' : 'asc')))
                     ->icon('heroicon-m-paper-clip')->alignCenter(),
-                Tables\Columns\TextColumn::make('replies_count')->counts('replies')->label('Replies'),
+                Tables\Columns\TextColumn::make('replies_count')->counts('replies')->label('Replies')->sortable(),
                 // User 2026-12-07: who spoke last — a dealer's word (or no reply yet) waits for Head Office.
                 Tables\Columns\TextColumn::make('last_reply')->label('Last reply')->badge()
                     ->state(fn (SupportTicket $r) => match (true) {
@@ -227,14 +238,21 @@ class SupportTicketResource extends BaseResource
                         default => 'HQ',
                     })
                     ->color(fn (string $state) => $state === 'HQ' ? 'success' : 'warning')
+                    // by the time of the newest reply; a ticket nobody answered sorts as the oldest
+                    ->sortable(query: fn (\Illuminate\Database\Eloquent\Builder $query, string $direction) => $query
+                        ->orderByRaw('(select max(r.created_at) from support_ticket_replies r where r.ticket_id = support_tickets.id) '
+                            . ($direction === 'desc' ? 'desc' : 'asc')))
                     ->description(fn (SupportTicket $r) => $r->latestReply?->created_at?->format('d M Y H:i')),
                 Tables\Columns\TextColumn::make('created_at')->dateTime('d M Y H:i')->sortable(),
             ])
             ->filters([
                 // Board 2026-11-27: Head Office filters the tickets by what they ask for.
                 Tables\Filters\SelectFilter::make('category')->options(SupportTicket::CATEGORIES)->multiple(),
-                Tables\Filters\SelectFilter::make('priority')->options(SupportTicket::PRIORITIES),
-                Tables\Filters\SelectFilter::make('assigned_to')->label('Assigned to')->relationship('assignee', 'name'),
+                // User 2026-12-08: every filter takes several choices at once.
+                Tables\Filters\SelectFilter::make('priority')->options(SupportTicket::PRIORITIES)->multiple(),
+                Tables\Filters\SelectFilter::make('assigned_to')->label('Assigned to')->relationship('assignee', 'name',
+                        fn ($query) => $query->whereHas('roles', fn ($q) => $q->whereIn('name', ['support', 'admin', 'super_admin'])))
+                    ->multiple()->preload(),
             ])
             ->actions([
                 // User 2026-12-07: the ticket opens in a POPUP like the Support Chat — the whole
