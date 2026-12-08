@@ -27,7 +27,42 @@ class AdvanceBooking extends Model
     /** What a NEW booking may be for (user 2026-12-06: gold and silver removed). */
     public const BOOKABLE = ['cash' => 'Cash stock'];
 
+    /** Board 2026-12-08: the value booked is the scheme's minimum × 1 … this. */
+    public const MAX_MULTIPLE = 10;
+
+    /** Board 2026-12-08: the advance paid with the booking is at least this % of the value booked. */
+    public const ADVANCE_PCT = 10;
+
     protected $guarded = [];
+
+    /**
+     * The values a scheme may be booked at: its minimum × 1 … 10, never above its own ceiling.
+     *
+     * @return array<int, float> multiple => value
+     */
+    public static function valuesFor(?Plan $plan): array
+    {
+        $min = round((float) ($plan?->min_value ?? 0), 2);
+        $max = (float) ($plan?->max_value ?? 0);
+        $out = [];
+        for ($k = 1; $min > 0 && $k <= self::MAX_MULTIPLE; $k++) {
+            $value = round($min * $k, 2);
+            if ($max > 0 && $value > $max + 0.004) {
+                break;
+            }
+            $out[$k] = $value;
+        }
+
+        return $out;
+    }
+
+    /** The least that is paid with a booking of this value. */
+    public static function advanceFor(float $value): float
+    {
+        return round($value * self::ADVANCE_PCT / 100, 2);
+    }
+
+    public function plan() { return $this->belongsTo(Plan::class); }
 
     protected $casts = [
         'target_amount' => 'decimal:2',

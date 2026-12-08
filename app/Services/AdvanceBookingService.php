@@ -40,32 +40,49 @@ class AdvanceBookingService
         abort_if(! $cp, 422, $kind === 'cash' ? 'No cash-stock item is set up in the catalog.' : 'Pick the ' . $kind . ' item being booked.');
         abort_if($kind !== 'cash' && $cp->unitWeight() <= 0, 422, 'The selected item has no per-piece weight — pick a coin / bar.');
 
-        return DB::transaction(function () use ($data, $kind, $target, $cp) {
+        // Board 2026-12-08: booked against a scheme — its minimum × 1 … 10 — with at least 10 %
+        // of that value paid as the advance.
+        $plan = null;
+        if (filled($data['plan_id'] ?? null)) {
+            $plan = \App\Models\Plan::where('is_active', true)->whereKey((int) $data['plan_id'])->first();
+            abort_if(! $plan, 422, 'Pick the scheme being booked.');
+            $allowed = collect(AdvanceBooking::valuesFor($plan))->contains(fn (float $v) => abs($v - $target) < 0.005);
+            abort_unless($allowed, 422, 'The value booked must be the scheme minimum (₹' . Money::group((float) $plan->min_value)
+                . ') × 1 to ' . AdvanceBooking::MAX_MULTIPLE . '.');
+            $advance = AdvanceBooking::advanceFor($target);
+            abort_if(round((float) ($data['amount'] ?? 0), 2) + 0.004 < $advance, 422,
+                'The advance is at least ' . AdvanceBooking::ADVANCE_PCT . ' % of the value booked — ₹' . Money::group($advance) . '.');
+        }
+
+        return DB::transaction(function () use ($data, $kind, $target, $cp, $plan) {
             $booking = AdvanceBooking::create([
                 'booking_no' => 'ADV-' . str_pad((string) ((int) AdvanceBooking::max('id') + 1), 6, '0', STR_PAD_LEFT),
                 'branch_id' => (int) $data['branch_id'],
                 'kind' => $kind,
                 'catalog_product_id' => $cp->id,
+                'plan_id' => $plan?->id,
                 'purpose' => mb_substr(trim((string) $data['purpose']), 0, 255),
                 'target_amount' => $target,
                 'status' => AdvanceBooking::STATUS_OPEN,
                 'requested_by' => $data['requested_by'] ?? auth()->id(),
             ]);
-            $this->topUp($booking, (float) ($data['amount'] ?? 0), $data['urn_no'] ?? null, $data['paid_on'] ?? null, null, $booking->requested_by);
+            $this->topUp($booking, (float) ($data['amount'] ?? 0), $data['urn_no'] ?? null, $data['paid_on'] ?? null, null, $booking->requested_by,
+                $data['attachment'] ?? null);
 
             return $booking->fresh();
         });
     }
 
     /** Add money to an open booking. Every top-up carries its own bank reference, used once. */
-    public function topUp(AdvanceBooking $booking, float $amount, ?string $urn, $paidOn = null, ?string $note = null, ?int $userId = null): AdvanceBookingPayment
+    public function topUp(AdvanceBooking $booking, float $amount, ?string $urn, $paidOn = null, ?string $note = null, ?int $userId = null,
+        ?string $attachment = null): AdvanceBookingPayment
     {
         $amount = round($amount, 2);
         $urn = BranchOrderService::normalizeUrn($urn);
         abort_if($amount <= 0, 422, 'Enter the amount paid.');
         abort_if($urn === null, 422, 'Enter the UTR / URN number of the payment.');
 
-        return DB::transaction(function () use ($booking, $amount, $urn, $paidOn, $note, $userId) {
+        return DB::transaction(function () use ($booking, $amount, $urn, $paidOn, $note, $userId, $attachment) {
             $booking = AdvanceBooking::whereKey($booking->id)->lockForUpdate()->firstOrFail();
             abort_unless($booking->status === AdvanceBooking::STATUS_OPEN, 422, 'This booking is closed.');
             abort_if($amount > $booking->balance() + 0.004, 422, 'Only ₹' . Money::group($booking->balance()) . ' is left to collect on ' . $booking->booking_no . '.');
@@ -78,6 +95,7 @@ class AdvanceBookingService
                 'urn_no' => $urn,
                 'paid_on' => $paidOn ? Carbon::parse($paidOn)->toDateString() : Carbon::today()->toDateString(),
                 'note' => $note ?: null,
+                'attachment' => $attachment ?: null,
                 'created_by' => $userId ?? auth()->id(),
             ]);
             $booking->increment('paid_amount', $amount);

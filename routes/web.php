@@ -121,6 +121,17 @@ Route::get('/admin/stock-return-attachments/{stockReturn}/{index}', function (\A
     return $disk->response($path);
 })->whereNumber('index')->middleware(['web', 'auth'])->name('stock-return.attachment');
 
+// Admin: open the receipt of an advance-booking payment (Head Office, or the branch that booked) - private disk.
+Route::get('/admin/advance-booking-receipts/{payment}', function (\App\Models\AdvanceBookingPayment $payment) {
+    $user = auth()->user();
+    abort_unless($user && ! $user->isSupport(), 403);
+    abort_if($user->isDistributor() && (int) $user->branch_id !== (int) $payment->booking?->branch_id, 403);
+    $disk = \Illuminate\Support\Facades\Storage::disk('local');
+    abort_unless($payment->attachment && $disk->exists($payment->attachment), 404, 'File not found on the server.');
+
+    return $disk->response($payment->attachment);
+})->middleware(['web', 'auth'])->name('advance-booking.receipt');
+
 // Admin: open the bill / receipt of an expense (Head Office only) - private disk.
 Route::get('/admin/expense-attachments/{expense}/{index}', function (\App\Models\Expense $expense, int $index) {
     abort_unless(auth()->check() && ! auth()->user()->isDistributor() && ! auth()->user()->isSupport(), 403);

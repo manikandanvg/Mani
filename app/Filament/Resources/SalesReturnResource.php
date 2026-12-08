@@ -79,8 +79,10 @@ class SalesReturnResource extends BaseResource
         $q = app(SalesReturnService::class)->quoteQr(static::qrId($get), static::formBranchId($get),
             app(SalesReturnService::class)->autoCart(static::qrId($get), static::formBranchId($get)));
         $money = fn (float $v) => '₹' . \App\Support\Money::group($v);
-        $price = '<span class="text-xs text-gray-500">Frozen price'
-            . ($q['date'] ? ' of ' . e(\Illuminate\Support\Carbon::parse($q['date'])->format('d M Y')) : '')
+        // user 2026-12-08: say WHICH price the QR is taken back at — the frozen one of its own day, or today's
+        $price = '<span class="text-xs text-gray-500">' . (($q['frozen'] ?? true)
+            ? 'Frozen price' . ($q['date'] ? ' of ' . e(\Illuminate\Support\Carbon::parse($q['date'])->format('d M Y')) : '')
+            : 'Live price of today (no frozen price on record)')
             . ': Gold ' . $money($q['gold_rate']) . '/g · Silver ' . $money($q['silver_rate']) . '/g</span>';
         if ($q['lines'] === []) {
             return new HtmlString('QR worth <b>' . $money($q['worth']) . '</b><br>' . $price);

@@ -516,7 +516,7 @@ class SalesReturnService
     public function quoteQr(?int $qrId, ?int $branchId, array $rows): array
     {
         $out = ['ok' => false, 'message' => null, 'lines' => [], 'pieces' => 0.0, 'grams' => 0.0, 'metal' => 0.0, 'charges' => 0.0, 'gst' => 0.0,
-            'grand' => 0.0, 'worth' => 0.0, 'excess' => 0.0, 'credit' => 0.0, 'gold_rate' => 0.0, 'silver_rate' => 0.0, 'date' => null];
+            'grand' => 0.0, 'worth' => 0.0, 'excess' => 0.0, 'credit' => 0.0, 'gold_rate' => 0.0, 'silver_rate' => 0.0, 'date' => null, 'frozen' => true];
         $qr = $qrId ? \App\Models\RedeemableQr::find($qrId) : null;
         if (! $qr) {
             return ['message' => 'Pick the QR first.'] + $out;
@@ -532,7 +532,10 @@ class SalesReturnService
         $out['worth'] = round((float) $qr->cash_worth / ($fx ?: 1.0), 2);
         $out['gold_rate'] = (float) ($rate->gold ?? 0);
         $out['silver_rate'] = (float) ($rate->silver ?? 0);
-        $out['date'] = $redeem->cashReturnDay($qr)?->toDateString() ?? $redeem->billedRates($qr, $rate)['date'];
+        $billed = $redeem->billedRates($qr, $rate);
+        $out['date'] = $redeem->cashReturnDay($qr)?->toDateString() ?? $billed['date'];
+        // no price of its own day on record (a QR with no bill) → today's live price is what it gets
+        $out['frozen'] = $billed['gold'] > 0 || $billed['silver'] > 0;
 
         $taxable = 0.0;
         $gst = 0.0;

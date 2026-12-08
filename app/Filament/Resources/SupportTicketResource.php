@@ -214,7 +214,8 @@ class SupportTicketResource extends BaseResource
                 Tables\Columns\TextColumn::make('priority')->badge()
                     // by urgency (low → urgent), not by the alphabet
                     ->sortable(query: fn (\Illuminate\Database\Eloquent\Builder $query, string $direction) => $query
-                        ->orderByRaw("FIELD(priority, 'low', 'medium', 'high', 'urgent') " . ($direction === 'desc' ? 'desc' : 'asc')))
+                        ->orderByRaw("CASE priority WHEN 'low' THEN 1 WHEN 'medium' THEN 2 WHEN 'high' THEN 3 WHEN 'urgent' THEN 4 ELSE 0 END "
+                            . ($direction === 'desc' ? 'desc' : 'asc')))
                     ->color(fn (?string $state) => match ($state) {
                         'urgent' => 'danger',
                         'high' => 'warning',

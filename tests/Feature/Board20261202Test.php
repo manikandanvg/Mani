@@ -254,6 +254,42 @@ class Board20261202Test extends TestCase
         $this->assertEquals(12000.0, (float) $this->branch->fresh()->digi_cash_balance);
     }
 
+    /** Board 2026-12-08: booked against a scheme — minimum × 1 … 10, advance at least 10 %, receipt kept. */
+    public function test_a_booking_follows_its_scheme(): void
+    {
+        $svc = app(AdvanceBookingService::class);
+        $plan = \App\Models\Plan::create(['code' => 'P203', 'name' => ['en' => 'Taluka Dealership'], 'type' => 'digital',
+            'min_value' => 500000, 'is_active' => true]);
+        $capped = \App\Models\Plan::create(['code' => 'P210', 'name' => ['en' => 'Area Distributor'], 'type' => 'digital',
+            'min_value' => 15000, 'max_value' => 100000, 'is_active' => true]);
+
+        $this->assertSame([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], array_keys(AdvanceBooking::valuesFor($plan)));
+        $this->assertEquals(5000000.0, AdvanceBooking::valuesFor($plan)[10]);
+        $this->assertSame([1, 2, 3, 4, 5, 6], array_keys(AdvanceBooking::valuesFor($capped)));   // never above the scheme's own ceiling
+
+        $base = ['branch_id' => $this->branch->id, 'kind' => 'cash', 'purpose' => 'Dealership', 'plan_id' => $plan->id];
+        foreach ([[750000, 75000, 'minimum'], [5500000, 550000, 'minimum'], [1000000, 99999, 'at least 10 %']] as $i => [$target, $paid, $why]) {
+            try {
+                $svc->create($base + ['target_amount' => $target, 'amount' => $paid, 'urn_no' => 'UTR 05' . $i]);
+                $this->fail("booked ₹{$target} with ₹{$paid}");
+            } catch (HttpException $e) {
+                $this->assertStringContainsString($why, $e->getMessage());
+            }
+        }
+
+        $booking = $svc->create($base + ['target_amount' => 1000000, 'amount' => 100000, 'urn_no' => 'UTR 059',
+            'attachment' => 'advance-booking-receipts/slip.pdf']);
+        $this->assertSame($plan->id, (int) $booking->plan_id);
+        $this->assertEquals(900000.0, $booking->balance());
+        $this->assertSame('advance-booking-receipts/slip.pdf', $booking->payments()->sole()->attachment);
+
+        // the form: scheme, value and receipt are asked for
+        \Livewire\Livewire::test(\App\Filament\Resources\AdvanceBookingResource\Pages\ManageAdvanceBookings::class)
+            ->callAction('book', data: ['branch_id' => $this->branch->id, 'purpose' => 'x', 'amount' => 1, 'urn_no' => 'UTR 060'])
+            ->assertHasActionErrors(['plan_id' => 'required', 'multiple' => 'required', 'attachment' => 'required']);
+        $this->assertSame(1, AdvanceBooking::count());
+    }
+
     public function test_rejected_booking_returns_the_fund_to_the_branch_digi_cash(): void
     {
         $svc = app(AdvanceBookingService::class);

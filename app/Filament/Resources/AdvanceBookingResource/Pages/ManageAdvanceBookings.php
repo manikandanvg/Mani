@@ -24,7 +24,11 @@ class ManageAdvanceBookings extends ManageRecords
                     $branchId = $user?->isDistributor() ? $user->branch_id : ($data['branch_id'] ?? null);
                     try {
                         abort_unless($branchId, 422, 'Pick the branch this booking belongs to.');
-                        $booking = app(AdvanceBookingService::class)->create(['branch_id' => $branchId, 'requested_by' => auth()->id()] + $data);
+                        // board 2026-12-08: the value booked = the scheme minimum × the multiple picked
+                        $value = AdvanceBookingResource::valueOf($data);
+                        abort_if($value <= 0, 422, 'Pick the scheme and the booking value.');
+                        $booking = app(AdvanceBookingService::class)->create(['branch_id' => $branchId, 'requested_by' => auth()->id(),
+                            'kind' => 'cash', 'target_amount' => $value] + $data);
                     } catch (HttpException $e) {
                         Notification::make()->danger()->title('Could not book')->body($e->getMessage())->persistent()->send();
 
