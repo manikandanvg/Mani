@@ -22,6 +22,9 @@ class RedeemableQr extends Model
 
     protected $guarded = [];
 
+    /** The redemption OTP never leaves the server in a serialised QR (user 2026-12-09). */
+    protected $hidden = ['otp'];
+
     protected $casts = [
         'gram_worth' => 'decimal:4',
         'cash_worth' => 'decimal:2',

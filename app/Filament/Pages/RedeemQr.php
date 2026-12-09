@@ -313,25 +313,28 @@ class RedeemQr extends Page implements HasForms
             return;
         }
 
-        $otp = app(RedemptionService::class)->generateOtp($qr);
         $member = $qr->member;
 
+        // User 2026-12-09: the OTP is NEVER shown on this screen — it proves the distributor is at
+        // the counter, so it reaches the distributor's app only (push + inbox).
         if (! $member) {
-            Notification::make()->warning()->title('No distributor on this QR')
-                ->body('OTP generated: ' . $otp . ' (could not send — the QR has no distributor).')->send();
+            Notification::make()->danger()->title('No distributor on this QR')
+                ->body('The OTP cannot be sent — this QR has no distributor. Contact Head Office.')->send();
 
             return;
         }
+        $otp = app(RedemptionService::class)->generateOtp($qr);
 
         // Board 2026-10-31 (common 4): the redemption OTP goes out as an app push
         // notification + inbox entry — never over WhatsApp.
         \App\Services\Push\Notifier::to(
             $member,
             'redeem',
-            'Redemption OTP: ' . $otp,
+            'Redemption OTP',   // the code is in the body only — the title is written to the activity log
             'Your OTP to redeem QR ' . $qr->qr_code . ' is ' . $otp . '. Share it with the counter to complete the redemption. '
                 . 'If this was not you, contact your branch immediately.',
             route: '/inbox',
+            data: ['sensitive' => true],   // body not stored in the activity log
         );
 
         \App\Services\Activity\ActivityLogger::log('otp', 'redeem_otp_sent', 'Redemption OTP for QR ' . $qr->qr_code . ' sent to ' . $member->member_code . ' (app)', [
@@ -343,7 +346,7 @@ class RedeemQr extends Page implements HasForms
         $member->deviceTokens()->exists()
             ? Notification::make()->success()->title('OTP sent to the distributor\'s app')->body('Delivered as a push notification and to the app inbox.')->send()
             : Notification::make()->warning()->title('OTP saved to the app inbox — no device registered')
-                ->body('The distributor has not logged into the app on any phone, so no push could be delivered. OTP: ' . $otp)->send();
+                ->body('The distributor has not logged into the app on any phone, so no push could be delivered. The OTP is in the app inbox — ask the distributor to log into the app and read it.')->send();
     }
 
     public function redeem(): void
