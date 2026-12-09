@@ -59,6 +59,16 @@ class SalesInvoiceResource extends BaseResource
         return false;   // bills are raised on Trade → Sales
     }
 
+    /** How a bill was paid (sales_invoices.payment_type). */
+    public const PAY_MODES = [
+        'cash' => 'Cash',
+        \App\Services\SalesService::PAY_WALLET => "Distributor's cash wallet",
+        'online' => 'Online',
+        'upi' => 'UPI',
+        'cheque' => 'Cheque',
+        'fx' => 'FX',
+    ];
+
     public static function canCancel(SalesInvoice $record): bool
     {
         return (bool) auth()->user()?->isSuperAdmin() && $record->status !== 'cancelled';
@@ -136,8 +146,12 @@ class SalesInvoiceResource extends BaseResource
     {
         return $table
             ->columns([
+                // Board 2026-12-09: the search box finds any detail of a bill — see WideSearch.
                 Tables\Columns\TextColumn::make('invoice_no')
-                    ->searchable(),
+                    ->searchable(query: fn (Builder $query, string $search) => \App\Filament\Support\WideSearch::apply($query, $search, [
+                        'customer' => ['member_code', 'name', 'phone'], 'plan' => ['code', 'json:name'],
+                        'branch' => ['name', 'city', 'phone', 'incharge'],
+                    ])),
                 // Contract-only schemes (is_invoice = false, e.g. P210/P200/P212/P202)
                 // record the billing here for accounting, but issue no tax invoice —
                 // the customer's document is the contract.
@@ -213,7 +227,8 @@ class SalesInvoiceResource extends BaseResource
                 Tables\Columns\TextColumn::make('received')
                     ->numeric()
                     ->sortable(),
-                Tables\Columns\TextColumn::make('payment_type'),
+                Tables\Columns\TextColumn::make('payment_type')->label('Pay mode')
+                    ->formatStateUsing(fn (?string $state) => static::PAY_MODES[$state] ?? ucfirst((string) $state)),
                 Tables\Columns\TextColumn::make('remarks'),
                 Tables\Columns\TextColumn::make('status')->badge()
                     ->formatStateUsing(fn (?string $state) => ucfirst((string) ($state ?: 'active')))
@@ -235,6 +250,8 @@ class SalesInvoiceResource extends BaseResource
             ->filters([
                 Tables\Filters\SelectFilter::make('status')
                     ->options(['active' => 'Active', 'cancelled' => 'Cancelled']),
+                // Board 2026-12-09: cash sales apart from the ones paid out of a distributor's wallet.
+                Tables\Filters\SelectFilter::make('payment_type')->label('Pay mode')->options(static::PAY_MODES)->multiple(),
                 \App\Filament\Support\CommonFilters::branch(),
                 \App\Filament\Support\CommonFilters::dateRange('date', 'Billed'),
                 Tables\Filters\TernaryFilter::make('b2b')

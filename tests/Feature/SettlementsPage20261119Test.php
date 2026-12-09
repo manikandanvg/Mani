@@ -312,7 +312,7 @@ class SettlementsPage20261119Test extends TestCase
     public function test_gold_saving_settled_by_hand_issues_no_qr(): void
     {
         $rd = ['type' => 'rd', 'validity_months' => 11, 'settlement_cycle_months' => 12, 'settlement_bonus_months' => 3, 'settlement_close' => true];
-        $c = $this->contract($rd, 'GSMAN1', '9000000041', now()->subDay()->toDateString(), [], 1000);
+        $c = $this->contract($rd, 'GSMAN1', '9000000041', now()->subMonthsNoOverflow(1)->subDay()->toDateString(), [], 1000);   // a month past its end (board 2026-12-09)
 
         $row = app(GoldSavingSettlementService::class)->settle($c, $this->home->id, issueQr: false);
 

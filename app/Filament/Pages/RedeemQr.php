@@ -253,6 +253,14 @@ class RedeemQr extends Page implements HasForms
             return;
         }
 
+        // board 2026-12-09: a QR waiting on Sales Returns for Head Office goes nowhere from here
+        if (($waiting = $svc->awaitingSalesReturn($lookup['qr'])) !== null) {
+            Notification::make()->danger()->persistent()->title('Cannot redeem this QR')
+                ->body('This QR is on sales return ' . $waiting . ', awaiting Head Office approval.')->send();
+
+            return;
+        }
+
         // user 2026-12-07: a settlement QR is not redeemed here — straight to Sales Returns, QR picked
         if ($svc->settlementBlock($lookup['qr'], $branchId) !== null) {
             Notification::make()->warning()->title('Settlement QR — taken on Sales Returns')

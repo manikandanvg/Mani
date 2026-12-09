@@ -123,11 +123,20 @@ class BondResource extends BaseResource
             ->defaultSort('bond_date', 'asc')
             ->columns([
                 // User 2026-11-15: the contract number, first on the row (copyable, searchable).
+                // Board 2026-12-09: the search box finds any detail of a contract — see WideSearch.
                 Tables\Columns\TextColumn::make('memberContract.contract_no')->label('Contract No')
-                    ->searchable()->copyable()->placeholder('—')->weight('bold'),
+                    ->searchable(query: fn (Builder $query, string $search) => \App\Filament\Support\WideSearch::apply($query, $search, [
+                        'member' => ['member_code', 'name', 'phone'], 'plan' => ['code', 'json:name'],
+                        'branch' => ['name', 'city', 'phone', 'incharge'], 'memberContract' => ['contract_no', 'status'],
+                    ]))
+                    ->copyable()->placeholder('—')->weight('bold'),
                 Tables\Columns\TextColumn::make('invoice_no')->label('Invoice')->searchable()->sortable(),
-                Tables\Columns\TextColumn::make('member.name')->label('Distributor')->searchable()
-                    ->description(fn (Bond $r) => $r->member?->member_code),
+                Tables\Columns\TextColumn::make('member.name')->label('Distributor')->searchable(),
+                // Board 2026-12-09: User ID and phone in columns of their own, so the Excel export carries them.
+                Tables\Columns\TextColumn::make('member.member_code')->label('User ID')->searchable()->copyable()->placeholder('—'),
+                Tables\Columns\TextColumn::make('member.phone')->label('Phone Number')->placeholder('—')->searchable()
+                    // dealer logins see a distributor's phone masked (board 2026-10-31 item 19)
+                    ->formatStateUsing(fn ($state) => auth()->user()?->isDistributor() ? \App\Support\Mask::phone($state) : $state),
                 Tables\Columns\TextColumn::make('plan.code')->label('Scheme')->sortable()
                     ->description(fn (Bond $r) => \App\Support\Translatable::pick($r->plan?->name)),
                 Tables\Columns\TextColumn::make('value')->baseMoney()->sortable(),

@@ -68,6 +68,11 @@ class RedemptionService
         // QR verification (user 2026-11-20): is it — or the bill behind it — already redeemed?
         abort_if(($why = $this->redeemedBefore($qr)) !== null, 422, (string) $why);
         abort_unless($qr->status === 'pending', 422, 'This QR is ' . $qr->status . ' — it cannot be redeemed.');
+        // Board 2026-12-09: a QR a dealer put on Sales Returns waits for Head Office — until it is
+        // approved or rejected there it is not redeemed for coins anywhere.
+        if (! $forSalesReturn && ($waiting = $this->awaitingSalesReturn($qr)) !== null) {
+            abort(422, 'This QR is on sales return ' . $waiting . ', awaiting Head Office approval — it cannot be redeemed until Head Office approves or rejects that return.');
+        }
 
         $bond = $qr->bond()->with('plan')->first();
         $plan = $bond?->plan;
@@ -120,6 +125,13 @@ class RedemptionService
             'priced_on' => $qr->priced_on,
             'cart' => $modeA ? $this->cartFromSale($bond) : [],
         ];
+    }
+
+    /** The number of the sales return this QR waits on ("QR — awaiting Head Office approval"), or null. */
+    public function awaitingSalesReturn(RedeemableQr $qr): ?string
+    {
+        return \App\Models\SalesReturn::where('redeemable_qr_id', $qr->id)
+            ->where('status', \App\Models\SalesReturn::STATUS_QR_APPROVAL)->value('return_no');
     }
 
     /**

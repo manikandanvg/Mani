@@ -59,63 +59,44 @@ class ContractContentBuilder
             [$bonusMonths . ' months Bonus', $this->m($rec * $bonusMonths)],
         ]);
 
-        $h .= '<h3 style="text-align:center;color:' . self::C . '">Monthly Chart</h3>'
-            . '<table style="width:100%;border-collapse:collapse;font-size:10px">'
-            . '<tr style="background:#faf6ee"><td style="' . $this->cell() . 'font-weight:700">Month</td>'
-            . '<td style="' . $this->cell() . 'font-weight:700">Date</td>'
-            . '<td style="' . $this->cell() . 'font-weight:700">Paid</td>'
-            . '<td style="' . $this->cell() . 'font-weight:700">Status</td></tr>';
-
         // Legacy getforcont semantics, generalised to every RD plan: the chart is
-        // exactly `validity` rows — ONE per calendar month. Month 1 = the joining
+        // exactly `validity` entries — ONE per calendar month. Month 1 = the joining
         // payment; each later month SUMS whatever collections landed in it (three
-        // renewals in August = one August row for the combined amount), so the chart
-        // can never sprawl into duplicate-month rows.
-        $entries = $bond->rdEntries()->with('branch')->orderBy('paid_on')->orderBy('id')->get();
-
+        // renewals in August = one August entry for the combined amount), so the chart
+        // can never sprawl into duplicate-month entries.
+        // Board 2026-12-09: the chart ran one line per month and reached the footer of the page —
+        // it is now laid ACROSS the page: one row of dates, one row of amounts (paid in green).
+        $entries = $bond->rdEntries()->orderBy('paid_on')->orderBy('id')->get();
+        $months = [];
         for ($i = 1; $i <= $validity; $i++) {
             $monthStart = $start->copy()->addMonthsNoOverflow($i - 1)->startOfMonth();
-            $monthEnd = $monthStart->copy()->endOfMonth();
-            // Upcoming dues run on the 10TH of each month (legacy "Y-m-10"), not the
-            // joining day — month 1 alone shows the actual joining date.
-            $scheduled = $monthStart->copy()->day(10);
-
-            $inMonth = $entries->filter(fn ($e) => $e->paid_on
-                && $e->paid_on->betweenIncluded($monthStart, $monthEnd));
-
-            // Month 1 = the joining payment, PLUS any renewals taken in that same
-            // calendar month (a same-day renewal must not disappear off the chart).
-            if ($i === 1) {
-                $sum = $rec + (float) $inMonth->sum('value');
-                $h .= $this->chartRow(1, $start->format('d/m/Y'), $this->m($sum), 'PAID');
-
-                continue;
-            }
-
-            if ($inMonth->isEmpty()) {
-                $h .= $this->chartRow($i, $scheduled->format('d/m/Y'), '-', '-');
-
-                continue;
-            }
-
-            $sum = (float) $inMonth->sum('value');
-            $branches = $inMonth->map(fn ($e) => $e->branch?->name)->filter()->unique()->implode(', ');
-            $status = 'PAID ' . $inMonth->first()->paid_on->format('d/m/Y')
-                . ($branches !== '' ? ' — ' . e($branches) : '');
-            $h .= $this->chartRow($i, $scheduled->format('d/m/Y'), $this->m($sum), $status);
+            $inMonth = $entries->filter(fn ($e) => $e->paid_on && $e->paid_on->betweenIncluded($monthStart, $monthStart->copy()->endOfMonth()));
+            // Upcoming dues run on the 10TH of each month (legacy "Y-m-10"); a paid month shows the
+            // day it was paid, month 1 the joining date (with any renewal taken in that same month).
+            $months[] = $i === 1
+                ? ['date' => $start->format('d/m/Y'), 'amount' => $rec + (float) $inMonth->sum('value'), 'paid' => true]
+                : ['date' => ($inMonth->first()?->paid_on ?? $monthStart->copy()->day(10))->format('d/m/Y'),
+                    'amount' => (float) $inMonth->sum('value'), 'paid' => $inMonth->isNotEmpty()];
         }
 
-        return $h . '</table>';
-    }
+        $cell = 'border:1px solid #ccc;padding:3px 1px;text-align:center;';
+        $head = $cell . 'font-weight:700;background:#faf6ee;';
+        $width = round(88 / max(1, $validity), 2);
+        $whole = fn (float $n) => '₹' . (abs($n - round($n)) < 0.005 ? \App\Support\Money::group($n, 0) : \App\Support\Money::group($n));
+        $row = fn (string $label, callable $value) => '<tr><td style="' . $head . 'width:12%">' . $label . '</td>'
+            . implode('', array_map(fn (int $k) => $value($k, $months[$k]), array_keys($months))) . '</tr>';
 
-    private function chartRow(int $no, string $date, string $amount, string $status): string
-    {
-        $paid = str_starts_with($status, 'PAID');
+        $h .= '<h3 style="text-align:center;color:' . self::C . ';margin:10px 0 4px">Monthly Chart</h3>'
+            . '<table style="width:100%;border-collapse:collapse;font-size:8px">'
+            . $row('Month', fn (int $k) => '<td style="' . $head . 'width:' . $width . '%">' . ($k + 1) . '</td>')
+            . $row('Date', fn (int $k, array $m) => '<td style="' . $cell . '">' . $m['date'] . '</td>')
+            . $row('Amount', fn (int $k, array $m) => '<td style="' . $cell . ($m['paid'] ? 'color:#16a34a;font-weight:700' : '') . '">'
+                . ($m['paid'] ? $whole($m['amount']) : '-') . '</td>')
+            . '</table>'
+            . '<div style="text-align:center;font-size:10px;font-weight:700;color:' . self::C . ';margin-top:10px">'
+            . 'Settlement will be scheduled 30 days after the contract closing date.</div>';
 
-        return '<tr><td style="' . $this->cell() . '">' . $no . '</td>'
-            . '<td style="' . $this->cell() . '">' . $date . '</td>'
-            . '<td style="' . $this->cell() . '">' . $amount . '</td>'
-            . '<td style="' . $this->cell() . ($paid ? 'color:#16a34a' : '') . '">' . $status . '</td></tr>';
+        return $h;
     }
 
     // --- 201: SPOT 50% + 24-month 50%, dealership income + break-up ---

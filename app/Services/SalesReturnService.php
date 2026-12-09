@@ -339,6 +339,9 @@ class SalesReturnService
         $out = [];
         foreach (\App\Models\RedeemableQr::where('member_id', $memberId)->where('status', 'pending')->where('cash_worth', '>', 0)
             ->orderByDesc('id')->limit(200)->get() as $qr) {
+            if ($redeem->awaitingSalesReturn($qr) !== null) {
+                continue;   // already here, awaiting Head Office approval (board 2026-12-09)
+            }
             try {
                 if ($redeem->lookup($qr->qr_code, $branchId, true)['mode'] !== 'B') {
                     continue;

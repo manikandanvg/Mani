@@ -112,7 +112,7 @@ class SettlementTest extends TestCase
                 'settlement_cycle_months' => 12, 'settlement_bonus_months' => 1, 'settlement_close' => true],
             1000, now()->subMonthsNoOverflow(13)->toDateString(), bondValue: 1000
         );
-        $contract->update(['end_date' => now()->subDay()->toDateString()]);
+        $contract->update(['end_date' => now()->subMonthsNoOverflow(1)->subDay()->toDateString()]);   // settled a month after the end (board 2026-12-09)
         // 10 renewals at moving prices: 1,100 each → paid 1,000 + 11,000 = 12,000
         foreach (range(1, 10) as $i) {
             RdEntry::create(['bond_id' => $contract->bond_id, 'member_id' => $contract->member_id,
@@ -163,7 +163,7 @@ class SettlementTest extends TestCase
                 ['type' => 'rd', 'validity_months' => 11, 'settlement_cycle_months' => 12, 'settlement_bonus_months' => 3, 'settlement_close' => true],
                 1000, now()->subMonthsNoOverflow(13)->toDateString(), bondValue: 1000
             );
-            $c->update(['end_date' => now()->subDay()->toDateString()]);
+            $c->update(['end_date' => now()->subMonthsNoOverflow(1)->subDay()->toDateString()]);   // settled a month after the end (board 2026-12-09)
             foreach (range(1, $renewals) as $i) {
                 RdEntry::create(['bond_id' => $c->bond_id, 'member_id' => $c->member_id, 'paid_on' => now()->subMonths(5)->toDateString(),
                     'value' => 1000, 'due_count' => $i + 1, 'branch_id' => $this->branch->id]);

@@ -22,6 +22,7 @@ class MemberContract extends Model
         'start_date' => 'date',
         'end_date' => 'date',
         'force_closed_on' => 'date',
+        'carried_on' => 'date',
     ];
 
     public function bond() { return $this->belongsTo(Bond::class); }
@@ -37,6 +38,23 @@ class MemberContract extends Model
 
     /** The figures of a force close (user 2026-11-25) — what the Settlements page settles from. */
     public function closure() { return $this->hasOne(ClosureSettlement::class)->latestOfMany(); }
+
+    /** End date; G11 Gold Saving one month later (board 2026-12-09). */
+    public function settlementDate(): ?\Illuminate\Support\Carbon
+    {
+        return \App\Services\ContractSettlementService::settlementDate($this);
+    }
+
+    /** Board 2026-12-09 (G12 Forward): the follow-on contract this one's amount was carried into. */
+    public function carriedInto() { return $this->belongsTo(self::class, 'carried_into_id'); }
+
+    /** The earlier contracts whose amount this one carries. */
+    public function carriedFrom() { return $this->hasMany(self::class, 'carried_into_id'); }
+
+    public function isCarriedOver(): bool
+    {
+        return $this->carried_into_id !== null;
+    }
 
     public function isExpired(): bool
     {

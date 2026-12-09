@@ -80,7 +80,7 @@ class MemberContractResource extends BaseResource
 
     public static function getEloquentQuery(): Builder
     {
-        $query = parent::getEloquentQuery()->with(['member', 'plan', 'branch', 'bond', 'settlements.qr.redemptionInvoices.branch',
+        $query = parent::getEloquentQuery()->with(['member', 'plan', 'branch', 'bond', 'carriedInto', 'carriedFrom', 'settlements.qr.redemptionInvoices.branch',
             'rdSettlement.qr.redemptionInvoices.branch', 'closure']);
 
         // Branch scope: a distributor login sees only its own branch's contracts.
@@ -99,7 +99,12 @@ class MemberContractResource extends BaseResource
             // expired ones lead and the next to expire follow.
             ->defaultSort(fn (Builder $query) => $query->orderBy('end_date')->orderBy('id'))
             ->columns([
-                Tables\Columns\TextColumn::make('contract_no')->label('Contract')->searchable()->sortable(),
+                // Board 2026-12-09: the search box finds any detail of a contract — see WideSearch.
+                Tables\Columns\TextColumn::make('contract_no')->label('Contract')->sortable()
+                    ->searchable(query: fn (Builder $query, string $search) => \App\Filament\Support\WideSearch::apply($query, $search, [
+                        'member' => ['member_code', 'name', 'phone'], 'plan' => ['code', 'json:name'],
+                        'branch' => ['name', 'city', 'phone', 'incharge'], 'closure' => ['member_code', 'member_name', 'member_phone'],
+                    ])),
                 // a force-closed contract of a DELETED member keeps the names on its closure row (user 2026-11-25)
                 Tables\Columns\TextColumn::make('member.member_code')->label('User ID')->sortable()->placeholder('—')
                     ->state(fn (MemberContract $r) => $r->member?->member_code ?? $r->closure?->member_code)
@@ -123,6 +128,16 @@ class MemberContractResource extends BaseResource
                 Tables\Columns\TextColumn::make('amount')->baseMoney()->sortable(),
                 Tables\Columns\TextColumn::make('start_date')->label('Start')->date()->sortable(),
                 Tables\Columns\TextColumn::make('end_date')->label('End')->date()->sortable(),
+                // Board 2026-12-09: the end date — G11 Gold Saving one month after it.
+                Tables\Columns\TextColumn::make('settlement_date')->label('Settlement date')->date()
+                    ->state(fn (MemberContract $r) => $r->settlementDate())
+                    ->sortable(query: function (Builder $query, string $direction) {
+                        $rd = \App\Models\Plan::where('type', 'rd')->pluck('id')->map(fn ($id) => (int) $id)->implode(',') ?: '0';
+
+                        return $query->orderByRaw('CASE WHEN plan_id IN (' . $rd . ') THEN DATE_ADD(end_date, INTERVAL '
+                            . \App\Services\ContractSettlementService::GOLD_SAVING_SETTLEMENT_GAP_MONTHS . ' MONTH) ELSE end_date END '
+                            . ($direction === 'desc' ? 'desc' : 'asc'));
+                    }),
                 Tables\Columns\TextColumn::make('settled_on')->label('Settled')->date()->sortable()
                     ->placeholder('—'),
                 // User 2026-11-25: the page says what each contract is — running, expired, closed
@@ -131,6 +146,8 @@ class MemberContractResource extends BaseResource
                     ->formatStateUsing(fn (?string $state, MemberContract $r) => static::stateLabel($r))
                     ->description(fn (MemberContract $r) => match (true) {
                         $r->status === 'force_closed' => 'on ' . ($r->force_closed_on?->format('d M Y') ?? '—'),
+                        $r->isCarriedOver() => 'into ' . ($r->carriedInto?->contract_no ?? '—') . ' on ' . ($r->carried_on?->format('d M Y') ?? '—'),
+                        $r->carriedFrom->isNotEmpty() => 'carries ' . $r->carriedFrom->pluck('contract_no')->implode(', '),
                         $r->status === 'closed' && $r->settled_on => 'on ' . \Illuminate\Support\Carbon::parse($r->settled_on)->format('d M Y'),
                         $r->status !== 'cancelled' && $r->isExpired() && $r->end_date => 'ended ' . $r->end_date->format('d M Y'),
                         default => null,
@@ -167,6 +184,7 @@ class MemberContractResource extends BaseResource
                     })
                     ->formatStateUsing(fn ($state) => $state ? '₹' . \App\Support\Money::group((float) $state) : null)
                     ->placeholder(fn (MemberContract $r) => match (true) {
+                        $r->isCarriedOver() => 'Carried over into ' . ($r->carriedInto?->contract_no ?? 'the follow-on contract'),
                         $r->status === 'force_closed' => __('Force closed — not settled'),
                         $r->isExpired() => __('Expired — not settled'),
                         default => '—',
@@ -212,6 +230,7 @@ class MemberContractResource extends BaseResource
                         'active' => 'Running contracts',
                         'force_closed' => 'Force closed',
                         'force_unsettled' => 'Force closed — not settled',
+                        'carried' => 'Carried over into a new contract',
                     ])
                     ->default('all')
                     ->selectablePlaceholder(false)
@@ -219,7 +238,8 @@ class MemberContractResource extends BaseResource
                         // every scheme, Gold Saving included: ended, and no settlement made in this system
                         'unsettled' => $query->where('status', '!=', 'cancelled')
                             ->where(fn ($w) => $w->where('status', 'matured')->orWhereDate('end_date', '<', now()->toDateString()))
-                            ->whereDoesntHave('settlements')->whereDoesntHave('rdSettlement'),
+                            ->whereDoesntHave('settlements')->whereDoesntHave('rdSettlement')->whereNull('carried_into_id'),
+                        'carried' => $query->whereNotNull('carried_into_id'),
                         'force_closed' => $query->where('status', 'force_closed'),
                         'force_unsettled' => $query->where('status', 'force_closed')->whereHas('closure', fn ($c) => $c->where('status', 'payable')),
                         'closed' => $query->where(fn ($w) => $w->whereIn('status', ['closed', 'matured', 'force_closed'])
@@ -235,7 +255,7 @@ class MemberContractResource extends BaseResource
                     ->query(fn (Builder $query) => $query
                         ->where(fn ($w) => $w->where('status', 'matured')
                             ->orWhere(fn ($x) => $x->where('status', '!=', 'closed')->whereDate('end_date', '<', now()->toDateString())))
-                        ->whereDoesntHave('settlements')),
+                        ->whereDoesntHave('settlements')->whereNull('carried_into_id')),
                 // Board 2026-11-15: the scheme by NAME (the code alone says nothing), and the branch
                 // by its full name — searchable on name / in-charge / city / phone.
                 Tables\Filters\SelectFilter::make('plan_id')
@@ -349,6 +369,57 @@ class MemberContractResource extends BaseResource
                                 : 'Redeemable gold QR worth ₹' . \App\Support\Money::group((float) $row->amount)
                                     . ' issued to ' . ($record->member?->name ?? 'the distributor') . '.')
                             ->send();
+                    }),
+                // Board 2026-12-09 — G12 Forward: the old software "renewed" an ended contract by
+                // opening a new one that carries the old amount plus a small top-up. The old contract
+                // is closed without a settlement and linked to the new one, which is settled in full.
+                Tables\Actions\Action::make('carry_over')
+                    ->label('Carried over')
+                    ->icon('heroicon-o-arrow-right-circle')
+                    ->color('gray')
+                    ->modalHeading(fn (MemberContract $record) => 'Carried over into a new contract — ' . $record->contract_no)
+                    ->modalDescription(fn (MemberContract $record) => ($record->member?->name ?? 'Distributor') . ' · ' . ($record->plan?->code ?? '')
+                        . ' · ₹' . \App\Support\Money::group((float) ($record->bond?->epin_value ?: $record->amount))
+                        . ' · ended ' . ($record->end_date?->format('d M Y') ?? '—')
+                        . '. This contract is closed without a settlement; its amount is settled with the contract picked below.')
+                    ->modalWidth('lg')
+                    ->form(fn (MemberContract $record) => [
+                        Forms\Components\Select::make('into_id')->label('New contract that carries this amount')
+                            ->options(fn () => \App\Services\ContractSettlementService::carryTargets($record)->mapWithKeys(fn (MemberContract $c) => [
+                                $c->id => $c->contract_no . ' — ' . $c->start_date?->format('d M Y') . ' to ' . $c->end_date?->format('d M Y')
+                                    . ' — ₹' . \App\Support\Money::group((float) ($c->bond?->epin_value ?: $c->amount))])->all())
+                            // the first contract taken after this one ended, else the nearest later one
+                            ->default(fn () => ($t = \App\Services\ContractSettlementService::carryTargets($record))
+                                ->first(fn (MemberContract $c) => $record->end_date && $c->start_date?->gte($record->end_date->copy()->subDays(31)))?->id ?? $t->first()?->id)
+                            ->native(false)->required(),
+                        Forms\Components\TextInput::make('note')->label('Note (optional)')->maxLength(255),
+                    ])
+                    ->modalSubmitActionLabel('Mark as carried over')
+                    ->visible(fn (MemberContract $record) => ! auth()->user()?->isDistributor() && ! auth()->user()?->isSupport()
+                        && in_array($record->plan?->code, \App\Services\ContractSettlementService::CARRY_OVER_PLAN_CODES, true)
+                        && \App\Services\ContractSettlementService::canCarryOver($record))
+                    ->action(function (MemberContract $record, array $data) {
+                        try {
+                            $done = app(\App\Services\ContractSettlementService::class)->carryOver($record, (int) $data['into_id'], $data['note'] ?? null, auth()->id());
+                        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                            \Filament\Notifications\Notification::make()->danger()->title('Not carried over')->body($e->getMessage())->send();
+
+                            return;
+                        }
+                        \Filament\Notifications\Notification::make()->success()
+                            ->title($done->contract_no . ' carried over into ' . ($done->carriedInto?->contract_no ?? ''))->send();
+                    }),
+                Tables\Actions\Action::make('undo_carry_over')
+                    ->label('Undo carried over')
+                    ->icon('heroicon-o-arrow-uturn-left')
+                    ->color('gray')
+                    ->requiresConfirmation()
+                    ->modalDescription(fn (MemberContract $record) => $record->contract_no . ' is no longer linked to '
+                        . ($record->carriedInto?->contract_no ?? 'the new contract') . ' and waits for its own settlement again.')
+                    ->visible(fn (MemberContract $record) => (bool) auth()->user()?->isSuperAdmin() && $record->isCarriedOver())
+                    ->action(function (MemberContract $record) {
+                        app(\App\Services\ContractSettlementService::class)->undoCarryOver($record);
+                        \Filament\Notifications\Notification::make()->success()->title($record->contract_no . ' — carried-over mark removed')->send();
                     }),
                 // Lord's board 2026-11-13 — Gold Saving: after the scheme date, the saver hands the
                 // coins back and Head Office settles with a gold (or silver) QR.
@@ -469,6 +540,7 @@ class MemberContractResource extends BaseResource
     {
         return match (true) {
             $r->status === 'force_closed' => 'Force closed',
+            $r->isCarriedOver() => 'Carried over',
             $r->status === 'cancelled' => 'Cancelled',
             $r->status === 'closed' => 'Closed',
             $r->status === 'matured' => 'Matured',
@@ -643,6 +715,11 @@ class MemberContractResource extends BaseResource
                 : $record->settlements->map(fn ($s) => ucfirst((string) ($s->stage ?: 'settlement')) . ' ₹' . \App\Support\Money::group((float) $s->amount)
                     . ' on ' . $s->paid_on?->format('d M Y'))->implode(', ')],
         ];
+        // board 2026-12-09: the earlier contracts whose amount this one carries
+        if ($record->carriedFrom->isNotEmpty()) {
+            $rows[] = ['Carries the amount of', $record->carriedFrom->map(fn (MemberContract $c) => $c->contract_no . ' (ended '
+                . ($c->end_date?->format('d M Y') ?? '—') . ')')->implode(', ')];
+        }
         if ($returns = static::salesReturnLines($record)) {
             $rows[] = ['Sales returns on this contract', implode('  ·  ', $returns)];
         }

@@ -464,7 +464,13 @@ class Board20261205Test extends TestCase
         $this->plantQrCode($qr2, 1);
         $late = $svc->createFromQr(['qr_id' => $qr2->id] + $data);
         Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 5]);
-        $this->redeem($qr2, 1);
+        try {   // board 2026-12-09: while it waits for Head Office the QR is not redeemed on Redeem QR
+            $this->redeem($qr2, 1);
+            $this->fail('a QR awaiting approval was redeemed');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('awaiting Head Office approval', $e->getMessage());
+        }
+        $qr2->update(['status' => 'redeemed']);   // used some other way meanwhile
         try {
             $svc->approveQr($late, $this->admin->id);
             $this->fail('approved a QR that was redeemed meanwhile');

@@ -19,7 +19,10 @@ class ContractService
 
         // Prefer the stored per-sale snapshot; fall back to building it live (old bonds).
         $contract = $bond->memberContract;
-        $body = $contract?->content ?: app(ContractContentBuilder::class)->build($bond);
+        // Gold Saving (board 2026-12-09): always built live — its body is the chart of the payments
+        // made so far, and the snapshots stored before that day carry the old one-line-per-month
+        // chart that ran into the footer.
+        $body = ($bond->plan?->type === 'rd' ? null : $contract?->content) ?: app(ContractContentBuilder::class)->build($bond);
 
         $contractNo = $contract?->contract_no ?? $bond->invoice_no;
 

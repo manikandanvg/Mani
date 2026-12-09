@@ -120,10 +120,9 @@ class SupportTicketResource extends BaseResource
                 Forms\Components\Select::make('priority')->options(SupportTicket::PRIORITIES)
                     ->default('medium')->required()->native(false),
                 Forms\Components\Select::make('member_id')->label('Distributor')
+                    // Board 2026-12-09: EVERY distributor is offered — an expired one, or one of
+                    // another branch, was not found before (the list was the dealer's own branch only).
                     ->getSearchResultsUsing(fn (string $search) => Member::query()
-                        // a dealer raises tickets for their own branch's members only
-                        ->when(auth()->user()?->isDistributor() && auth()->user()->branch_id,
-                            fn ($q) => $q->where('branch_id', auth()->user()->branch_id))
                         ->where(fn ($w) => $w->where('member_code', 'like', "%{$search}%")
                             ->orWhere('name', 'like', "%{$search}%")
                             ->orWhere('phone', 'like', "%{$search}%"))

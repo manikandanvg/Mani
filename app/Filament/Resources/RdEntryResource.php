@@ -43,7 +43,12 @@ class RdEntryResource extends BaseResource
         return $table
             ->defaultSort('paid_on', 'desc')
             ->columns([
-                Tables\Columns\TextColumn::make('paid_on')->label('Date')->date()->sortable(),
+                // Board 2026-12-09: the search box finds any detail of a collection — see WideSearch.
+                Tables\Columns\TextColumn::make('paid_on')->label('Date')->date()->sortable()
+                    ->searchable(query: fn (\Illuminate\Database\Eloquent\Builder $query, string $search) => \App\Filament\Support\WideSearch::apply($query, $search, [
+                        'member' => ['member_code', 'name', 'phone'], 'branch' => ['name', 'city', 'phone', 'incharge'],
+                        'bond' => ['invoice_no'], 'bond.plan' => ['code', 'json:name'], 'bond.memberContract' => ['contract_no'],
+                    ])),
                 Tables\Columns\TextColumn::make('bond_id')->label('Bond')->sortable(),
                 Tables\Columns\TextColumn::make('bond.invoice_no')->label('Contract / invoice')->searchable()->toggleable(),
                 Tables\Columns\TextColumn::make('member.name')->label('Distributor')->searchable()

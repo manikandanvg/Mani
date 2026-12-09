@@ -57,6 +57,12 @@ class GoldSavingSettlementService
             return false;
         }
 
+        // Board 2026-12-09: settled one month after the contract's end date, not before.
+        $due = ContractSettlementService::settlementDate($contract);
+        if ($due !== null && $due->gt($today ?? Carbon::today())) {
+            return false;
+        }
+
         return ContractSettlementService::isExpired($contract, $today)
             && ! RdSettlement::where('bond_id', $contract->bond_id)->exists()
             && ! $contract->settlements()->exists();
@@ -143,7 +149,7 @@ class GoldSavingSettlementService
 
         $row = DB::transaction(function () use ($contract, $branchId, $coinsReturned, $note, $userId, $today, $approvedWorth, $issueQr) {
             $contract = MemberContract::with(['plan', 'bond.plan'])->whereKey($contract->id)->lockForUpdate()->firstOrFail();
-            abort_unless(self::canSettle($contract, $today), 422, 'This Gold Saving contract cannot be settled: it has not expired, or it is already settled.');
+            abort_unless(self::canSettle($contract, $today), 422, 'This Gold Saving contract cannot be settled: it is settled one month after its end date, or it is already settled.');
 
             $q = $this->quote($contract, $coinsReturned);
             $ruleWorth = $q['worth'];

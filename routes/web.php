@@ -132,6 +132,18 @@ Route::get('/admin/advance-booking-receipts/{payment}', function (\App\Models\Ad
     return $disk->response($payment->attachment);
 })->middleware(['web', 'auth'])->name('advance-booking.receipt');
 
+// Admin: open a document of an advance booking - application form, Aadhaar, photograph, PAN (Head Office, or the branch that booked).
+Route::get('/admin/advance-booking-documents/{booking}/{index}', function (\App\Models\AdvanceBooking $booking, int $index) {
+    $user = auth()->user();
+    abort_unless($user && ! $user->isSupport(), 403);
+    abort_if($user->isDistributor() && (int) $user->branch_id !== (int) $booking->branch_id, 403);
+    $path = array_values((array) $booking->documents)[$index] ?? null;
+    $disk = \Illuminate\Support\Facades\Storage::disk('local');
+    abort_unless($path && $disk->exists($path), 404, 'File not found on the server.');
+
+    return $disk->response($path);
+})->whereNumber('index')->middleware(['web', 'auth'])->name('advance-booking.document');
+
 // Admin: open the bill / receipt of an expense (Head Office only) - private disk.
 Route::get('/admin/expense-attachments/{expense}/{index}', function (\App\Models\Expense $expense, int $index) {
     abort_unless(auth()->check() && ! auth()->user()->isDistributor() && ! auth()->user()->isSupport(), 403);

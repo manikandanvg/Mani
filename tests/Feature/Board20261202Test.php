@@ -267,26 +267,27 @@ class Board20261202Test extends TestCase
         $this->assertEquals(5000000.0, AdvanceBooking::valuesFor($plan)[10]);
         $this->assertSame([1, 2, 3, 4, 5, 6], array_keys(AdvanceBooking::valuesFor($capped)));   // never above the scheme's own ceiling
 
+        // board 2026-12-09: any value from the minimum up to the scheme's ceiling — no longer a multiple only
         $base = ['branch_id' => $this->branch->id, 'kind' => 'cash', 'purpose' => 'Dealership', 'plan_id' => $plan->id];
-        foreach ([[750000, 75000, 'minimum'], [5500000, 550000, 'minimum'], [1000000, 99999, 'at least 10 %']] as $i => [$target, $paid, $why]) {
+        foreach ([[499999, 75000, 'minimum', $plan], [100001, 20000, 'maximum', $capped], [1000000, 99999, 'at least 10 %', $plan]] as $i => [$target, $paid, $why, $scheme]) {
             try {
-                $svc->create($base + ['target_amount' => $target, 'amount' => $paid, 'urn_no' => 'UTR 05' . $i]);
+                $svc->create(['plan_id' => $scheme->id, 'target_amount' => $target, 'amount' => $paid, 'urn_no' => 'UTR 05' . $i] + $base);
                 $this->fail("booked ₹{$target} with ₹{$paid}");
             } catch (HttpException $e) {
                 $this->assertStringContainsString($why, $e->getMessage());
             }
         }
 
-        $booking = $svc->create($base + ['target_amount' => 1000000, 'amount' => 100000, 'urn_no' => 'UTR 059',
+        $booking = $svc->create($base + ['target_amount' => 750000, 'amount' => 75000, 'urn_no' => 'UTR 059',
             'attachment' => 'advance-booking-receipts/slip.pdf']);
         $this->assertSame($plan->id, (int) $booking->plan_id);
-        $this->assertEquals(900000.0, $booking->balance());
+        $this->assertEquals(675000.0, $booking->balance());
         $this->assertSame('advance-booking-receipts/slip.pdf', $booking->payments()->sole()->attachment);
 
         // the form: scheme, value and receipt are asked for
         \Livewire\Livewire::test(\App\Filament\Resources\AdvanceBookingResource\Pages\ManageAdvanceBookings::class)
-            ->callAction('book', data: ['branch_id' => $this->branch->id, 'purpose' => 'x', 'amount' => 1, 'urn_no' => 'UTR 060'])
-            ->assertHasActionErrors(['plan_id' => 'required', 'multiple' => 'required', 'attachment' => 'required']);
+            ->callAction('book', data: ['branch_id' => $this->branch->id, 'amount' => 1, 'urn_no' => 'UTR 060'])
+            ->assertHasActionErrors(['plan_id' => 'required', 'target_amount' => 'required', 'attachment' => 'required']);
         $this->assertSame(1, AdvanceBooking::count());
     }
 

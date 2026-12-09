@@ -65,32 +65,58 @@ class AdvanceBookingResource extends BaseResource
         return $u && ! $u->isDistributor() && ! $u->isSupport();
     }
 
-    /** The booking form (header "New booking"). */
+    /**
+     * The booking form (header "New booking"). Board 2026-12-09: a wide popup — scheme and a FREE
+     * booking value (the scheme minimum or more), the booker's name and phone in place of the
+     * "purpose", the stock items the booker expects to purchase (a dummy cart — recorded only) and the booker's documents.
+     */
     public static function bookingForm(): array
     {
         return [
-            Forms\Components\Select::make('branch_id')->label('Branch')
-                ->options(fn () => Branch::fullOptions(true))
-                ->visible(fn () => static::isHq())
-                ->searchable()->required(),
-            // user 2026-12-06: cash stock only — gold and silver are no longer booked (old bookings keep their label)
-            Forms\Components\Hidden::make('kind')->default('cash'),
-            // Board 2026-12-08: the booking is made against a scheme, at its minimum × 1 … 10.
-            Forms\Components\Select::make('plan_id')->label('Scheme')
-                ->options(fn (Get $get) => static::schemeOptions(static::formBranch($get)))
-                ->searchable()->required()->live()
-                ->afterStateUpdated(function (Forms\Set $set) {
-                    $set('multiple', null);
-                    $set('amount', null);
-                }),
-            Forms\Components\Select::make('multiple')->label('Booking value')
-                ->options(fn (Get $get) => collect(AdvanceBooking::valuesFor(Plan::find($get('plan_id'))))
-                    ->map(fn (float $value, int $k) => '₹' . Money::group($value) . ($k > 1 ? '  (' . $k . ' × minimum)' : '  (minimum)'))->all())
-                ->disabled(fn (Get $get) => blank($get('plan_id')))
-                ->native(false)->required()->live()
-                ->afterStateUpdated(fn (Forms\Set $set, Get $get) => $set('amount', static::advanceOf($get) ?: null)),
-            Forms\Components\TextInput::make('purpose')->label('Purpose')->required()->maxLength(255),
-            ...static::paymentFields('Advance paid now (₹) — ' . AdvanceBooking::ADVANCE_PCT . ' % of the booking value', booking: true),
+            Forms\Components\Grid::make(2)->schema([
+                Forms\Components\Select::make('branch_id')->label('Branch')
+                    ->options(fn () => Branch::fullOptions(true))
+                    ->visible(fn () => static::isHq())
+                    ->searchable()->required()->columnSpanFull(),
+                // user 2026-12-06: the fund is held as cash stock (old gold / silver bookings keep their label)
+                Forms\Components\Hidden::make('kind')->default('cash'),
+                Forms\Components\Select::make('plan_id')->label('Scheme')
+                    ->options(fn (Get $get) => static::schemeOptions(static::formBranch($get)))
+                    ->searchable()->required()->live()
+                    ->afterStateUpdated(function ($state, Forms\Set $set) {
+                        $min = (float) (Plan::find($state)?->min_value ?? 0);
+                        $set('target_amount', $min > 0 ? $min : null);
+                        $set('amount', $min > 0 ? AdvanceBooking::advanceFor($min) : null);
+                    }),
+                Forms\Components\TextInput::make('target_amount')->label('Booking value (₹)')
+                    ->numeric()->required()->prefix('₹')
+                    ->disabled(fn (Get $get) => blank($get('plan_id')))->dehydrated()
+                    ->minValue(fn (Get $get) => (float) (Plan::find($get('plan_id'))?->min_value ?? 0) ?: 1)
+                    ->maxValue(fn (Get $get) => (float) (Plan::find($get('plan_id'))?->max_value ?? 0) ?: null)
+                    ->live(onBlur: true)
+                    ->afterStateUpdated(fn (Forms\Set $set, Get $get) => $set('amount', static::advanceOf($get) ?: null)),
+                Forms\Components\TextInput::make('booker_name')->label('Booker name')->required()->maxLength(150),
+                Forms\Components\TextInput::make('booker_phone')->label('Booker phone number')->tel()->required()
+                    ->regex('/^\+?[0-9]{10,15}$/')->maxLength(20)
+                    ->validationMessages(['regex' => 'Enter the phone number in digits (10 to 15).']),
+            ]),
+            Forms\Components\Repeater::make('items')->label('Stock items expected to purchase')
+                ->schema([
+                    Forms\Components\Select::make('catalog_product_id')->label('Item')
+                        ->options(fn () => AdvanceBookingService::itemOptions())
+                        ->searchable()->required()->distinct()
+                        ->disableOptionsWhenSelectedInSiblingRepeaterItems()->columnSpan(3),
+                    Forms\Components\TextInput::make('quantity')->label('Units')->numeric()->integer()->minValue(1)->required()->default(1),
+                ])
+                ->columns(4)->defaultItems(0)->reorderable(false)->addActionLabel('Add item'),
+            Forms\Components\Grid::make(2)->schema(
+                static::paymentFields('Advance paid now (₹) — ' . AdvanceBooking::ADVANCE_PCT . ' % of the booking value', booking: true)),
+            Forms\Components\FileUpload::make('documents')->label('Documents — application form, Aadhaar, photograph, PAN')
+                ->multiple()->maxFiles(10)
+                ->disk('local')->directory('advance-booking-documents')->visibility('private')
+                ->acceptedFileTypes(['image/*', 'application/pdf'])->maxSize(10240)
+                ->downloadable(false)->openable(false)->appendFiles()
+                ->panelLayout('grid'),
         ];
     }
 
@@ -113,12 +139,12 @@ class AdvanceBookingResource extends BaseResource
                 . ' (minimum ₹' . Money::group((float) $p->min_value) . ')'])->all();
     }
 
-    /** The value picked on the booking form (scheme minimum × the multiple), 0 until both are chosen. */
+    /** The value typed on the booking form, 0 until a scheme is chosen. */
     public static function valueOf(Get|array $from): float
     {
         $read = fn (string $key) => is_array($from) ? ($from[$key] ?? null) : $from($key);
 
-        return (float) (AdvanceBooking::valuesFor(Plan::find($read('plan_id')))[(int) $read('multiple')] ?? 0);
+        return filled($read('plan_id')) ? round((float) $read('target_amount'), 2) : 0.0;
     }
 
     protected static function advanceOf(Get $get): float
@@ -137,7 +163,7 @@ class AdvanceBookingResource extends BaseResource
             Forms\Components\DatePicker::make('paid_on')->label('Paid on')->default(now())->maxDate(now())->required()->native(false),
             // Board 2026-12-08: every payment carries its receipt. Private disk; opened through
             // /admin/advance-booking-receipts (auth, branch-scoped).
-            Forms\Components\FileUpload::make('attachment')->label('Attachment (image / PDF)')
+            Forms\Components\FileUpload::make('attachment')->label('Payment receipt (image / PDF)')
                 ->disk('local')->directory('advance-booking-receipts')->visibility('private')
                 ->acceptedFileTypes(['image/*', 'application/pdf'])->maxSize(10240)
                 ->downloadable(false)->openable(false)
@@ -156,11 +182,28 @@ class AdvanceBookingResource extends BaseResource
                 Tables\Columns\TextColumn::make('branch.name')->label('Branch')->searchable()->toggleable(),
                 Tables\Columns\TextColumn::make('kind')->label('For')->badge()
                     ->formatStateUsing(fn ($state) => AdvanceBooking::KINDS[$state] ?? $state)
-                    ->description(fn (AdvanceBooking $r) => $r->kind === 'cash' ? null : $r->catalogProduct?->code),
+                    ->description(fn (AdvanceBooking $r) => $r->kind === 'cash' ? null : $r->catalogProduct?->code)
+                    ->toggleable(),
+                // Board 2026-12-09: who booked, what stock, which papers — all on the row.
+                Tables\Columns\TextColumn::make('booker_name')->label('Booker')->searchable()->sortable()->placeholder('—')->wrap(),
+                Tables\Columns\TextColumn::make('booker_phone')->label('Booker phone')->searchable()->placeholder('—'),
+                Tables\Columns\TextColumn::make('items')->label('Expected to purchase')
+                    ->state(fn (AdvanceBooking $r) => $r->itemLines() ?: null)
+                    ->listWithLineBreaks()->placeholder('—'),
+                Tables\Columns\TextColumn::make('documents')->label('Documents')
+                    ->state(fn (AdvanceBooking $r) => static::documentLinks($r))
+                    ->html()->placeholder('—'),
+                Tables\Columns\TextColumn::make('receipts')->label('Payment receipts')
+                    ->state(fn (AdvanceBooking $r) => ($links = $r->payments->filter(fn ($p) => filled($p->attachment))->values()
+                        ->map(fn ($p, $i) => '<a href="' . e(route('advance-booking.receipt', $p)) . '" target="_blank" class="text-primary-600 underline" '
+                            . 'style="margin-right:.5rem;white-space:nowrap">Receipt ' . ($i + 1) . '</a>')->implode(' ')) !== ''
+                        ? new \Illuminate\Support\HtmlString($links) : null)
+                    ->html()->placeholder('—'),
                 Tables\Columns\TextColumn::make('plan.code')->label('Scheme')->placeholder('—')->sortable()->toggleable()
                     ->description(fn (AdvanceBooking $r) => $r->plan ? Translatable::pick($r->plan->name) : null),
-                Tables\Columns\TextColumn::make('purpose')->searchable()->wrap(),
-                Tables\Columns\TextColumn::make('target_amount')->label('To collect')->baseMoney()->sortable(),
+                // the "purpose" of a booking made before 2026-12-09
+                Tables\Columns\TextColumn::make('purpose')->searchable()->wrap()->placeholder('—')->toggleable(isToggledHiddenByDefault: true),
+                Tables\Columns\TextColumn::make('target_amount')->label('Booking value')->baseMoney()->sortable(),
                 Tables\Columns\TextColumn::make('paid_amount')->label('Held by Head Office')->baseMoney()->sortable()
                     ->description(fn (AdvanceBooking $r) => $r->payments->count() . ' payment(s)'),
                 Tables\Columns\TextColumn::make('balance')->label('Balance')
@@ -188,7 +231,7 @@ class AdvanceBookingResource extends BaseResource
                 Tables\Filters\SelectFilter::make('kind')->label('For')->options(AdvanceBooking::KINDS),
             ])
             ->actions([
-                Tables\Actions\ViewAction::make()->modalWidth('3xl'),
+                Tables\Actions\ViewAction::make()->modalWidth('5xl'),
                 Tables\Actions\Action::make('top_up')->label('Top-up')->icon('heroicon-o-plus-circle')->color('primary')
                     ->modalHeading(fn (AdvanceBooking $r) => 'Top-up — ' . $r->booking_no . ' (₹' . Money::group($r->balance()) . ' left)')
                     ->modalWidth('md')
@@ -251,6 +294,18 @@ class AdvanceBookingResource extends BaseResource
             ->bulkActions([]);
     }
 
+    /** "Document 1 · Document 2 …" — each opens the file (private disk, auth + branch-scoped route). */
+    public static function documentLinks(AdvanceBooking $r): ?\Illuminate\Support\HtmlString
+    {
+        $docs = array_values((array) $r->documents);
+        if ($docs === []) {
+            return null;
+        }
+
+        return new \Illuminate\Support\HtmlString(collect($docs)->map(fn ($path, $i) => '<a href="' . e(route('advance-booking.document', [$r->id, $i]))
+            . '" target="_blank" class="text-primary-600 underline" style="margin-right:.5rem;white-space:nowrap">Document ' . ($i + 1) . '</a>')->implode(' '));
+    }
+
     public static function infolist(Infolist $infolist): Infolist
     {
         return $infolist->schema([
@@ -262,8 +317,14 @@ class AdvanceBookingResource extends BaseResource
                 Infolists\Components\TextEntry::make('kind')->label('For')->formatStateUsing(fn ($state) => AdvanceBooking::KINDS[$state] ?? $state),
                 Infolists\Components\TextEntry::make('plan.code')->label('Scheme')->placeholder('—')
                     ->formatStateUsing(fn ($state, AdvanceBooking $r) => trim($state . ' — ' . Translatable::pick($r->plan?->name ?? []), ' —')),
-                Infolists\Components\TextEntry::make('purpose')->columnSpanFull(),
-                Infolists\Components\TextEntry::make('target_amount')->label('To collect')->baseMoney(),
+                Infolists\Components\TextEntry::make('booker_name')->label('Booker name')->placeholder('—'),
+                Infolists\Components\TextEntry::make('booker_phone')->label('Booker phone number')->placeholder('—')->copyable(),
+                Infolists\Components\TextEntry::make('purpose')->placeholder('—')->visible(fn (AdvanceBooking $r) => filled($r->purpose)),
+                Infolists\Components\TextEntry::make('items')->label('Stock items expected to purchase')
+                    ->state(fn (AdvanceBooking $r) => $r->itemLines() ?: null)->listWithLineBreaks()->placeholder('—'),
+                Infolists\Components\TextEntry::make('documents')->label('Documents')
+                    ->state(fn (AdvanceBooking $r) => static::documentLinks($r))->html()->placeholder('—')->columnSpan(2),
+                Infolists\Components\TextEntry::make('target_amount')->label('Booking value')->baseMoney(),
                 Infolists\Components\TextEntry::make('paid_amount')->label('Held by Head Office')->baseMoney(),
                 Infolists\Components\TextEntry::make('balance')->label('Balance')->state(fn (AdvanceBooking $r) => '₹' . Money::group($r->balance())),
                 Infolists\Components\TextEntry::make('orderRequest.request_no')->label('Stock allocated on order')->placeholder('—'),
@@ -279,7 +340,7 @@ class AdvanceBookingResource extends BaseResource
                     Infolists\Components\TextEntry::make('paid_on')->label('Paid on')->date('d M Y'),
                     Infolists\Components\TextEntry::make('amount')->baseMoney(),
                     Infolists\Components\TextEntry::make('urn_no')->label('UTR / URN number')->copyable(),
-                    Infolists\Components\TextEntry::make('attachment')->label('Attachment')->placeholder('—')
+                    Infolists\Components\TextEntry::make('attachment')->label('Payment receipt')->placeholder('—')
                         ->formatStateUsing(fn () => 'Open')->color('primary')
                         ->url(fn (\App\Models\AdvanceBookingPayment $record) => $record->attachment ? route('advance-booking.receipt', $record) : null, true),
                 ]),

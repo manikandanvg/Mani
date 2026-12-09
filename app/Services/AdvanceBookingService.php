@@ -32,7 +32,8 @@ class AdvanceBookingService
         abort_unless(isset(AdvanceBooking::BOOKABLE[$kind]), 422, 'An advance booking is for cash stock only.');
         $target = round((float) ($data['target_amount'] ?? 0), 2);
         abort_if($target <= 0, 422, 'Enter the amount to be collected.');
-        abort_if(blank($data['purpose'] ?? null), 422, 'Say what the booking is for.');
+        // Board 2026-12-09: the booker's name and phone take the place of the free "purpose".
+        abort_if(blank($data['booker_name'] ?? null) && blank($data['purpose'] ?? null), 422, 'Enter the name of the person booking.');
 
         $cp = $kind === 'cash'
             ? CatalogProduct::where('material', 'cash')->where('is_active', true)->orderBy('id')->first()
@@ -46,22 +47,30 @@ class AdvanceBookingService
         if (filled($data['plan_id'] ?? null)) {
             $plan = \App\Models\Plan::where('is_active', true)->whereKey((int) $data['plan_id'])->first();
             abort_if(! $plan, 422, 'Pick the scheme being booked.');
-            $allowed = collect(AdvanceBooking::valuesFor($plan))->contains(fn (float $v) => abs($v - $target) < 0.005);
-            abort_unless($allowed, 422, 'The value booked must be the scheme minimum (₹' . Money::group((float) $plan->min_value)
-                . ') × 1 to ' . AdvanceBooking::MAX_MULTIPLE . '.');
+            // Board 2026-12-09: any value from the scheme minimum upwards (was: minimum × 1 … 10 only).
+            abort_if(($why = AdvanceBooking::valueBlock($plan, $target)) !== null, 422, (string) $why);
             $advance = AdvanceBooking::advanceFor($target);
             abort_if(round((float) ($data['amount'] ?? 0), 2) + 0.004 < $advance, 422,
                 'The advance is at least ' . AdvanceBooking::ADVANCE_PCT . ' % of the value booked — ₹' . Money::group($advance) . '.');
         }
 
-        return DB::transaction(function () use ($data, $kind, $target, $cp, $plan) {
+        // Board 2026-12-09: "Stock items expected to purchase" — a dummy cart of what the booker plans
+        // to buy later, so Head Office can prepare the stock once the booking is complete. It is
+        // only recorded: not priced, not checked against the value booked, not allocated.
+        $items = AdvanceBooking::cleanItems($data['items'] ?? []);
+
+        return DB::transaction(function () use ($data, $kind, $target, $cp, $plan, $items) {
             $booking = AdvanceBooking::create([
                 'booking_no' => 'ADV-' . str_pad((string) ((int) AdvanceBooking::max('id') + 1), 6, '0', STR_PAD_LEFT),
                 'branch_id' => (int) $data['branch_id'],
                 'kind' => $kind,
                 'catalog_product_id' => $cp->id,
                 'plan_id' => $plan?->id,
-                'purpose' => mb_substr(trim((string) $data['purpose']), 0, 255),
+                'purpose' => filled($data['purpose'] ?? null) ? mb_substr(trim((string) $data['purpose']), 0, 255) : null,
+                'booker_name' => filled($data['booker_name'] ?? null) ? mb_substr(trim((string) $data['booker_name']), 0, 150) : null,
+                'booker_phone' => filled($data['booker_phone'] ?? null) ? mb_substr(preg_replace('/[^0-9+]/', '', (string) $data['booker_phone']), 0, 20) : null,
+                'items' => $items ?: null,
+                'documents' => array_values(array_filter((array) ($data['documents'] ?? []))) ?: null,
                 'target_amount' => $target,
                 'status' => AdvanceBooking::STATUS_OPEN,
                 'requested_by' => $data['requested_by'] ?? auth()->id(),
@@ -113,6 +122,16 @@ class AdvanceBookingService
         });
     }
 
+    /** The gold / silver items a booking may list: every active coin / bar of the catalogue. */
+    public static function itemOptions(): array
+    {
+        return CatalogProduct::where('is_active', true)->whereIn('material', ['gold', 'silver'])
+            ->where('default_weight', '>', 0)->orderBy('material')->orderBy('default_weight')->get()
+            ->reject(fn (CatalogProduct $cp) => (bool) $cp->is_custom_order)
+            ->mapWithKeys(fn (CatalogProduct $cp) => [$cp->id => $cp->code . ' — ' . \App\Support\Translatable::pick($cp->name)
+                . ' (' . strtoupper((string) $cp->material) . ')'])->all();
+    }
+
     /**
      * What an approval today would give: cash = the whole fund as cash stock; gold / silver =
      * the whole pieces the fund buys at today's price, the rest to the branch Digi cash.
@@ -161,7 +180,7 @@ class AdvanceBookingService
                 'branch_id' => $booking->branch_id,
                 'lines' => [['catalog_product_id' => $booking->catalog_product_id, 'weight' => $q['weight']]],
                 'payment_type' => 'others',
-                'payment_remarks' => 'Advance booking ' . $booking->booking_no . ' — ' . $booking->purpose,
+                'payment_remarks' => 'Advance booking ' . $booking->booking_no . ' — ' . ($booking->booker_name ?: $booking->purpose),
             ], $by);
 
             if ($q['remainder'] > 0) {

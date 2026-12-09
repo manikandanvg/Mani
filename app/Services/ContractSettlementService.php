@@ -76,6 +76,10 @@ class ContractSettlementService
         if (in_array($contract->status, ['cancelled', 'force_closed'], true)) {
             return [];
         }
+        // carried over into a follow-on contract (board 2026-12-09): settled there, never here
+        if ($contract->carried_into_id !== null) {
+            return [];
+        }
         $rows = $contract->settlements()->get(['stage']);
         $done = $rows->pluck('stage')->all();
         if (in_array('final', $done, true) || $rows->contains(fn ($s) => $s->stage === null)) {
@@ -113,7 +117,7 @@ class ContractSettlementService
         $end = $contract->end_date;
         $cycle = (int) ($contract->plan?->settlement_cycle_months ?? 0);
         if (! $start || ! $end) {
-            return $end ? [$end->copy()] : [];
+            return ($d = self::settlementDate($contract)) ? [$d] : [];
         }
         $dates = [];
         if ($cycle > 0) {
@@ -127,7 +131,159 @@ class ContractSettlementService
         }
         $dates[] = $end->copy();   // the last settlement is always the contract's end
 
-        return $dates;
+        // Board 2026-12-09: Gold Saving settles one month after each of its dates.
+        $gap = self::settlementGapMonths($contract);
+
+        return $gap > 0 ? array_map(fn (Carbon $d) => $d->addMonthsNoOverflow($gap), $dates) : $dates;
+    }
+
+    /** Board 2026-12-09: the scheme whose ended contracts were "renewed" by opening a new contract. */
+    public const CARRY_OVER_PLAN_CODES = ['P202'];
+
+    /**
+     * The follow-on contracts an ended contract may have been carried into: the same distributor's
+     * later contracts of the same scheme, the nearest first.
+     *
+     * @return \Illuminate\Support\Collection<int, MemberContract>
+     */
+    public static function carryTargets(MemberContract $contract): \Illuminate\Support\Collection
+    {
+        if (! $contract->member_id || ! $contract->start_date
+            || ! in_array($contract->plan?->code, self::CARRY_OVER_PLAN_CODES, true)) {
+            return collect();
+        }
+
+        return MemberContract::where('member_id', $contract->member_id)->where('plan_id', $contract->plan_id)
+            ->whereKeyNot($contract->id)->whereNotIn('status', ['cancelled', 'force_closed'])
+            ->whereNull('carried_into_id')
+            ->whereDate('start_date', '>', $contract->start_date->toDateString())
+            ->orderBy('start_date')->orderBy('id')->get();
+    }
+
+    /** May this contract be marked as carried over? Ended, nothing settled on it, a follow-on exists. */
+    public static function canCarryOver(MemberContract $contract): bool
+    {
+        return $contract->carried_into_id === null
+            && ! in_array($contract->status, ['cancelled', 'force_closed'], true)
+            && self::isExpired($contract)
+            && ! $contract->settlements()->exists()
+            && self::carryTargets($contract)->isNotEmpty();
+    }
+
+    /**
+     * Board 2026-12-09 — the old amount was carried into the new contract (with a small top-up):
+     * the ended contract is closed WITHOUT a settlement and linked to its follow-on, which is
+     * settled in full at its own end. Nothing is paid, no QR, no wallet movement.
+     */
+    public function carryOver(MemberContract $contract, int $intoId, ?string $note = null, ?int $userId = null): MemberContract
+    {
+        return DB::transaction(function () use ($contract, $intoId, $note, $userId) {
+            $contract = MemberContract::with('plan')->whereKey($contract->id)->lockForUpdate()->firstOrFail();
+            abort_unless(self::canCarryOver($contract), 422, 'This contract cannot be carried over: it has not ended, it is already settled or carried over, or the distributor holds no later contract of the scheme.');
+            $into = self::carryTargets($contract)->firstWhere('id', $intoId);
+            abort_unless($into, 422, 'Pick the later contract of the same distributor and scheme that carries this amount.');
+
+            $contract->update([
+                'carried_into_id' => $into->id,
+                'carried_on' => Carbon::today()->toDateString(),
+                'carried_by' => $userId ?? auth()->id(),
+                'carried_note' => filled($note) ? mb_substr(trim((string) $note), 0, 255) : null,
+                'carried_from_status' => $contract->status,
+                'status' => 'closed',
+            ]);
+            $contract->bond?->update(['status' => 'closed']);
+
+            return $contract;
+        });
+    }
+
+    /** Take the mark back (a wrong follow-on was picked): the contract waits for its settlement again. */
+    public function undoCarryOver(MemberContract $contract): MemberContract
+    {
+        return DB::transaction(function () use ($contract) {
+            $contract = MemberContract::whereKey($contract->id)->lockForUpdate()->firstOrFail();
+            abort_unless($contract->carried_into_id !== null, 422, 'This contract is not carried over.');
+            $contract->update([
+                'status' => $contract->carried_from_status ?: 'closed',
+                'carried_into_id' => null, 'carried_on' => null, 'carried_by' => null, 'carried_note' => null, 'carried_from_status' => null,
+            ]);
+
+            return $contract;
+        });
+    }
+
+    /**
+     * Can Head Office settle this contract TODAY (board 2026-12-09)? The same rules as the buttons
+     * of the Settlements page, with the date added for a gold-QR scheme: one of its settlement
+     * dates must have come and still be unsettled.
+     */
+    public static function settleableNow(MemberContract $contract, ?Carbon $today = null): bool
+    {
+        $today ??= Carbon::today();
+        if ($contract->status === 'force_closed') {
+            return $contract->closure?->status === 'payable';
+        }
+        if (\App\Services\Rd\GoldSavingSettlementService::isGoldSaving($contract)) {
+            return \App\Services\Rd\GoldSavingSettlementService::canSettle($contract, $today);
+        }
+        if (! self::canGenerate($contract)) {
+            return false;
+        }
+        if (! self::settlesByQr($contract)) {
+            return true;
+        }
+        $reached = count(array_filter(self::milestones($contract), fn (Carbon $d) => $d->lte($today)));
+
+        return $contract->status === 'matured' || $reached > $contract->settlements()->count();
+    }
+
+    /**
+     * Board 2026-12-09 — a "Settlements" ticket is raised only when Head Office can actually settle
+     * something for that distributor. Null = it can; otherwise the message for whoever raises it.
+     */
+    public static function ticketBlock(?\App\Models\Member $member, ?Carbon $today = null): ?string
+    {
+        if (! $member) {
+            return 'Choose the distributor the settlement is for.';
+        }
+        $today ??= Carbon::today();
+        $who = trim($member->member_code . ' ' . $member->name);
+        $contracts = MemberContract::with(['plan', 'bond', 'closure'])->where('member_id', $member->id)
+            ->where('status', '!=', 'cancelled')->orderBy('end_date')->get();
+        if ($contracts->isEmpty()) {
+            return $who . ' has no contract — there is nothing to settle, so a settlement ticket cannot be raised.';
+        }
+        if ($contracts->contains(fn (MemberContract $c) => self::settleableNow($c, $today))) {
+            return null;
+        }
+        // nothing to settle today: say when the next one falls due
+        $next = $contracts->flatMap(fn (MemberContract $c) => collect($c->status === 'force_closed' ? [] : self::milestones($c))
+            ->filter(fn (Carbon $d) => $d->gt($today))
+            ->map(fn (Carbon $d) => ['on' => $d, 'no' => $c->contract_no, 'scheme' => $c->plan?->code]))
+            ->sortBy('on')->first();
+
+        return 'No settlement can be made for ' . $who . ' today, so a settlement ticket cannot be raised. '
+            . ($next
+                ? 'The next settlement date is ' . $next['on']->format('d M Y') . ' (contract ' . $next['no'] . ($next['scheme'] ? ', ' . $next['scheme'] : '')
+                    . ') — raise the ticket on or after that date.'
+                : 'Every contract of this distributor is already settled or closed.');
+    }
+
+    /** Board 2026-12-09: a G11 Gold Saving contract (PLUS 1 / 2 / 3) is settled this long after its end date. */
+    public const GOLD_SAVING_SETTLEMENT_GAP_MONTHS = 1;
+
+    public static function settlementGapMonths(MemberContract $contract): int
+    {
+        return \App\Services\Rd\GoldSavingSettlementService::isGoldSaving($contract) ? self::GOLD_SAVING_SETTLEMENT_GAP_MONTHS : 0;
+    }
+
+    /**
+     * The settlement date of a contract (board 2026-12-09): its end date — except G11 Gold Saving,
+     * which is settled one month after the end date. Null when the contract carries no end date.
+     */
+    public static function settlementDate(MemberContract $contract): ?Carbon
+    {
+        return $contract->end_date?->copy()->addMonthsNoOverflow(self::settlementGapMonths($contract));
     }
 
     public function generate(MemberContract $contract, float $amount, ?string $note, ?int $userId, ?Carbon $today = null): ContractSettlement

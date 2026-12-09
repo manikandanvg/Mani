@@ -294,8 +294,8 @@ class RdGoldQrTest extends TestCase
         ]);
 
         $content = $contract->fresh()->content;
-        $this->assertStringContainsString('PAID ' . $paidOn->format('d/m/Y'), $content);  // renewal date printed
-        $this->assertStringContainsString('RD Branch', $content);           // collecting branch printed
+        // board 2026-12-09: the chart runs across the page — the paid month shows the day it was paid
+        $this->assertStringContainsString($paidOn->format('d/m/Y'), $content);
         // joining row prints the real amount — guards the epin_value "0.00"-is-truthy bug
         $this->assertStringContainsString('1,500.00', $content);
     }

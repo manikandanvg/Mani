@@ -57,7 +57,12 @@ class RedemptionInvoiceResource extends BaseResource
             ->defaultSort('invoice_date', 'desc')
             ->columns([
                 // the old system's invoice number (Reference no) finds the invoice too (user 2026-11-16)
-                Tables\Columns\TextColumn::make('invoice_no')->label('Invoice')->searchable(['invoice_no', 'reference_no'])->sortable()
+                // Board 2026-12-09: the search box finds any detail of an invoice — see WideSearch.
+                Tables\Columns\TextColumn::make('invoice_no')->label('Invoice')->sortable()
+                    ->searchable(query: fn (\Illuminate\Database\Eloquent\Builder $query, string $search) => \App\Filament\Support\WideSearch::apply($query, $search, [
+                        'member' => ['member_code', 'name', 'phone'], 'branch' => ['name', 'city', 'phone', 'incharge'],
+                        'qr' => ['qr_code', 'invoice_no'], 'lines' => ['description'],
+                    ]))
                     ->description(fn (RedemptionInvoice $r) => $r->isResale() ? 'Re-sales invoice · ' . $r->salesReturn->return_no
                         : ($r->legacy_restock !== null && filled($r->reference_no) ? 'Ref ' . $r->reference_no : null)),
                 Tables\Columns\TextColumn::make('invoice_date')->label('Date')->date()->sortable(),
