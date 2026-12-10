@@ -29,7 +29,7 @@ class TrackEarning extends TrackPage
         return $form->schema([
             Forms\Components\Section::make()->columns(3)->schema([
                 Forms\Components\TextInput::make('query')
-                    ->label('Distributor code / phone')
+                    ->label('Distributor code / phone / name')
                     ->required(),
                 Forms\Components\DatePicker::make('from')->label('From')->native(false),
                 Forms\Components\DatePicker::make('to')->label('To')->native(false),
@@ -44,18 +44,29 @@ class TrackEarning extends TrackPage
         $this->sections = [];
         $this->searched = true;
 
-        $member = Member::query()
-            ->when(static::dealerBranchId(), fn ($qq, $b) => $qq->where('branch_id', $b))
-            ->where(fn ($w) => $w->where('member_code', $q)->orWhere('phone', $q))
-            ->first()
-            ?? Member::query()
-                ->when(static::dealerBranchId(), fn ($qq, $b) => $qq->where('branch_id', $b))
-                ->where('member_code', 'like', "%{$q}%")->first();
+        $matches = MemberTrail::search($q, static::dealerBranchId());
+        if ($matches->isEmpty()) {
+            if ($removed = MemberTrail::removedSection($q)) {
+                $this->sections[] = $removed;
+            }
 
-        if (! $member) {
             return;
         }
+        if ($matches->count() > 1) {
+            $this->sections[] = MemberTrail::matchesSection($matches);
+
+            return;
+        }
+        $member = $matches->first();
         $member->loadMissing(['branch', 'wallet', 'rank']);
+
+        // Support check (2026-12-10): where the money is — wallet, withdrawals on the way,
+        // commission still awaiting approval, future CBC and the deductions made.
+        $check = MemberTrail::findings($member, true);
+        $check['links'] = array_values(array_filter([
+            static::trackLink(TrackDistributor::class, __('Track Distributor'), $member->member_code),
+        ]));
+        $this->sections[] = $check;
 
         $range = fn ($query, string $col) => $query
             ->when($d['from'] ?? null, fn ($qq, $v) => $qq->whereDate($col, '>=', $v))
@@ -88,6 +99,7 @@ class TrackEarning extends TrackPage
             __('Period') => ($from || $to) ? trim(($from ? $this->dmy($from) : '…') . ' → ' . ($to ? $this->dmy($to) : '…')) : __('All time'),
         ]];
         $this->sections[] = CommissionTrail::summarySection($member, $from, $to, true);
+        $this->sections[] = MemberTrail::monthlySection($member, $from, $to);
         $this->sections[] = CommissionTrail::transactionsSection($member, $from, $to, 300);
 
         $streams = $range(CommissionLedger::where('member_id', $member->id), 'earned_on')
@@ -112,17 +124,16 @@ class TrackEarning extends TrackPage
             'columns' => [__('Status'), __('Entries'), __('Worth')],
             'rows' => $cbc->map(fn ($s) => [ucfirst((string) $s->status), (string) $s->c, $this->money($s->worth)])->all()];
 
-        // Wallet side: what actually left as withdrawals, and contract settlements received.
-        $withdrawals = $range(\App\Models\WalletWithdrawal::where('member_id', $member->id), 'created_at')
-            ->latest('id')->limit(50)->get();
-        if ($withdrawals->isNotEmpty()) {
-            $this->sections[] = ['heading' => __('Wallet withdrawals'),
-                'columns' => [__('Requested'), __('Amount'), __('Status'), __('Branch')],
-                'rows' => $withdrawals->map(fn ($w) => [
-                    $this->dmy($w->created_at), $this->money($w->amount), ucfirst(str_replace('_', ' ', (string) $w->status)),
-                    $w->branch_id ? \App\Models\Branch::find($w->branch_id)?->name : null,
-                ])->all(),
-                'totals' => [__('Total'), $this->money($withdrawals->sum('amount')), '', '']];
+        // Wallet side: each withdrawal with the stage it is at, the other wallet movements
+        // (settlements, Digi Market, bills paid from the wallet) and the Digi Market purse.
+        foreach (MemberTrail::withdrawalSections($member, $from, $to) as $s) {
+            $this->sections[] = $s;
+        }
+        if ($other = MemberTrail::otherWalletSection($member, $from, $to)) {
+            $this->sections[] = $other;
+        }
+        foreach (MemberTrail::digiSections($member, $from, $to) as $s) {
+            $this->sections[] = $s;
         }
     }
 }

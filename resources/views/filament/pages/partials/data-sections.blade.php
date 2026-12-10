@@ -85,6 +85,34 @@
 
 @foreach ($sections as $section)
     <x-filament::section :heading="$section['heading'] ?? null" :compact="true">
+        {{-- Support check (2026-12-10): the answers the desk reads out — red = blocked / action
+             needed, amber = waiting, green = fine, blue = for information. --}}
+        @if (! empty($section['findings']))
+            @php $tone = ['bad' => '#dc2626', 'warn' => '#d97706', 'ok' => '#16a34a', 'info' => '#2563eb']; @endphp
+            <ul class="space-y-2">
+                @foreach ($section['findings'] as $f)
+                    @php $c = $tone[$f['level'] ?? 'info'] ?? $tone['info']; @endphp
+                    <li style="border-left:4px solid {{ $c }};padding:.35rem .75rem;background:{{ $c }}0f;border-radius:.375rem;">
+                        <div class="text-sm font-semibold text-gray-900 dark:text-white">{{ $f['title'] ?? '' }}</div>
+                        @if (! empty($f['note']))
+                            <div class="mt-0.5 text-xs text-gray-700 dark:text-gray-300">{{ $f['note'] }}</div>
+                        @endif
+                    </li>
+                @endforeach
+            </ul>
+        @endif
+
+        {{-- Jump to the related Track screen with the search already filled. --}}
+        @if (! empty($section['links']))
+            <div class="{{ empty($section['findings']) ? 'mb-3' : 'mt-3' }} flex flex-wrap gap-2">
+                @foreach ($section['links'] as $link)
+                    <x-filament::button tag="a" size="xs" color="gray" icon="heroicon-m-arrow-top-right-on-square" :href="$link['url']">
+                        {{ $link['label'] }}
+                    </x-filament::button>
+                @endforeach
+            </div>
+        @endif
+
         @if (! empty($section['kv']))
             <dl class="grid grid-cols-2 gap-x-6 gap-y-4 md:grid-cols-4">
                 @foreach ($section['kv'] as $label => $value)
@@ -152,10 +180,19 @@
                             </tr>
                         </thead>
                         <tbody x-ref="tbody">
-                            @forelse ($section['rows'] as $row)
+                            @forelse ($section['rows'] as $ri => $row)
+                                @php $pick = $section['pick'][$ri] ?? null; @endphp
                                 <tr data-row class="border-b border-gray-100 last:border-0 dark:border-white/5">
                                     @foreach ($row as $cell)
-                                        <td class="whitespace-nowrap px-3 py-2 text-gray-900 dark:text-gray-100">{{ $cell === null || $cell === '' ? '—' : $cell }}</td>
+                                        <td class="whitespace-nowrap px-3 py-2 text-gray-900 dark:text-gray-100">
+                                            {{-- 'pick' rows: the first cell opens that record on this page --}}
+                                            @if ($loop->first && $pick !== null)
+                                                <button type="button" class="font-semibold underline" style="color:#ab222f"
+                                                        wire:click="pick(@js((string) $pick))">{{ $cell }}</button>
+                                            @else
+                                                {{ $cell === null || $cell === '' ? '—' : $cell }}
+                                            @endif
+                                        </td>
                                     @endforeach
                                 </tr>
                             @empty
@@ -169,7 +206,7 @@
                         {{-- Footer total (board 2026-11-15): stays put while the rows sort / page. A section
                              that brings its own totals keeps them; every other table gets the
                              automatic one, recalculated whenever the search box changes. --}}
-                        @if (empty($section['totals']))
+                        @if (empty($section['totals']) && empty($section['no_totals']))
                             <tfoot>
                                 <tr x-ref="autofoot" style="display:none" class="border-t-2 border-gray-300 dark:border-white/20">
                                     @foreach ($section['columns'] as $col)

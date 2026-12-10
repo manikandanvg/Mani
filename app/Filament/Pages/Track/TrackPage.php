@@ -40,7 +40,25 @@ abstract class TrackPage extends Page implements HasForms
 
     public function mount(): void
     {
-        $this->form->fill();
+        // ?q=… opens the page with the search done — how one Track screen links to another.
+        $q = trim((string) request()->query('q', ''));
+        $this->form->fill($q !== '' ? ['query' => $q] : []);
+        if ($q !== '') {
+            $this->lookup();
+        }
+    }
+
+    /** A row of a "several matches" table was clicked: search again for exactly that record. */
+    public function pick(string $value): void
+    {
+        $this->data['query'] = $value;
+        $this->lookup();
+    }
+
+    /** A link to another Track screen with its search filled in. */
+    protected static function trackLink(string $page, string $label, ?string $q): ?array
+    {
+        return filled($q) ? ['label' => $label, 'url' => $page::getUrl(['q' => $q])] : null;
     }
 
     protected function getFormActions(): array

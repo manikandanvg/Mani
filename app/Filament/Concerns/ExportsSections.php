@@ -28,6 +28,11 @@ trait ExportsSections
 
         // Road maps and footer totals export as ordinary rows.
         return array_map(function (array $s) {
+            if (! empty($s['findings'])) {
+                $s['columns'] = [__('Check'), __('Detail'), __('Level')];
+                $s['rows'] = array_map(fn ($f) => [$f['title'] ?? '', $f['note'] ?? '',
+                    ['bad' => __('Action needed'), 'warn' => __('Waiting'), 'ok' => __('OK')][$f['level'] ?? ''] ?? __('Info')], $s['findings']);
+            }
             if (! empty($s['timeline'])) {
                 $s['columns'] = [__('Step'), __('Date'), __('Branch / source'), __('Detail'), __('Status')];
                 $s['rows'] = array_map(fn ($t) => [
