@@ -203,6 +203,14 @@
                 <x-filament::button color="gray" type="button" wire:click="toggleStatus" wire:loading.attr="disabled">
                     {{ ($ticket->status === 'open' ? __('Close ticket') : __('Reopen')) . ($merged ? ' ' . $ticket->ticket_no : '') }}
                 </x-filament::button>
+                @php $openCount = $tickets->where('status', 'open')->count(); @endphp
+                @if ($merged && $openCount > 1)
+                    <x-filament::button color="danger" outlined type="button" icon="heroicon-o-check-badge"
+                                        wire:click="closeAll" wire:loading.attr="disabled"
+                                        wire:confirm="{{ __('Close all open tickets of this branch?') }}">
+                        {{ __('Close all tickets') }} ({{ $openCount }})
+                    </x-filament::button>
+                @endif
                 @if ($ticket->status === 'open')
                     <x-filament::button color="success" type="button" icon="heroicon-o-check-circle" wire:click="send(true)" wire:loading.attr="disabled">
                         {{ __('Send & close') }}

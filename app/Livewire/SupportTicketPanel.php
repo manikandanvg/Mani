@@ -158,6 +158,24 @@ class SupportTicketPanel extends Component implements HasForms
         $this->setStatus($ticket, $ticket->status === 'open' ? 'closed' : 'open');
     }
 
+    /**
+     * User 2026-12-12: "Close all tickets" — every OPEN ticket of the branch is closed in one click.
+     * Each one is closed the same way as by its own button (its distributor gets the usual
+     * "ticket resolved" notice).
+     */
+    public function closeAll(): void
+    {
+        abort_unless(static::isDesk(), 403);
+        $ticket = $this->ticket();
+        abort_unless((bool) $ticket->branch_id, 404);
+
+        SupportTicketResource::getEloquentQuery()->where('branch_id', $ticket->branch_id)->where('status', 'open')
+            ->orderBy('id')->get()
+            ->each(fn (SupportTicket $t) => $t->update(['status' => 'closed', 'closed_by' => auth()->id(), 'closed_at' => now()]));
+
+        $this->dispatch('support-ticket-changed');
+    }
+
     protected function setStatus(SupportTicket $ticket, string $status): void
     {
         $ticket->update($status === 'closed'
