@@ -31,7 +31,17 @@ class SupportChatPanel extends Component implements HasForms
         abort_unless(static::allowed(), 403);
         $this->threadId = $threadId;
         $this->form->fill();
-        app(SupportService::class)->markSupportRead($this->thread());
+        // the popup shows every chat of the phone number — the desk has read them all
+        $this->thread()->samePhone()->get()->each(fn (SupportThread $t) => app(SupportService::class)->markSupportRead($t));
+    }
+
+    /** Another chat of the same phone number becomes the one the reply goes to (user 2026-12-12). */
+    public function pick(int $id): void
+    {
+        abort_unless(static::allowed(), 403);
+        abort_unless($this->thread()->samePhone()->whereKey($id)->exists(), 404);
+        $this->threadId = $id;
+        $this->form->fill();
     }
 
     /** Head Office and the support desk only — never a dealer login. */
@@ -112,11 +122,15 @@ class SupportChatPanel extends Component implements HasForms
     public function render()
     {
         $thread = $this->thread();
+        // merged by phone number: every chat of the number reads as ONE conversation
+        $threads = $thread->samePhone()->with('owner')->orderBy('id')->get()->keyBy('id');
 
         return view('livewire.support-chat-panel', [
             'thread' => $thread,
+            'threads' => $threads,
             'facts' => \App\Services\Support\SupportBot::factsFor($thread),
-            'messages' => $thread->messages()->with('supportUser')->orderBy('created_at')->orderBy('id')->get(),
+            'messages' => \App\Models\SupportMessage::whereIn('thread_id', $threads->keys())->with('supportUser')
+                ->orderBy('created_at')->orderBy('id')->get(),
         ]);
     }
 }

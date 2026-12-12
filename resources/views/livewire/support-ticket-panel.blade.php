@@ -6,9 +6,8 @@
     $fromDesk = fn ($user) => $user !== null && ! $user->isDistributor();
     $who = fn ($user) => $user === null ? '—' : ($fromDesk($user) ? 'HQ · ' . $user->name : $user->name);
     $bubble = fn (bool $mine) => $mine ? 'background:#ab222f;color:#fff' : 'background:rgba(0,0,0,0.06)';
-    $files = collect($ticket->attachments ?? []);
     $isImage = fn ($path) => in_array(strtolower(pathinfo((string) $path, PATHINFO_EXTENSION)), ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'], true);
-    $openerMine = $fromDesk($ticket->opener) === $isDesk;
+    $merged = $tickets->count() > 1;   // Head Office: the branch's tickets as one conversation
     $kind = fn ($path) => $isImage($path) ? 'image'
         : (in_array(strtolower(pathinfo((string) $path, PATHINFO_EXTENSION)), ['pdf', 'txt'], true) ? 'frame'
         : (in_array(strtolower(pathinfo((string) $path, PATHINFO_EXTENSION)), ['mp4', 'webm'], true) ? 'video'
@@ -20,6 +19,7 @@
     {{-- What / who --}}
     <div class="flex flex-wrap items-center justify-between gap-2 text-sm">
         <div class="flex flex-wrap items-center gap-2">
+            <span class="font-semibold text-gray-900 dark:text-white">{{ $ticket->ticket_no }}</span>
             <x-filament::badge color="gray">{{ SupportTicket::CATEGORIES[$ticket->category] ?? $ticket->category }}</x-filament::badge>
             <x-filament::badge :color="match ($ticket->priority) { 'urgent' => 'danger', 'high' => 'warning', 'low' => 'gray', default => 'info' }">
                 {{ SupportTicket::PRIORITIES[$ticket->priority] ?? $ticket->priority }}
@@ -49,31 +49,7 @@
     </div>
 
     {{-- Attachments — a click previews the file here, over the popup. --}}
-    @if ($files->isNotEmpty())
-        <div class="rounded-xl border border-gray-200 bg-gray-50 px-4 py-2 text-sm dark:border-white/10 dark:bg-white/5">
-            <div class="mb-2 font-semibold text-gray-700 dark:text-gray-200">{{ __('Attachments') }} ({{ $files->count() }})</div>
-            <div class="flex flex-wrap gap-2">
-                @foreach ($files as $i => $path)
-                    @php
-                        $url = route('ticket.attachment', [$ticket->id, $i]);
-                        $type = $kind($path);
-                        $label = __('File') . ' ' . ($i + 1) . ' · ' . strtoupper(pathinfo((string) $path, PATHINFO_EXTENSION));
-                    @endphp
-                    <button type="button" title="{{ $label }}"
-                            @click="preview = { url: @js($url), type: @js($type), name: @js($label) }"
-                            style="display:flex;flex-direction:column;align-items:center;gap:.25rem;padding:.35rem;border-radius:.6rem;border:1px solid rgba(128,128,128,.35);background:rgba(128,128,128,.08);cursor:zoom-in">
-                        @if ($type === 'image')
-                            <img src="{{ $url }}" alt="" loading="lazy" onerror="this.style.display='none'"
-                                 style="height:84px;max-width:140px;object-fit:cover;border-radius:.4rem">
-                        @else
-                            <x-filament::icon icon="heroicon-o-document-text" class="h-10 w-10 text-gray-400" />
-                        @endif
-                        <span class="text-xs text-gray-600 dark:text-gray-300">{{ $label }}</span>
-                    </button>
-                @endforeach
-            </div>
-        </div>
-
+    {{-- (the files sit inside each ticket's first bubble, below) --}}
         <template x-teleport="body">
             <div x-show="preview" x-cloak @click.self="preview = null"
                  style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.82);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:1rem;gap:.6rem">
@@ -100,6 +76,30 @@
                 </template>
             </div>
         </template>
+
+    {{-- Numbers of the tickets folded into this one by "Merge branch tickets". --}}
+    @if (! empty($ticket->merged_ticket_nos))
+        <div class="text-xs text-gray-500 dark:text-gray-400">
+            {{ __('Past ticket numbers') }}: <span class="font-medium text-gray-700 dark:text-gray-200">{{ implode(', ', $ticket->merged_ticket_nos) }}</span>
+        </div>
+    @endif
+
+    {{-- Merged by branch (2026-12-12): the branch's ticket numbers — a click picks the ticket the reply / close goes to. --}}
+    @if ($merged)
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="text-gray-500 dark:text-gray-400">{{ __('Branch tickets') }}</span>
+            @if ($earlier > 0)
+                <span class="text-gray-400">+{{ $earlier }} {{ __('earlier') }}</span>
+            @endif
+            @foreach ($tickets as $t)
+                @php $on = $t->id === $ticket->id; @endphp
+                <button type="button" wire:click="pick({{ $t->id }})" wire:loading.attr="disabled"
+                        title="{{ $t->subject }}"
+                        style="padding:.2rem .65rem;border-radius:999px;font-weight:600;border:1px solid {{ $on ? '#ab222f' : ($t->status === 'open' ? '#d97706' : 'rgba(128,128,128,.45)') }};{{ $on ? 'background:#ab222f;color:#fff' : 'background:transparent' . ($t->status === 'open' ? ';color:#d97706' : '') }}">
+                    {{ $t->ticket_no }} · {{ $t->status === 'open' ? __('Open') : __('Closed') }}
+                </button>
+            @endforeach
+        </div>
     @endif
 
     {{-- Case card: the distributor's own figures, for the desk only — never sent to anyone. --}}
@@ -126,21 +126,67 @@
         class="rounded-xl border border-gray-200 bg-white p-4 dark:border-white/10 dark:bg-gray-900"
         style="max-height: 46vh; min-height: 200px; overflow-y: auto;"
     >
-        <div class="mb-2 flex {{ $openerMine ? 'justify-end' : 'justify-start' }}">
-            <div class="icl-chat-bubble max-w-[80%] rounded-2xl px-4 py-2 text-sm leading-snug" style="{{ $bubble($openerMine) }}">
-                <div class="mb-0.5 text-[11px] opacity-70">{{ $who($ticket->opener) }} · {{ $when($ticket->created_at) }}</div>
-                <div class="font-semibold" style="white-space: pre-wrap; overflow-wrap: anywhere;">{{ $ticket->subject }}</div>
-            </div>
-        </div>
+        @foreach ($tickets as $t)
+            @php
+                $openerMine = $fromDesk($t->opener) === $isDesk;
+                $files = collect($t->attachments ?? []);
+            @endphp
 
-        @foreach ($replies as $r)
-            @php $mine = $fromDesk($r->user) === $isDesk; @endphp
-            <div class="mb-2 flex {{ $mine ? 'justify-end' : 'justify-start' }}">
-                <div class="icl-chat-bubble max-w-[80%] rounded-2xl px-4 py-2 text-sm leading-snug" style="{{ $bubble($mine) }};overflow-wrap:anywhere">
-                    <div class="mb-0.5 text-[11px] opacity-70">{{ $who($r->user) }} · {{ $when($r->created_at) }}</div>
-                    {!! \App\Livewire\SupportTicketPanel::bodyHtml($r) !!}
+            {{-- where one ticket ends and the next begins: its number, what it asks, open / closed --}}
+            @if ($merged)
+                <div wire:key="ticket-mark-{{ $t->id }}" class="my-3 flex items-center gap-2 text-[11px] text-gray-500 dark:text-gray-400">
+                    <span style="flex:1;height:1px;background:rgba(128,128,128,.3)"></span>
+                    <span style="padding:.1rem .6rem;border-radius:999px;border:1px solid rgba(128,128,128,.35);{{ $t->id === $ticket->id ? 'color:#ab222f;border-color:#ab222f;font-weight:700' : '' }}">
+                        {{ $t->ticket_no }} · {{ SupportTicket::CATEGORIES[$t->category] ?? $t->category }}
+                        · {{ $t->status === 'open' ? __('Open') : __('Closed') . ($t->closed_at ? ' ' . $when($t->closed_at) : '') }}
+                    </span>
+                    <span style="flex:1;height:1px;background:rgba(128,128,128,.3)"></span>
+                </div>
+            @endif
+
+            <div class="mb-2 flex {{ $openerMine ? 'justify-end' : 'justify-start' }}">
+                <div class="icl-chat-bubble max-w-[80%] rounded-2xl px-4 py-2 text-sm leading-snug" style="{{ $bubble($openerMine) }}">
+                    <div class="mb-0.5 text-[11px] opacity-70">
+                        {{ $who($t->opener) }} · {{ $when($t->created_at) }}
+                        @if ($merged && $t->member) · {{ $t->member->member_code }} @endif
+                    </div>
+                    <div class="font-semibold" style="white-space: pre-wrap; overflow-wrap: anywhere;">{{ $t->subject }}</div>
+
+                    {{-- the ticket's files — a click previews the file here, over the popup --}}
+                    @if ($files->isNotEmpty())
+                        <div class="mt-2 flex flex-wrap gap-2">
+                            @foreach ($files as $i => $path)
+                                @php
+                                    $url = route('ticket.attachment', [$t->id, $i]);
+                                    $type = $kind($path);
+                                    $label = __('File') . ' ' . ($i + 1) . ' · ' . strtoupper(pathinfo((string) $path, PATHINFO_EXTENSION));
+                                @endphp
+                                <button type="button" title="{{ $label }}"
+                                        @click="preview = { url: @js($url), type: @js($type), name: @js($t->ticket_no . ' · ' . $label) }"
+                                        style="display:flex;flex-direction:column;align-items:center;gap:.2rem;padding:.3rem;border-radius:.6rem;border:1px solid rgba(128,128,128,.35);background:rgba(255,255,255,.85);color:#374151;cursor:zoom-in">
+                                    @if ($type === 'image')
+                                        <img src="{{ $url }}" alt="" loading="lazy" onerror="this.style.display='none'"
+                                             style="height:64px;max-width:110px;object-fit:cover;border-radius:.4rem">
+                                    @else
+                                        <x-filament::icon icon="heroicon-o-document-text" class="h-8 w-8 text-gray-400" />
+                                    @endif
+                                    <span style="font-size:.7rem">{{ $label }}</span>
+                                </button>
+                            @endforeach
+                        </div>
+                    @endif
                 </div>
             </div>
+
+            @foreach ($t->replies as $r)
+                @php $mine = $fromDesk($r->user) === $isDesk; @endphp
+                <div class="mb-2 flex {{ $mine ? 'justify-end' : 'justify-start' }}">
+                    <div class="icl-chat-bubble max-w-[80%] rounded-2xl px-4 py-2 text-sm leading-snug" style="{{ $bubble($mine) }};overflow-wrap:anywhere">
+                        <div class="mb-0.5 text-[11px] opacity-70">{{ $who($r->user) }} · {{ $when($r->created_at) }}</div>
+                        {!! \App\Livewire\SupportTicketPanel::bodyHtml($r) !!}
+                    </div>
+                </div>
+            @endforeach
         @endforeach
     </div>
 
@@ -155,7 +201,7 @@
                     {{ __('Edit details') }}
                 </x-filament::button>
                 <x-filament::button color="gray" type="button" wire:click="toggleStatus" wire:loading.attr="disabled">
-                    {{ $ticket->status === 'open' ? __('Close ticket') : __('Reopen') }}
+                    {{ ($ticket->status === 'open' ? __('Close ticket') : __('Reopen')) . ($merged ? ' ' . $ticket->ticket_no : '') }}
                 </x-filament::button>
                 @if ($ticket->status === 'open')
                     <x-filament::button color="success" type="button" icon="heroicon-o-check-circle" wire:click="send(true)" wire:loading.attr="disabled">
@@ -164,7 +210,7 @@
                 @endif
             @endif
             <x-filament::button type="submit" icon="heroicon-o-paper-airplane" wire:loading.attr="disabled">
-                {{ __('Send reply') }}
+                {{ __('Send reply') . ($merged ? ' · ' . $ticket->ticket_no : '') }}
             </x-filament::button>
         </div>
     </form>

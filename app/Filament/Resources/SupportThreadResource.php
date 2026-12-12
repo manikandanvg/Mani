@@ -48,17 +48,39 @@ class SupportThreadResource extends BaseResource
             ->withExists(['messages as staff_replied' => fn ($q) => $q->where('sender', 'support')
                 ->where('source', '!=', \App\Services\Support\SupportBot::SOURCE)])
             ->addSelect(['last_body' => \App\Models\SupportMessage::select('body')
-                ->whereColumn('thread_id', 'support_threads.id')->latest('id')->limit(1)]);
+                ->whereColumn('thread_id', 'support_threads.id')->latest('id')->limit(1)])
+            // how many chats (of the same status) this phone number has — one line stands for them all
+            ->when(SupportThread::hasPhoneColumn(), fn ($q) => $q->addSelect(['phone_chats' => \Illuminate\Support\Facades\DB::table('support_threads as t3')
+                ->selectRaw('count(*)')->whereColumn('t3.phone', 'support_threads.phone')->whereColumn('t3.status', 'support_threads.status')]));
+    }
+
+    /**
+     * User 2026-12-12: the list is merged BY PHONE NUMBER — the chats of one number (several
+     * distributor IDs, or a distributor who is also a customer) are ONE line: the chat that waits
+     * for the desk, else the one written in last. The popup shows them all as one conversation.
+     * Nothing is removed; a search or a filter other than Open / Closed lists every chat again.
+     */
+    public static function onePerPhone(\Illuminate\Database\Eloquent\Builder $query, mixed $livewire): \Illuminate\Database\Eloquent\Builder
+    {
+        if (! SupportThread::hasPhoneColumn() || SupportTicketResource::tableNarrowed($livewire, ['status'])) {
+            return $query;
+        }
+
+        return $query->where(fn ($w) => $w->whereNull('support_threads.phone')->orWhereRaw(
+            'support_threads.id = (select t2.id from support_threads t2 where t2.phone = support_threads.phone'
+            . ' and t2.status = support_threads.status order by t2.needs_staff desc, t2.last_message_at desc, t2.id desc limit 1)'));
     }
 
     public static function table(Table $table): Table
     {
         return $table
             ->defaultSort('last_message_at', 'desc')
+            ->modifyQueryUsing(fn (\Illuminate\Database\Eloquent\Builder $query) => static::onePerPhone($query, $table->getLivewire()))
             ->columns([
                 Tables\Columns\TextColumn::make('owner_label')
                     ->label('From')
                     ->state(fn (SupportThread $r) => static::ownerLabel($r))
+                    ->description(fn (SupportThread $r) => (int) ($r->phone_chats ?? 0) > 1 ? $r->phone_chats . ' ' . __('chats on this number') : null)
                     // User 2026-11-20: find a chat by the person's name, phone number or distributor ID
                     ->searchable(query: fn (\Illuminate\Database\Eloquent\Builder $query, string $search) => static::searchOwner($query, $search)),
                 // Triage (2026-11-18): what the chat is about, worked out from the user's own words

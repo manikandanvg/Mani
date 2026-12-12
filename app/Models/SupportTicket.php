@@ -22,7 +22,16 @@ class SupportTicket extends Model
     protected $casts = [
         'closed_at' => 'datetime',
         'attachments' => 'array',
+        'merged_ticket_nos' => 'array',   // numbers of the tickets folded into this one ("Merge branch tickets")
     ];
+
+    /** False until migration 2026_12_12_000200 has run. */
+    public static function hasMergedColumn(): bool
+    {
+        static $has = null;
+
+        return $has ??= \Illuminate\Support\Facades\Schema::hasColumn('support_tickets', 'merged_ticket_nos');
+    }
 
     public const CATEGORIES = [
         'general' => 'General',
@@ -79,6 +88,12 @@ class SupportTicket extends Model
     public static function nextTicketNo(): string
     {
         $last = (int) str_replace('TKT-', '', (string) static::query()->lockForUpdate()->max('ticket_no'));
+        // a number folded into another ticket is never given out again
+        if (static::hasMergedColumn()) {
+            $merged = static::query()->whereNotNull('merged_ticket_nos')->pluck('merged_ticket_nos')->flatten()
+                ->map(fn ($no) => (int) str_replace('TKT-', '', (string) $no))->max();
+            $last = max($last, (int) $merged);
+        }
 
         return sprintf('TKT-%06d', $last + 1);
     }
@@ -113,7 +128,13 @@ class SupportTicket extends Model
         return $this->hasMany(SupportTicketReply::class, 'ticket_id');
     }
 
-    /** The newest reply — the list shows who spoke last, so the desk sees what waits for it. */
+    /** Every ticket of this ticket's branch, itself included (the list is one line per branch). */
+    public function branchTickets(): HasMany
+    {
+        return $this->hasMany(self::class, 'branch_id', 'branch_id');
+    }
+
+    /** The newest reply —the list shows who spoke last, so the desk sees what waits for it. */
     public function latestReply(): \Illuminate\Database\Eloquent\Relations\HasOne
     {
         return $this->hasOne(SupportTicketReply::class, 'ticket_id')->latestOfMany();

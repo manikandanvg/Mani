@@ -12,6 +12,22 @@
         </x-filament::badge>
     </div>
 
+    {{-- Merged by phone number (2026-12-12): the number's chats — a click picks the one the reply goes to. --}}
+    @if ($threads->count() > 1)
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="text-gray-500 dark:text-gray-400">{{ __('Chats on this number') }}</span>
+            @foreach ($threads as $t)
+                @php $on = $t->id === $thread->id; @endphp
+                <button type="button" wire:click="pick({{ $t->id }})" wire:loading.attr="disabled"
+                        style="padding:.2rem .65rem;border-radius:999px;font-weight:600;border:1px solid {{ $on ? '#ab222f' : 'rgba(128,128,128,.45)' }};{{ $on ? 'background:#ab222f;color:#fff' : 'background:transparent' }}">
+                    {{ \App\Filament\Resources\SupportThreadResource::ownerLabel($t) }}
+                    @if ($t->owner?->member_code) · {{ $t->owner->member_code }} @endif
+                    · {{ $t->status === 'open' ? __('Open') : __('Closed') }}
+                </button>
+            @endforeach
+        </div>
+    @endif
+
     {{-- Case card (2026-11-18): the member's own figures, for the desk only — never sent to anyone. --}}
     @if (! empty($facts))
         <details class="rounded-xl border border-gray-200 bg-gray-50 px-4 py-2 text-sm dark:border-white/10 dark:bg-white/5" open>
@@ -42,7 +58,7 @@
                 <div class="icl-chat-bubble max-w-[80%] rounded-2xl px-4 py-2 text-sm leading-snug"
                      style="{{ $isSupport ? 'background:#ab222f;color:#fff' : 'background:rgba(0,0,0,0.06)' }}">
                     <div class="mb-0.5 text-[11px] opacity-70">
-                        {{ $isSupport ? ('HQ' . ($m->source === 'bot' ? ' · ' . __('Auto reply') : ($m->supportUser ? ' · ' . $m->supportUser->name : ''))) :\App\Filament\Resources\SupportThreadResource::ownerLabel($thread) }}
+                        {{ $isSupport ? ('HQ' . ($m->source === 'bot' ? ' · ' . __('Auto reply') : ($m->supportUser ? ' · ' . $m->supportUser->name : ''))) :\App\Filament\Resources\SupportThreadResource::ownerLabel($threads[$m->thread_id] ?? $thread) }}
                         · {{ optional($m->created_at)->timezone(config('app.timezone'))->format('d M, h:i A') }}
                     </div>
                     @if ($isSupport && filled($m->body_html))

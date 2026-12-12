@@ -42,6 +42,47 @@ class SupportTicketPanel extends Component implements HasForms
         return SupportTicketResource::getEloquentQuery()->findOrFail($this->ticketId);
     }
 
+    /** How many of a branch's newest tickets the popup reads as one conversation. */
+    public const HISTORY = 40;
+
+    /**
+     * User 2026-12-12: Head Office reads the BRANCH, not one ticket — every ticket of the ticket's
+     * branch, oldest first, with its number, files and replies, as one conversation like the
+     * Support Chat. A dealer (and a ticket with no branch) reads the one ticket, as before.
+     *
+     * @return \Illuminate\Support\Collection<int, SupportTicket>
+     */
+    public function conversation(SupportTicket $ticket): \Illuminate\Support\Collection
+    {
+        $with = ['member', 'branch', 'opener.roles', 'assignee', 'closer',
+            'replies' => fn ($q) => $q->with('user.roles')->orderBy('created_at')->orderBy('id')];
+
+        if (! static::isDesk() || ! $ticket->branch_id) {
+            return collect([$ticket->load($with)]);
+        }
+
+        $all = SupportTicketResource::getEloquentQuery()->where('branch_id', $ticket->branch_id)
+            ->with($with)->latest('id')->limit(self::HISTORY)->get();
+        if (! $all->contains('id', $ticket->id)) {
+            $all->push($ticket->load($with));   // an old ticket found by a search: shown with the newest
+        }
+
+        return $all->sortBy('id')->values();
+    }
+
+    /** Another ticket of the same branch becomes the one the reply / close goes to. */
+    public function pick(int $id): void
+    {
+        abort_unless(static::isDesk(), 403);
+        $current = $this->ticket();
+        $target = SupportTicketResource::getEloquentQuery()->findOrFail($id);
+        abort_unless($current->branch_id && (int) $target->branch_id === (int) $current->branch_id, 404);
+
+        $this->ticketId = $target->id;
+        $this->suggestedKey = null;
+        $this->form->fill();
+    }
+
     /** Head Office / support desk (closing and reopening stay theirs). */
     public static function isDesk(): bool
     {
@@ -136,14 +177,17 @@ class SupportTicketPanel extends Component implements HasForms
 
     public function render()
     {
-        $ticket = $this->ticket()->load(['member', 'branch', 'opener.roles', 'assignee', 'closer']);
+        $tickets = $this->conversation($this->ticket());
+        $ticket = $tickets->firstWhere('id', $this->ticketId);
 
         return view('livewire.support-ticket-panel', [
-            'ticket' => $ticket,
+            'ticket' => $ticket,     // the one the reply / close goes to
+            'tickets' => $tickets,   // the conversation: the branch's tickets (one for a dealer)
+            'earlier' => static::isDesk() && $ticket->branch_id
+                ? max(0, SupportTicketResource::getEloquentQuery()->where('branch_id', $ticket->branch_id)->count() - $tickets->count()) : 0,
             'isDesk' => static::isDesk(),
             'facts' => static::isDesk() && $ticket->member
                 ? \App\Services\Support\SupportBot::factsForMember($ticket->member) : [],
-            'replies' => $ticket->replies()->with('user.roles')->orderBy('created_at')->orderBy('id')->get(),
         ]);
     }
 }

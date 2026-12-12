@@ -14,6 +14,39 @@ class ListSupportTickets extends ListRecords
     protected function getHeaderActions(): array
     {
         return [
+            // User 2026-12-12: the ticket twin of "Merge duplicate chats" — by branch.
+            \Filament\Actions\Action::make('merge_branch_tickets')
+                ->label('Merge branch tickets')
+                ->icon('heroicon-o-arrows-pointing-in')
+                ->color('warning')
+                ->visible(fn () => ! SupportTicketResource::forDealer() && \App\Models\SupportTicket::hasMergedColumn())
+                ->requiresConfirmation()
+                ->modalHeading('Merge branch tickets')
+                ->modalDescription(function () {
+                    $svc = app(\App\Services\Support\TicketMergeService::class);
+                    $open = $svc->groups();
+                    $all = $svc->groups(true);
+                    if ($all->isEmpty()) {
+                        return 'No branch has more than one ticket.';
+                    }
+
+                    return $open->count() . ' branch(es) have more than one OPEN ticket (' . $open->sum->count() . ' tickets); counting closed tickets too, '
+                        . $all->count() . ' branch(es) have ' . $all->sum->count() . ' tickets between them. '
+                        . 'Each branch\'s tickets become ONE ticket with the whole conversation in the order it was written; '
+                        . 'the past ticket numbers stay on it. No message is sent. This cannot be undone.';
+                })
+                ->form([
+                    \Filament\Forms\Components\Checkbox::make('with_closed')
+                        ->label('Also merge each branch\'s CLOSED tickets (the whole history in one ticket)')
+                        ->default(false),
+                ])
+                ->action(function (array $data) {
+                    $r = app(\App\Services\Support\TicketMergeService::class)->mergeAll((bool) ($data['with_closed'] ?? false));
+                    \Filament\Notifications\Notification::make()->success()
+                        ->title($r['removed'] ? "{$r['removed']} ticket(s) merged — {$r['branches']} branch(es) now have one ticket each" : 'Nothing to merge')
+                        ->send();
+                    $this->resetPage();
+                }),
             \Filament\Actions\CreateAction::make(),
         ];
     }
@@ -35,9 +68,9 @@ class ListSupportTickets extends ListRecords
             // NB: the parameter MUST be named $query — Filament injects it by name,
             // and a mis-named param silently receives a model-less Builder instead.
             'open' => Tab::make(__('Open'))
-                ->modifyQueryUsing(fn (Builder $query) => $query->where('status', 'open')),
+                ->modifyQueryUsing(fn (Builder $query) => SupportTicketResource::onePerBranch($query->where('status', 'open'), 'open', $this)),
             'closed' => Tab::make(__('Closed'))
-                ->modifyQueryUsing(fn (Builder $query) => $query->where('status', 'closed')),
+                ->modifyQueryUsing(fn (Builder $query) => SupportTicketResource::onePerBranch($query->where('status', 'closed'), 'closed', $this)),
         ];
     }
 

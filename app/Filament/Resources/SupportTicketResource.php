@@ -110,6 +110,43 @@ class SupportTicketResource extends BaseResource
         ];
     }
 
+    /**
+     * Is the list narrowed by a search or a filter? A merged list (tickets: one line per branch,
+     * chats: one line per phone number) lists every row again while it is, so nothing that
+     * matches is hidden behind another row. $ignore = filters that do not count.
+     */
+    public static function tableNarrowed(mixed $livewire, array $ignore = []): bool
+    {
+        return filled($livewire->tableSearch ?? null)
+            || static::anyFilled($livewire->tableColumnSearches ?? [])
+            || static::anyFilled(\Illuminate\Support\Arr::except((array) ($livewire->tableFilters ?? []), $ignore));
+    }
+
+    /** Is anything set, at any depth (a filter's state is nested arrays)? */
+    protected static function anyFilled(mixed $value): bool
+    {
+        return is_array($value)
+            ? collect($value)->contains(fn ($v) => static::anyFilled($v))
+            : filled($value) && $value !== false;
+    }
+
+    /**
+     * User 2026-12-12: Head Office's list is merged BY BRANCH — the tickets of one branch are ONE
+     * line (its newest ticket of the tab), and the popup reads all of them, past ticket numbers
+     * included, as one conversation. Nothing is removed: every ticket keeps its own number, files
+     * and open / closed state. A dealer's list is its own branch already and stays as it was.
+     */
+    public static function onePerBranch(\Illuminate\Database\Eloquent\Builder $query, string $status, mixed $livewire): \Illuminate\Database\Eloquent\Builder
+    {
+        if (static::forDealer() || static::tableNarrowed($livewire)) {
+            return $query;
+        }
+
+        return $query->where(fn ($w) => $w->whereNull('support_tickets.branch_id')->orWhereRaw(
+            'support_tickets.id = (select max(t2.id) from support_tickets t2 where t2.branch_id = support_tickets.branch_id and t2.status = ?)',
+            [$status]));
+    }
+
     public static function form(Form $form): Form
     {
         return $form->schema([
@@ -193,9 +230,32 @@ class SupportTicketResource extends BaseResource
 
         return $table
             ->defaultSort('created_at', 'desc')
-            ->modifyQueryUsing(fn (\Illuminate\Database\Eloquent\Builder $query) => $query->with('latestReply.user.roles'))
+            ->modifyQueryUsing(fn (\Illuminate\Database\Eloquent\Builder $query) => $query->with('latestReply.user.roles')
+                ->when(! static::forDealer(), fn ($q) => $q->with('branchTickets:id,branch_id,ticket_no,status')))
             ->columns([
-                Tables\Columns\TextColumn::make('ticket_no')->label('Ticket #')->searchable()->sortable(),
+                Tables\Columns\TextColumn::make('ticket_no')->label('Ticket #')->sortable()
+                    // a past number (a ticket folded into this one by "Merge branch tickets") finds it too
+                    ->searchable(query: fn (\Illuminate\Database\Eloquent\Builder $query, string $search) => $query
+                        ->where(fn ($w) => $w->where('support_tickets.ticket_no', 'like', "%{$search}%")
+                            ->when(SupportTicket::hasMergedColumn(), fn ($x) => $x->orWhere('support_tickets.merged_ticket_nos', 'like', "%{$search}%"))))
+                    ->description(fn (SupportTicket $r) => ($past = collect($r->merged_ticket_nos ?? []))->isEmpty() ? null
+                        : __('was') . ' ' . $past->take(-3)->implode(', ') . ($past->count() > 3 ? ' +' . ($past->count() - 3) : '')),
+                // User 2026-12-12: one line per branch — how many tickets it stands for, and their numbers.
+                Tables\Columns\TextColumn::make('branch_tickets')->label('Branch tickets')
+                    ->visible(fn () => ! static::forDealer())
+                    ->state(function (SupportTicket $r) {
+                        $all = $r->branch_id ? $r->branchTickets : collect([$r]);
+                        $open = $all->where('status', 'open')->count();
+
+                        return $all->count() . ($open ? ' (' . $open . ' ' . __('open') . ')' : '');
+                    })
+                    ->description(function (SupportTicket $r) {
+                        $past = $r->branch_id ? $r->branchTickets->where('id', '!=', $r->id)->sortByDesc('id')->pluck('ticket_no') : collect();
+
+                        return $past->isEmpty() ? null
+                            : $past->take(3)->implode(', ') . ($past->count() > 3 ? ' +' . ($past->count() - 3) : '');
+                    })
+                    ->toggleable(),
                 // User 2026-12-08: every column sorts.
                 Tables\Columns\TextColumn::make('subject')->searchable()->sortable()->limit(45)->wrap(),
                 Tables\Columns\TextColumn::make('member.member_code')->label('Distributor')->searchable()->sortable()->toggleable()
@@ -260,7 +320,10 @@ class SupportTicketResource extends BaseResource
                 Tables\Actions\Action::make('chat')
                     ->label('Open')
                     ->icon('heroicon-o-chat-bubble-left-ellipsis')
-                    ->modalHeading(fn (SupportTicket $record) => $record->ticket_no . ' · ' . str($record->subject)->limit(70))
+                    // Head Office reads the whole branch in the popup, so the branch names it there
+                    ->modalHeading(fn (SupportTicket $record) => ! static::forDealer() && $record->branch
+                        ? $record->branch->pickLabel()
+                        : $record->ticket_no . ' · ' . str($record->subject)->limit(70))
                     ->modalWidth('4xl')
                     ->modalContent(fn (SupportTicket $record) => view('filament.modals.support-ticket', ['record' => $record]))
                     ->modalSubmitAction(false)

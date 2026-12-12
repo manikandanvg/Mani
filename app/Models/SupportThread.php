@@ -20,6 +20,40 @@ class SupportThread extends Model
         'needs_staff' => 'boolean',
     ];
 
+    protected static function booted(): void
+    {
+        // the owner's number goes on the chat — the desk's list is one line per number
+        static::creating(function (self $thread) {
+            if (static::hasPhoneColumn() && blank($thread->phone)) {
+                $thread->phone = static::phoneKey($thread->owner?->phone);
+            }
+        });
+    }
+
+    /** A phone number as the chats are grouped on it: digits only, the last ten. */
+    public static function phoneKey(?string $phone): ?string
+    {
+        $digits = preg_replace('/\D+/', '', (string) $phone) ?? '';
+
+        return $digits === '' ? null : substr($digits, -10);
+    }
+
+    /** False until migration 2026_12_12_000100 has run — the chat then works as before it. */
+    public static function hasPhoneColumn(): bool
+    {
+        static $has = null;
+
+        return $has ??= \Illuminate\Support\Facades\Schema::hasColumn('support_threads', 'phone');
+    }
+
+    /** Every chat on this chat's phone number (user 2026-12-12) — this chat alone when it has none. */
+    public function samePhone(): \Illuminate\Database\Eloquent\Builder
+    {
+        return static::hasPhoneColumn() && filled($this->phone)
+            ? static::query()->where('phone', $this->phone)
+            : static::query()->whereKey($this->getKey());
+    }
+
     public function owner(): MorphTo
     {
         return $this->morphTo();
