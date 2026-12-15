@@ -725,7 +725,7 @@ class MemberForceDeleteService
      */
     public function renewalStock(Bond $bond): array
     {
-        $entries = RdEntry::where('bond_id', $bond->id)->get(['id', 'branch_id', 'value']);
+        $entries = RdEntry::where('bond_id', $bond->id)->get(['id', 'branch_id', 'value', 'payment_mode', 'wallet_paid', 'fx_rate']);
         if ($entries->isEmpty()) {
             return [];
         }
@@ -741,7 +741,7 @@ class MemberForceDeleteService
         foreach ($entries as $e) {
             $parts = isset($moved[$e->id])
                 ? array_map(fn ($m) => [(int) $m->branch_id, (int) $m->catalog_product_id, abs((float) $m->qty_change)], $moved[$e->id])
-                : [[(int) ($e->branch_id ?: $bond->branch_id), (int) $cash->id, (float) $e->value]];
+                : [[(int) ($e->branch_id ?: $bond->branch_id), (int) $cash->id, RdEntry::branchCashPart($e)]];
             foreach ($parts as $i => [$branchId, $productId, $amount]) {
                 if ($amount <= 0) {
                     continue;

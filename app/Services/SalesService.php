@@ -45,6 +45,27 @@ class SalesService
     public const PAY_WALLET = 'wallet';
 
     /**
+     * Board 2026-12-15: part of the bill from a distributor's cash wallet, the rest in cash at the
+     * branch. The wallet part pays the cash-stock lines first, so only the balance comes out of
+     * the branch cash stock.
+     */
+    public const PAY_PARTIAL = 'partial';
+
+    /** The pay modes that take money from a distributor's cash wallet. */
+    public const WALLET_MODES = [self::PAY_WALLET, self::PAY_PARTIAL];
+
+    /** The wallet part of a partial payment (INR base): above zero and below the whole amount. */
+    public static function partialWalletAmount(mixed $typed, float $due): float
+    {
+        $amount = round((float) $typed, 2);
+        abort_if($amount <= 0, 422, 'Enter the amount taken from the cash wallet.');
+        abort_if($amount > $due - 0.005, 422, 'The wallet amount covers the whole ₹' . \App\Support\Money::group($due)
+            . " — pick the \"Distributor's cash wallet\" pay mode instead.");
+
+        return $amount;
+    }
+
+    /**
      * Whose cash wallet pays a "Distributor's cash wallet" bill: the distributor ID typed on the
      * bill (wallet_member_code / wallet_member_id) — it may be the customer or anybody else. With
      * no ID given an existing customer pays from their own wallet.
@@ -66,27 +87,14 @@ class SalesService
     /**
      * Pay a bill from a distributor's CASH WALLET (user 2026-12-06; board 2026-12-07: the wallet
      * of ANY distributor — a distributor keeps the earnings in the wallet and may spend them on
-     * other people's bills). The WHOLE bill comes out of the wallet (no part payment), and only
-     * with the code sent to the wallet holder. The amount is NOT taken from the dealer's cash
-     * stock (see below). Returns what left the wallet, in INR base.
+     * other people's bills) — the whole bill, or the part given as $due (board 2026-12-15) — and
+     * only with the code sent to the wallet holder. The amount is NOT taken from the dealer's cash
+     * stock (see below). $metalGrand = the gold / silver it pays for, in the branch currency.
+     * Returns what left the wallet, in INR base.
      */
-    protected function payFromWallet(Member $member, ?Member $customer, float $grandTotal, float $fx, int $branchId, ?\App\Models\Branch $branch, ?string $code = null, float $metalGrand = 0.0): float
+    protected function payFromWallet(Member $member, ?Member $customer, float $due, int $branchId, ?\App\Models\Branch $branch, ?string $code = null, float $metalGrand = 0.0): float
     {
-        $due = round($grandTotal * $fx, 2);
-        // The wallet is the DISTRIBUTOR's money: nothing leaves it on the biller's word alone.
-        $this->checkWalletCode($branchId, (int) $member->id, $due, (string) $code);
-        $wallet = \App\Models\MemberWallet::where('member_id', $member->id)->lockForUpdate()->first();
-        $held = (float) ($wallet->cash_balance ?? 0);
-        abort_if(! $wallet || $held + 0.005 < $due, 422, sprintf(
-            'The cash wallet of %s holds ₹%s — this bill needs ₹%s. Cash wallet pays the whole bill, not a part of it.',
-            $member->member_code, \App\Support\Money::group($held), \App\Support\Money::group($due)));
-        $wallet->decrement('cash_balance', $due);
-        DB::afterCommit(fn () => \App\Services\Push\Notifier::to($member, 'wallet',
-            'Bill paid from your cash wallet — ₹' . \App\Support\Money::group($due),
-            '₹' . \App\Support\Money::group($due) . ' left your cash wallet for a bill'
-                . ($customer && $customer->id !== $member->id ? ' of ' . $customer->name . ' (' . $customer->member_code . ')' : '') . ' at ' . ($branch?->name ?? 'the branch')
-                . '. Balance ₹' . \App\Support\Money::group($held - $due) . '.',
-            route: '/wallet'));
+        $due = $this->takeFromWallet($member, $customer, $due, $branchId, $branch, $code, 'bill');
         // The dealer's cash stock is not touched (user 2026-12-06), so the cash part of the bill owes the
         // branch nothing. Only gold / silver the branch HANDED OVER without taking money is made good
         // to its Digi cash (Head Office does not pay itself).
@@ -95,6 +103,63 @@ class SalesService
         }
 
         return $due;
+    }
+
+    /**
+     * Take $due (INR base) out of a distributor's cash wallet against their code, and tell them.
+     * $purpose ('bill', or 'renewal:<bond id>' for a Gold Saving renewal) ties the code to what it
+     * was asked for. Call inside a transaction.
+     */
+    public function takeFromWallet(Member $member, ?Member $customer, float $due, int $branchId, ?\App\Models\Branch $branch, ?string $code, string $purpose = 'bill'): float
+    {
+        $due = round($due, 2);
+        $what = $purpose === 'bill' ? 'bill' : 'Gold Saving renewal';
+        // The wallet is the DISTRIBUTOR's money: nothing leaves it on the biller's word alone.
+        $this->checkWalletCode($branchId, (int) $member->id, $due, (string) $code, $purpose);
+        $wallet = \App\Models\MemberWallet::where('member_id', $member->id)->lockForUpdate()->first();
+        $held = (float) ($wallet->cash_balance ?? 0);
+        abort_if(! $wallet || $held + 0.005 < $due, 422, sprintf(
+            'The cash wallet of %s holds ₹%s — this %s needs ₹%s from it.',
+            $member->member_code, \App\Support\Money::group($held), $what, \App\Support\Money::group($due)));
+        $wallet->decrement('cash_balance', $due);
+        DB::afterCommit(fn () => \App\Services\Push\Notifier::to($member, 'wallet',
+            ucfirst($what) . ' paid from your cash wallet — ₹' . \App\Support\Money::group($due),
+            '₹' . \App\Support\Money::group($due) . ' left your cash wallet for a ' . $what
+                . ($customer && $customer->id !== $member->id ? ' of ' . $customer->name . ' (' . $customer->member_code . ')' : '') . ' at ' . ($branch?->name ?? 'the branch')
+                . '. Balance ₹' . \App\Support\Money::group($held - $due) . '.',
+            route: '/wallet'));
+
+        return $due;
+    }
+
+    /** The cash-stock lines of a cart, in rupees of the branch currency. */
+    protected function cashPieces(array $cart): float
+    {
+        $sum = 0.0;
+        foreach ($cart as $line) {
+            if (! empty($line['catalog_product_id']) && ($line['material'] ?? CatalogProduct::find($line['catalog_product_id'])?->material) === 'cash') {
+                $sum += $this->linePieces($line);
+            }
+        }
+
+        return round($sum, 2);
+    }
+
+    /**
+     * The gold / silver a bill's wallet payment stood for — what the branch Digi cash was credited
+     * with, in the branch currency. The wallet pays the cash lines first; the cancel takes back
+     * exactly this.
+     */
+    public static function walletMetalShare(SalesInvoice $invoice): float
+    {
+        if ((float) $invoice->wallet_paid <= 0) {
+            return 0.0;
+        }
+        $paid = $invoice->payment_type === self::PAY_PARTIAL
+            ? round((float) $invoice->wallet_paid / ((float) ($invoice->fx_rate ?: 1)), 2)
+            : (float) $invoice->grand_total;
+
+        return round(max(0.0, $paid - (float) $invoice->lines->where('material', 'cash')->sum('line_total')), 2);
     }
 
     /** The gold / silver part of a cart, tax included (branch currency) — everything that is not cash stock. */
@@ -115,9 +180,9 @@ class SalesService
 
     public const WALLET_CODE_MAX_ATTEMPTS = 5;
 
-    protected static function walletCodeKey(int $branchId, int $memberId): string
+    protected static function walletCodeKey(int $branchId, int $memberId, string $purpose = 'bill'): string
     {
-        return 'wallet-pay-code:' . $branchId . ':' . $memberId;
+        return 'wallet-pay-code:' . $branchId . ':' . $memberId . ($purpose === 'bill' ? '' : ':' . $purpose);
     }
 
     /**
@@ -125,37 +190,37 @@ class SalesService
      * for a bill — to their app inbox, like the sales return code. Without it a biller could pay
      * any bill out of any distributor's wallet.
      */
-    public function sendWalletCode(int $branchId, int $memberId, float $amountBase, ?string $billFor = null): void
+    public function sendWalletCode(int $branchId, int $memberId, float $amountBase, ?string $billFor = null, string $purpose = 'bill'): void
     {
         $member = Member::find($memberId);
         abort_unless($member, 422, 'Enter the ID of the distributor whose cash wallet pays this bill.');
         $amountBase = round($amountBase, 2);
-        abort_if($amountBase <= 0, 422, 'Add the items to the cart first — the code is for the bill amount.');
+        abort_if($amountBase <= 0, 422, $purpose === 'bill' ? 'Add the items to the cart first — the code is for the bill amount.' : 'Pick the Gold Saving profile first — the code is for the amount.');
         $held = (float) (\App\Models\MemberWallet::where('member_id', $memberId)->value('cash_balance') ?? 0);
         abort_if($held + 0.005 < $amountBase, 422, 'The cash wallet holds ₹' . \App\Support\Money::group($held)
-            . ' — this bill needs ₹' . \App\Support\Money::group($amountBase) . '.');
+            . ' — this payment needs ₹' . \App\Support\Money::group($amountBase) . ' from it.');
 
         $code = (string) random_int(100000, 999999);
-        \Illuminate\Support\Facades\Cache::put(self::walletCodeKey($branchId, $memberId), [
+        \Illuminate\Support\Facades\Cache::put(self::walletCodeKey($branchId, $memberId, $purpose), [
             'hash' => \Illuminate\Support\Facades\Hash::make($code), 'amount' => $amountBase, 'attempts' => 0,
         ], now()->addMinutes(self::WALLET_CODE_TTL_MINUTES));
 
         \App\Services\Push\Notifier::to($member, 'system', 'Cash wallet payment code',
-            (\App\Models\Branch::find($branchId)?->name ?? 'A branch') . ' is billing ₹' . \App\Support\Money::group($amountBase)
+            (\App\Models\Branch::find($branchId)?->name ?? 'A branch') . ($purpose === 'bill' ? ' is billing ₹' : ' is collecting a Gold Saving renewal of ₹') . \App\Support\Money::group($amountBase)
                 . (filled($billFor) ? ' for ' . $billFor : '') . ' to be paid from YOUR cash wallet. Give the code ' . $code . ' at the counter only if you agree. Valid for '
                 . self::WALLET_CODE_TTL_MINUTES . ' minutes.',
             route: '/inbox', data: ['sensitive' => true]);
     }
 
     /** One code, one bill, one amount. Passes silently or stops the bill with the reason. */
-    protected function checkWalletCode(int $branchId, int $memberId, float $due, string $code): void
+    protected function checkWalletCode(int $branchId, int $memberId, float $due, string $code, string $purpose = 'bill'): void
     {
-        $key = self::walletCodeKey($branchId, $memberId);
+        $key = self::walletCodeKey($branchId, $memberId, $purpose);
         $sent = \Illuminate\Support\Facades\Cache::get($key);
         abort_if(blank($code), 422, 'Enter the code sent to the distributor\'s app inbox for the cash wallet payment.');
         abort_unless(is_array($sent), 422, 'No cash wallet code is waiting for this distributor — send the code first (valid for ' . self::WALLET_CODE_TTL_MINUTES . ' minutes).');
         abort_if(($sent['attempts'] ?? 0) >= self::WALLET_CODE_MAX_ATTEMPTS, 422, 'Too many wrong tries — send a new code.');
-        abort_if(abs((float) $sent['amount'] - $due) > 1.0, 422, 'The bill amount changed after the code was sent — send a new code.');
+        abort_if(abs((float) $sent['amount'] - $due) > 1.0, 422, 'The amount changed after the code was sent — send a new code.');
         if (! \Illuminate\Support\Facades\Hash::check(trim($code), $sent['hash'])) {
             $sent['attempts'] = ($sent['attempts'] ?? 0) + 1;
             \Illuminate\Support\Facades\Cache::put($key, $sent, now()->addMinutes(self::WALLET_CODE_TTL_MINUTES));
@@ -227,8 +292,15 @@ class SalesService
             $cart = $this->cashLinesAsAmounts($data['cart'] ?? []);
             // User 2026-12-06: a bill paid from the distributor's cash wallet takes NOTHING from the dealer's
             // cash stock — the money already left the wallet, deducting the stock as well took it twice.
-            $viaWallet = ($data['payment_type'] ?? 'cash') === self::PAY_WALLET;
-            $this->assertStockCovers($cart, (int) $branchId, $viaWallet);
+            // Board 2026-12-15: a PARTIAL payment leaves the stock only the balance — the wallet part
+            // covers the cash lines first. $walletCash = the cash lines the wallet pays.
+            $payMode = $data['payment_type'] ?? 'cash';
+            $viaWallet = in_array($payMode, self::WALLET_MODES, true);
+            $walletPart = $payMode === self::PAY_PARTIAL ? max(0.0, round((float) ($data['wallet_amount'] ?? 0), 2)) : null;   // INR base
+            $walletLocal = $walletPart !== null ? round($walletPart / ($fx ?: 1), 2) : null;                                // branch currency
+            $cashLines = $viaWallet ? $this->cashPieces($cart) : 0.0;
+            $walletCash = $walletLocal === null ? $cashLines : min($cashLines, $walletLocal);
+            $this->assertStockCovers($cart, (int) $branchId, $walletCash);
             $this->assertMetalLinesCarryCharges($cart, $branch);
             $crossTotal = round(array_sum(array_map(fn ($l) => (float) ($l['net_total'] ?? 0), $cart)), 2);
             $cartGrand = round(array_sum(array_map(fn ($l) => (float) ($l['grand_total'] ?? 0), $cart)), 2);
@@ -265,7 +337,10 @@ class SalesService
             // earnings on somebody else's bill, with their own code.
             $walletPayer = $viaWallet ? $this->walletPayer($data, $member, $isNew) : null;
             $walletPaid = $walletPayer
-                ? $this->payFromWallet($walletPayer, $member, $grandTotal, $fx, (int) $branchId, $branch, $data['wallet_code'] ?? null, $this->metalGrand($cart))
+                ? $this->payFromWallet($walletPayer, $member,
+                    $walletPart === null ? round($grandTotal * $fx, 2) : self::partialWalletAmount($walletPart, round($grandTotal * $fx, 2)),
+                    (int) $branchId, $branch, $data['wallet_code'] ?? null,
+                    $walletLocal === null ? $this->metalGrand($cart) : max(0.0, round($walletLocal - $cashLines, 2)))
                 : null;
 
             // --- invoice (amounts stored in the branch currency, stamped with code + rate) ---
@@ -353,7 +428,7 @@ class SalesService
             $this->applyNetworkDeltas($member, $plan, $grandBase, $isNew);
             $this->payBillMargin($plan, $invoice, $branchId, $userId, $crossTotal, $member);
             $this->payGmMargin($cart, $invoice, $branchId, $userId, $member);
-            $this->deductStock($cart, $branchId, $billDate, $userId, $invoice->id, $viaWallet);
+            $this->deductStock($cart, $branchId, $billDate, $userId, $invoice->id, $walletCash);
             // Legacy parity (complaint 2026-11-11): the Area Distributor scheme opens the
             // dealer's branch + login on the spot and the billed items become its stock.
             $this->openedDealer = app(AreaDistributorService::class)
@@ -926,7 +1001,8 @@ class SalesService
      * gold, silver, vessels, custom pieces alike, Head Office included. Checked per stock row,
      * with the rows locked so two bills at once cannot both pass.
      */
-    protected function assertStockCovers(array $cart, int $branchId, bool $cashFromWallet = false): void
+    /** @param float $walletCash the cash-stock rupees paid from a cash wallet — not needed from the branch stock */
+    protected function assertStockCovers(array $cart, int $branchId, float $walletCash = 0.0): void
     {
         $need = [];
         foreach ($cart as $line) {
@@ -943,8 +1019,10 @@ class SalesService
             abort_if($material === 'cash' && $value > $pieces + 0.5, 422,
                 'A cash line is billed for exactly its amount: ₹' . \App\Support\Money::group($pieces) . ' of cash stock cannot be billed as ₹'
                 . \App\Support\Money::group($value) . '.');
-            if ($cashFromWallet && $material === 'cash') {
-                continue;   // paid from the cash wallet: no cash stock is needed or taken
+            if ($material === 'cash' && $walletCash > 0) {   // paid from the cash wallet: no cash stock is needed or taken
+                $covered = min($walletCash, $pieces);
+                $walletCash = round($walletCash - $covered, 2);
+                $pieces = round($pieces - $covered, 2);
             }
             $key = $line['catalog_product_id'] . '|' . (int) ($line['order_line_id'] ?? 0);
             $need[$key] = ($need[$key] ?? 0) + $pieces;
@@ -970,16 +1048,22 @@ class SalesService
         }
     }
 
-    protected function deductStock(array $cart, int $branchId, string $billDate, ?int $userId, ?int $invoiceId = null, bool $cashFromWallet = false): void
+    protected function deductStock(array $cart, int $branchId, string $billDate, ?int $userId, ?int $invoiceId = null, float $walletCash = 0.0): void
     {
         foreach ($cart as $line) {
             if (empty($line['catalog_product_id'])) {
                 continue;
             }
-            if ($cashFromWallet && ($line['material'] ?? CatalogProduct::find($line['catalog_product_id'])?->material) === 'cash') {
-                continue;   // paid from the cash wallet: the dealer's cash stock stays as it is
-            }
             $qty = $this->linePieces($line);
+            if ($walletCash > 0 && ($line['material'] ?? CatalogProduct::find($line['catalog_product_id'])?->material) === 'cash') {
+                // paid from the cash wallet: that much of the dealer's cash stock stays as it is
+                $covered = min($walletCash, $qty);
+                $walletCash = round($walletCash - $covered, 2);
+                $qty = round($qty - $covered, 2);
+                if ($qty <= 0) {
+                    continue;
+                }
+            }
             // Custom pieces are keyed by their order line (board 2026-08-27); ordinary rows = 0.
             $stock = Stock::where('branch_id', $branchId)
                 ->where('catalog_product_id', $line['catalog_product_id'])

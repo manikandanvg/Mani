@@ -31,7 +31,8 @@ class DigiMarketTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        LiveRate::create(['country' => 'IN', 'gold' => 10000, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+        // DG rate = live rate + 3 % GST (board 2026-12-15): this live rate gives a round ₹10,000 / ₹100 a gram
+        LiveRate::create(['country' => 'IN', 'gold' => 9708.74, 'silver' => 97.09, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
         $this->member = Member::create([
             'member_code' => 'DG1', 'name' => 'Metal Buyer', 'phone' => '9000000200', 'joined_on' => now(),
             'placement' => 'level', 'rank_id' => Rank::firstOrCreate(['code' => 'MEMBER'], ['name' => ['en' => 'Member'], 'depth' => 0, 'target_bv' => 0])->id,
@@ -57,6 +58,8 @@ class DigiMarketTest extends TestCase
             ->assertOk()
             ->assertJsonPath('metals.gold.rate', 10000)
             ->assertJsonPath('metals.silver.rate', 100)
+            ->assertJsonPath('metals.gold.withdraw_rate', 9708.74)   // a withdrawal pays the rate without GST
+            ->assertJsonPath('gst_pct', 3)
             ->assertJsonPath('metals.gold.grams', 0)
             ->assertJsonPath('platform_fee_pct', (int) DigiMarketService::DEFAULT_FEE_PCT);
 
@@ -244,6 +247,7 @@ class DigiMarketTest extends TestCase
 
     public function test_withdraw_converts_metal_to_cash_minus_configured_platform_fee(): void
     {
+        LiveRate::query()->update(['gold' => 10000, 'silver' => 100]);   // withdrawals pay the live rate, no GST
         // admin sets a 2% platform fee on Commission Setup
         Setting::create(['group' => 'digi_market', 'key' => 'platform_fee_pct', 'value' => '2', 'type' => 'float']);
         MemberWallet::find($this->member->id)->update(['digi_gold_grams' => 1.0, 'cash_balance' => 0]);
@@ -279,6 +283,7 @@ class DigiMarketTest extends TestCase
     /** Board 2026-08-23 "loophole": a ₹ preset (buy chip) submitted as a withdraw must die at the holding. */
     public function test_withdraw_by_amount_beyond_holding_is_refused_for_both_metals(): void
     {
+        LiveRate::query()->update(['gold' => 10000, 'silver' => 100]);   // withdrawals pay the live rate, no GST
         MemberWallet::find($this->member->id)->update(['digi_gold_grams' => 0.01, 'digi_silver_grams' => 0.5, 'cash_balance' => 0]);
         Sanctum::actingAs($this->member, ['*']);
 

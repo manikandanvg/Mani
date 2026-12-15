@@ -159,14 +159,14 @@
             </thead>
             <tbody>
                 @foreach ($invoice->lines as $i => $l)
-                    @php $rowValue = (float) $l->amount + (float) $l->making + (float) $l->wastage; @endphp
+                    @php $rowValue = (float) $l->amount + (float) $l->making + (float) $l->wastage; $d = $l->display(); @endphp
                     <tr>
                         <td class="center">{{ $i + 1 }}</td>
                         <td style="text-transform:uppercase;">{{ $l->description }}</td>
                         <td class="center">{{ $l->hsn_code ?: '7113' }}</td>
-                        <td class="right">{{ $wt($l->unit_weight) }}</td>
-                        <td class="right">{{ $wt($l->quantity) }}</td>
-                        <td class="right">{{ $fmt($l->rate) }}</td>
+                        <td class="right">{{ $wt($d['weight']) }}</td>
+                        <td class="right">{{ $wt($d['pieces']) }}</td>
+                        <td class="right">{{ $fmt($d['rate']) }}</td>
                         <td class="right">{{ $fmt((float) $l->making + (float) $l->wastage) }}</td>
                         @if ($inclusive)<td class="right">{{ $fmt((float) $l->line_total - $rowValue) }}</td>@endif
                         <td class="right b">{{ $fmt($inclusive ? (float) $l->line_total : $rowValue) }}</td>

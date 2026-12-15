@@ -26,6 +26,8 @@ class SalesInvoice extends Model
     ];
 
     public function customer() { return $this->belongsTo(Member::class, 'customer_member_id'); }
+    /** The distributor whose cash wallet paid the bill (or a part of it). */
+    public function walletMember() { return $this->belongsTo(Member::class, 'wallet_member_id'); }
     public function branch() { return $this->belongsTo(Branch::class); }
     public function plan() { return $this->belongsTo(Plan::class); }
     public function lines() { return $this->hasMany(SaleLine::class, 'invoice_id'); }

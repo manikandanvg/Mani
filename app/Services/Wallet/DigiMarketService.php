@@ -22,6 +22,10 @@ use Illuminate\Support\Facades\DB;
  *  Withdraw: metal → cash wallet at the LIVE rate, minus the admin-configured
  *            platform fee (settings group 'digi_market').
  *
+ * Board 2026-12-15: the DG rate — what a member sees, buys, saves and is valued at — is the live
+ * rate plus 3 % GST, as in the old app. A withdrawal pays the live rate WITHOUT GST, also as in
+ * the old app.
+ *
  * Scan & Pay is retired — metal can no longer be spent at a branch counter.
  * All balance mutations lock the wallet row and land in digi_gold_txns with a
  * running balance, so the gram columns are always reconstructible.
@@ -40,7 +44,21 @@ class DigiMarketService
     {
     }
 
-    /** Live INR-per-gram rate for a metal; refuses to trade without one. */
+    /** GST on top of the live rate in the DG rate. */
+    public const GST_PCT = 3.0;
+
+    /**
+     * The DG rate: live rate + GST (12,730 → 13,112). Gold in whole rupees as the old app showed
+     * it; a price below ₹1,000 a gram (silver) keeps its paise.
+     */
+    public function dgRate(string $metal): float
+    {
+        $rate = $this->rate($metal) * (1 + self::GST_PCT / 100);
+
+        return round($rate, $rate >= 1000 ? 0 : 2);
+    }
+
+    /** Live INR-per-gram rate for a metal, GST not included; refuses to trade without one. */
     public function rate(string $metal): float
     {
         $this->assertMetal($metal);
@@ -62,13 +80,14 @@ class DigiMarketService
     }
 
     /**
-     * Two-way quote: give amount OR grams, get the other at the live rate.
+     * Two-way quote: give amount OR grams, get the other at the DG rate (or at $rate when given).
      *
      * @return array{metal: string, rate: float, amount: float, grams: float}
      */
-    public function quote(string $metal, ?float $amount = null, ?float $grams = null): array
+    public function quote(string $metal, ?float $amount = null, ?float $grams = null, ?float $rate = null): array
     {
-        $rate = $this->rate($metal);
+        $this->assertMetal($metal);
+        $rate ??= $this->dgRate($metal);
 
         if ($grams === null && $amount === null) {
             throw new \InvalidArgumentException('Give an amount or a weight.');
@@ -89,7 +108,7 @@ class DigiMarketService
      */
     public function withdrawQuote(string $metal, ?float $amount = null, ?float $grams = null): array
     {
-        $q = $this->quote($metal, $amount, $grams);
+        $q = $this->quote($metal, $amount, $grams, $this->rate($metal));
         $pct = self::platformFeePct();
         $fee = round($q['amount'] * $pct / 100, 2);
 

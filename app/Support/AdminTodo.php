@@ -35,8 +35,28 @@ class AdminTodo
         return (bool) ($u && ! $u->isDistributor() && ! $u->isSupport());
     }
 
+    /** How many tickets a To-do line lists under itself. */
+    public const LISTED = 25;
+
     /**
-     * @return array<int, array{label: string, hint: string, count: int, url: string, icon: string}>
+     * Board 2026-12-15: settlement and cancel requests are shown one by one, each opening its own
+     * ticket. Oldest first — the longest waiting on top.
+     *
+     * @return array<int, array{no: string, text: string, url: string}>
+     */
+    protected static function tickets(string $category): array
+    {
+        return SupportTicket::with(['branch', 'member'])->where('status', 'open')->where('category', $category)
+            ->orderBy('id')->limit(self::LISTED)->get()
+            ->map(fn (SupportTicket $t) => [
+                'no' => $t->ticket_no,
+                'text' => implode(' · ', array_filter([$t->branch?->name, $t->member?->member_code, \Illuminate\Support\Str::limit((string) $t->subject, 60)])),
+                'url' => SupportTicketResource::getUrl('index', ['activeTab' => 'open', 'tableSearch' => $t->ticket_no]),
+            ])->all();
+    }
+
+    /**
+     * @return array<int, array{label: string, hint: string, count: int, url: string, icon: string, tickets?: array}>
      */
     public static function items(): array
     {
@@ -66,13 +86,14 @@ class AdminTodo
             [
                 'label' => 'Distributor Tickets', 'hint' => 'Open tickets', 'icon' => 'heroicon-o-ticket',
                 'count' => SupportTicket::where('status', 'open')
-                    ->where(fn ($q) => $q->whereNull('category')->orWhereNotIn('category', [SupportTicket::CATEGORY_CANCEL, 'settlement']))->count(),
+                    ->mergeable()->count(),
                 'url' => SupportTicketResource::getUrl('index', ['activeTab' => 'open']),
             ],
             // Board 2026-12-02: settlement tickets on their own line, counted once.
             [
                 'label' => 'Settlements', 'hint' => 'Tickets asking for a settlement', 'icon' => 'heroicon-o-scale',
                 'count' => SupportTicket::where('status', 'open')->where('category', 'settlement')->count(),
+                'tickets' => static::tickets('settlement'),
                 'url' => SupportTicketResource::getUrl('index', ['activeTab' => 'open'] + $filter(['category' => ['settlement']])),
             ],
             [
@@ -93,6 +114,7 @@ class AdminTodo
             [
                 'label' => 'Cancel Invoice/Contract', 'hint' => 'Tickets asking Head Office to cancel', 'icon' => 'heroicon-o-x-circle',
                 'count' => SupportTicket::where('status', 'open')->where('category', SupportTicket::CATEGORY_CANCEL)->count(),
+                'tickets' => static::tickets(SupportTicket::CATEGORY_CANCEL),
                 'url' => SupportTicketResource::getUrl('index', ['activeTab' => 'open'] + $filter(['category' => [SupportTicket::CATEGORY_CANCEL]])),
             ],
         ];

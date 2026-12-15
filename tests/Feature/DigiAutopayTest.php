@@ -32,7 +32,8 @@ class DigiAutopayTest extends TestCase
         $rank = Rank::create(['code' => 'MEMBER', 'name' => ['en' => 'Distributor'], 'depth' => 0, 'is_active' => true]);
         $this->member = Member::forceCreate(['member_code' => 'AP1', 'name' => 'Saver', 'phone' => '9000000801',
             'joined_on' => '2026-01-01', 'placement' => 'level', 'status' => 'active', 'rank_id' => $rank->id]);
-        LiveRate::create(['country' => 'IN', 'gold' => 10000, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+        // DG rate = live rate + 3 % GST (board 2026-12-15): this live rate gives a round ₹10,000 a gram
+        LiveRate::create(['country' => 'IN', 'gold' => 9708.74, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
 
         $n = 0;
         Http::fake([
@@ -242,7 +243,7 @@ class DigiAutopayTest extends TestCase
         Http::assertSent(fn ($r) => str_ends_with($r->url(), '/payments/create/recurring') && $r['token'] === 'token_1' && $r['amount'] === 50000);
 
         // the money arrives a day later, when gold costs ₹12,500 — it buys at THAT rate
-        LiveRate::create(['country' => 'IN', 'gold' => 12500, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+        LiveRate::create(['country' => 'IN', 'gold' => 12135.92, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
         \Illuminate\Support\Once::flush();   // the rate is remembered per request; this is a new one
         $this->payment('payment.captured', 'order_2', 'pay_daily')->assertOk();
         $this->assertEquals(0.09, (float) MemberWallet::find($this->member->id)->digi_gold_grams);   // 0.05 + 0.04

@@ -49,6 +49,25 @@ class BranchScorecard extends Page implements HasTable
         return [$start->toDateString(), $start->copy()->endOfMonth()->toDateString()];
     }
 
+    /**
+     * Did the branch do any business in the month — a bill, a contract, a Gold Saving collection?
+     * Plain WHERE conditions (board 2026-12-15): Filament applies a filter inside a nested where(),
+     * which drops a HAVING, so the old filter listed every branch whatever was picked.
+     */
+    protected function withBusiness(Builder $query, bool $any): Builder
+    {
+        $b = $this->period();
+        $tests = [
+            "exists (select 1 from sales_invoices s where s.branch_id = branches.id and s.date between ? and ? and s.grand_total > 0
+                and s.cancelled_at is null and (s.status is null or s.status <> 'cancelled'))",
+            "exists (select 1 from bonds bo where bo.branch_id = branches.id and bo.bond_date between ? and ? and bo.status <> 'cancelled'
+                and coalesce(nullif(bo.epin_value, 0), bo.value) > 0)",
+            'exists (select 1 from rd_entries r where r.branch_id = branches.id and r.paid_on between ? and ? and r.value > 0)',
+        ];
+
+        return $query->whereRaw(($any ? '' : 'not ') . '(' . implode(' or ', $tests) . ')', [...$b, ...$b, ...$b]);
+    }
+
     /** The month list offered: this month and the 23 before it. */
     public static function monthOptions(): array
     {
@@ -117,13 +136,13 @@ class BranchScorecard extends Page implements HasTable
                     ->query(fn (Builder $query) => $query)   // the month is read by the sub-selects
                     ->indicateUsing(fn (array $data) => static::monthOptions()[$data['month'] ?? ''] ?? null),
                 Tables\Filters\SelectFilter::make('level')->label('Level')
-                    ->options(fn () => Branch::query()->whereNotNull('level')->distinct()->orderBy('level')->pluck('level', 'level')
+                    ->options(fn () => Branch::query()->where('is_active', true)->whereNotNull('level')->distinct()->orderBy('level')->pluck('level', 'level')
                         ->map(fn ($l) => ucfirst(str_replace('_', ' ', (string) $l)))->all()),
                 Tables\Filters\TernaryFilter::make('billed')->label('Activity')->placeholder('All branches')
                     ->trueLabel('With business this month')->falseLabel('No business this month')
                     ->queries(
-                        true: fn (Builder $q) => $q->havingRaw('sales_value > 0 or contract_value > 0 or renewals_value > 0'),
-                        false: fn (Builder $q) => $q->havingRaw('sales_value = 0 and contract_value = 0 and renewals_value = 0'),
+                        true: fn (Builder $q) => $this->withBusiness($q, true),
+                        false: fn (Builder $q) => $this->withBusiness($q, false),
                     ),
             ], layout: Tables\Enums\FiltersLayout::AboveContent)
             ->actions([])

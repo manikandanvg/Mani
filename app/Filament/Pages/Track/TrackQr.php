@@ -364,11 +364,11 @@ class TrackQr extends TrackPage
             $this->sections[] = ['heading' => __('Items given at redemption (stock out of :b)', ['b' => $inv->branch?->name ?? '—']),
                 'columns' => [__('Item'), __('Metal'), __('Pieces'), __('Weight (g)'), __('Rate'), __('Line total')],
                 'rows' => $inv->lines->map(fn ($l) => [
-                    $l->description, strtoupper((string) $l->material), rtrim(rtrim(number_format((float) $l->quantity, 3), '0'), '.'),
-                    number_format((float) $l->unit_weight * (float) $l->quantity, 4), $this->money($l->rate), $this->money($l->line_total),
+                    $l->description, strtoupper((string) $l->material), rtrim(rtrim(number_format($l->display()['pieces'], 3), '0'), '.'),
+                    number_format($l->display()['weight'] * $l->display()['pieces'], 4), $this->money($l->display()['rate']), $this->money($l->line_total),
                 ])->all(),
-                'totals' => [__('Total'), '', rtrim(rtrim(number_format((float) $inv->lines->sum('quantity'), 3), '0'), '.'),
-                    number_format((float) $inv->lines->sum(fn ($l) => (float) $l->unit_weight * (float) $l->quantity), 4), '', $this->money($inv->lines->sum('line_total'))]];
+                'totals' => [__('Total'), '', rtrim(rtrim(number_format((float) $inv->lines->sum(fn ($l) => $l->display()['pieces']), 3), '0'), '.'),
+                    number_format((float) $inv->lines->sum(fn ($l) => $l->display()['weight'] * $l->display()['pieces']), 4), '', $this->money($inv->lines->sum('line_total'))]];
 
             if ($order) {
                 $this->sections[] = ['heading' => __('Restock order (stock back to the redeeming branch)'), 'kv' => [

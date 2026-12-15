@@ -34,9 +34,10 @@ class DigiGoldController extends Controller
         $metals = [];
         foreach (DigiMarketService::METALS as $metal) {
             try {
-                $rate = $this->market->rate($metal);
+                $rate = $this->market->dgRate($metal);
+                $withdrawRate = $this->market->rate($metal);
             } catch (\RuntimeException) {
-                $rate = 0.0;
+                $rate = $withdrawRate = 0.0;
             }
             $grams = (float) ($wallet?->{$this->market->gramsColumn($metal)} ?? 0);
             $invested = (float) DigiGoldTxn::where('member_id', $member->id)
@@ -45,7 +46,8 @@ class DigiGoldController extends Controller
                 ->where('metal', $metal)->where('type', 'debit')->sum('value');
 
             $metals[$metal] = [
-                'rate' => $rate,
+                'rate' => $rate,                    // DG rate: live rate + 3 % GST (board 2026-12-15)
+                'withdraw_rate' => $withdrawRate,   // a withdrawal pays the live rate, GST not included
                 'grams' => $grams,
                 'value' => round($grams * $rate, 2),
                 // net money put in so far — lets the app show grown/sliced value
@@ -57,6 +59,7 @@ class DigiGoldController extends Controller
             'metals' => $metals,
             'cash_balance' => (float) ($wallet?->cash_balance ?? 0),
             'min_buy' => DigiMarketService::MIN_BUY_INR,
+            'gst_pct' => DigiMarketService::GST_PCT,
             'platform_fee_pct' => DigiMarketService::platformFeePct(),
             'txns' => DigiGoldTxn::where('member_id', $member->id)
                 ->orderByDesc('id')->limit(30)->get()

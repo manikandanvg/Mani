@@ -13,6 +13,7 @@ use Illuminate\Support\Str;
  * branch's first open one (its first ticket when all are closed). Each ticket folded in leaves
  * its number on the kept ticket (merged_ticket_nos), its request as a line of the conversation
  * at the time it was raised, its replies and its files. Nothing is sent to anyone.
+ * Settlement and cancel requests are left out (board 2026-12-15): each stays a ticket of its own.
  */
 class TicketMergeService
 {
@@ -24,7 +25,7 @@ class TicketMergeService
      */
     public function groups(bool $withClosed = false): Collection
     {
-        return SupportTicket::whereNotNull('branch_id')
+        return SupportTicket::whereNotNull('branch_id')->mergeable()
             ->when(! $withClosed, fn ($q) => $q->where('status', 'open'))
             ->orderBy('id')->get()
             ->groupBy('branch_id')->filter(fn ($g) => $g->count() > 1)->values();
@@ -37,7 +38,10 @@ class TicketMergeService
      */
     public function merge(Collection $tickets): int
     {
-        $tickets = $tickets->sortBy('id')->values();
+        $tickets = $tickets->reject(fn (SupportTicket $t) => $t->standsAlone())->sortBy('id')->values();
+        if ($tickets->count() < 2) {
+            return 0;
+        }
         $keep = $tickets->firstWhere('status', 'open') ?? $tickets->first();
         $rest = $tickets->filter(fn (SupportTicket $t) => $t->id !== $keep->id
             && $keep->branch_id && (int) $t->branch_id === (int) $keep->branch_id)->values();
@@ -67,16 +71,13 @@ class TicketMergeService
 
             $all = $rest->concat([$keep]);
             $open = $all->where('status', 'open');
-            $live = $open->isNotEmpty() ? $open : $all;   // what still waits decides category / priority
+            $live = $open->isNotEmpty() ? $open : $all;   // what still waits decides the priority
             $rank = array_flip(array_keys(SupportTicket::PRIORITIES));
 
             $keep->forceFill([
                 'merged_ticket_nos' => $nos->filter()->unique()->sort()->values()->all(),
                 'attachments' => $files->filter()->unique()->values()->all() ?: null,
                 'subject' => Str::limit($keep->subject, 200, '…'),
-                // a cancel / settlement request must stay on Head Office's To-do
-                'category' => $live->contains('category', SupportTicket::CATEGORY_CANCEL) ? SupportTicket::CATEGORY_CANCEL
-                    : ($live->contains('category', 'settlement') ? 'settlement' : $keep->category),
                 'priority' => $live->sortByDesc(fn (SupportTicket $t) => $rank[$t->priority] ?? 0)->first()->priority,
                 'assigned_to' => $keep->assigned_to ?: $live->pluck('assigned_to')->filter()->first(),
                 'member_id' => $keep->member_id ?: $all->pluck('member_id')->filter()->first(),

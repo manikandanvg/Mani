@@ -192,7 +192,7 @@ class SalesCancelService
             if ((float) $invoice->wallet_paid > 0 && ($walletOf = (int) ($invoice->wallet_member_id ?: $invoice->customer_member_id))) {
                 // the branch was credited only for the gold / silver it handed over (the cash part took
                 // no cash stock and gave no Digi cash — user 2026-12-06)
-                $credited = round(max(0.0, (float) $invoice->grand_total - (float) $invoice->lines->where('material', 'cash')->sum('line_total')), 2);
+                $credited = SalesService::walletMetalShare($invoice);
                 $paidBranch = $credited > 0 && $invoice->branch && $invoice->branch->level !== 'hq'
                     ? \App\Models\Branch::whereKey($invoice->branch_id)->lockForUpdate()->first() : null;
                 abort_if($paidBranch && ! $force && (float) $paidBranch->digi_cash_balance + 0.005 < $credited, 422,
@@ -330,7 +330,8 @@ class SalesCancelService
      * What the bill took out of the branch stock: catalog_product_id => pieces (cash: rupees).
      * Bills written after 2026-11 carry their stock movements with ref_id = invoice id, so the
      * exact quantity is known; older bills fall back to the sale lines (weight → pieces via the
-     * catalog unit weight).
+     * catalog unit weight). What a cash wallet paid never came out of the cash stock (user
+     * 2026-12-06), so it is not in the list; of a PARTIAL payment only the branch-cash balance is.
      *
      * @return array<int, float>
      */
@@ -344,13 +345,18 @@ class SalesCancelService
             }
         } else {
             foreach ($invoice->lines as $line) {
-                if (! $line->catalog_product_id) {
+                if (! $line->catalog_product_id || ((float) $invoice->wallet_paid > 0 && $line->material === 'cash')) {
                     continue;
                 }
                 $cp = CatalogProduct::withTrashed()->find($line->catalog_product_id);
                 $pieces = $cp ? $cp->piecesFromWeight((float) $line->qty) : (float) $line->qty;
                 $out[$line->catalog_product_id] = ($out[$line->catalog_product_id] ?? 0) + $pieces;
             }
+        }
+
+        if ($invoice->payment_type === SalesService::PAY_WALLET) {
+            $cash = CatalogProduct::withTrashed()->whereIn('id', array_keys($out))->where('material', 'cash')->pluck('id')->all();
+            $out = array_diff_key($out, array_flip($cash));
         }
 
         return array_filter($out, fn ($pieces) => $pieces > 0);
@@ -372,10 +378,6 @@ class SalesCancelService
         $member = $toBranch && $invoice->customer_member_id ? Member::find($invoice->customer_member_id) : null;
 
         foreach ($this->soldPieces($invoice) as $productId => $pieces) {
-            // a bill paid from the cash wallet took no cash stock — none is put back (user 2026-12-06)
-            if ((float) $invoice->wallet_paid > 0 && CatalogProduct::withTrashed()->find($productId)?->material === 'cash') {
-                continue;
-            }
             $stock = Stock::firstOrCreate(
                 ['branch_id' => $branchId, 'catalog_product_id' => $productId, 'order_line_id' => 0],
                 ['quantity' => 0],

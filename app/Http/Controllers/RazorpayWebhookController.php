@@ -106,6 +106,7 @@ class RazorpayWebhookController extends Controller
                 'value' => $mandate->amount,
                 'due_count' => $dueCount,
                 'branch_id' => $mandate->branch_id,   // the RD's own branch
+                'payment_mode' => RdEntry::PAY_ONLINE,
             ]);
 
             if ($paymentId) {

@@ -400,7 +400,12 @@ class GstAuditorReport
                 } else {
                     // native: quantity pieces × unit_weight g, amount = pieces × piece price, making / wastage in ₹
                     $pieces = (float) $l->quantity;
-                    $perPiece = (float) $l->unit_weight ?: self::gramsPerPiece((string) $l->description);
+                    $perPiece = (float) $l->unit_weight;
+                    if ($perPiece <= 0 && $pieces > 0) {
+                        // a QR of billed stock keeps GRAMS in quantity and no unit_weight (2026-12-15)
+                        ['weight' => $perPiece, 'pieces' => $pieces] = \App\Models\RedemptionLine::splitGrams($pieces,
+                            (float) $l->default_weight ?: self::gramsPerPiece((string) $l->description));
+                    }
                     $net = (float) $l->amount;
                     $taxable = $net + (float) $l->making + (float) $l->wastage;
                     // redeemed on the new system since 2026-11-13: the GST is INSIDE the line value

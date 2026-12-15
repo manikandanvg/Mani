@@ -42,6 +42,7 @@ class RdEntryResource extends BaseResource
     {
         return $table
             ->defaultSort('paid_on', 'desc')
+            ->modifyQueryUsing(fn (\Illuminate\Database\Eloquent\Builder $query) => $query->with('walletMember'))
             ->columns([
                 // Board 2026-12-09: the search box finds any detail of a collection — see WideSearch.
                 Tables\Columns\TextColumn::make('paid_on')->label('Date')->date()->sortable()
@@ -56,11 +57,18 @@ class RdEntryResource extends BaseResource
                 Tables\Columns\TextColumn::make('due_count')->label('Due #')->badge()->sortable(),
                 Tables\Columns\TextColumn::make('value')->label('Amount')->baseMoney()->sortable()
                     ->summarize(Tables\Columns\Summarizers\Sum::make()->baseMoney()->label('Total collected')),
+                Tables\Columns\TextColumn::make('payment_mode')->label('Paid by')->badge()->sortable()
+                    ->formatStateUsing(fn (?string $state) => RdEntry::PAY_MODES[$state] ?? ucfirst((string) $state))
+                    ->color(fn (?string $state) => ['wallet' => 'info', 'partial' => 'warning'][$state] ?? 'gray')
+                    ->description(fn (RdEntry $r) => (float) $r->wallet_paid <= 0 ? null
+                        : 'Wallet ₹' . \App\Support\Money::group((float) $r->wallet_paid) . ($r->walletMember ? ' (' . $r->walletMember->member_code . ')' : '')
+                            . (($cash = RdEntry::branchCashPart($r)) > 0 ? ' + branch cash ₹' . \App\Support\Money::group($cash) : '')),
                 Tables\Columns\TextColumn::make('branch.name')->label('Branch')->toggleable(),
                 Tables\Columns\TextColumn::make('created_at')->dateTime()->since()->label('Recorded')->toggleable(isToggledHiddenByDefault: true),
             ])
             ->filters([
                 \App\Filament\Support\CommonFilters::branch(),
+                Tables\Filters\SelectFilter::make('payment_mode')->label('Paid by')->options(RdEntry::PAY_MODES)->multiple(),
                 Tables\Filters\Filter::make('paid_on')
                     ->form([
                         \Filament\Forms\Components\DatePicker::make('from'),

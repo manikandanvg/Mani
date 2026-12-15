@@ -126,35 +126,53 @@ class Sales extends Page implements HasForms
                             // Board 2026-12-07: "Distributor's cash wallet" — ANY distributor may pay a bill (their own
                             // or somebody else's, new customer too) from their cash wallet, with their own code.
                             ->options(['cash' => 'Cash', 'cheque' => 'Cheque', 'upi' => 'UPI', 'fx' => 'FX',
-                                \App\Services\SalesService::PAY_WALLET => "Distributor's cash wallet"])
+                                \App\Services\SalesService::PAY_WALLET => "Distributor's cash wallet",
+                                // Board 2026-12-15: the wallet pays what it holds, the branch takes the rest in cash.
+                                \App\Services\SalesService::PAY_PARTIAL => 'Partial wallet — cash wallet + branch cash'])
                             ->default('cash')->required()->live()
                             ->afterStateUpdated(function ($state, Set $set, Get $get) {
                                 // an existing customer most often pays from their own wallet — the ID can be changed
-                                if ($state === \App\Services\SalesService::PAY_WALLET && blank($get('wallet_member_code')) && $get('customer.member_id')) {
+                                if (in_array($state, \App\Services\SalesService::WALLET_MODES, true) && blank($get('wallet_member_code')) && $get('customer.member_id')) {
                                     $set('wallet_member_code', Member::whereKey($get('customer.member_id'))->value('member_code'));
+                                }
+                                if ($state === \App\Services\SalesService::PAY_PARTIAL) {
+                                    $set('wallet_amount', self::walletOffer($get('wallet_member_code'), $get('cart') ?? [], $get('branch_id')));
                                 }
                             }),
                         TextInput::make('wallet_member_code')->label('Distributor ID (cash wallet holder)')
-                            ->visible(fn (Get $get) => $get('payment_type') === \App\Services\SalesService::PAY_WALLET)
+                            ->visible(fn (Get $get) => in_array($get('payment_type'), \App\Services\SalesService::WALLET_MODES, true))
                             ->required()->live(onBlur: true)->maxLength(30)
-                            ->afterStateUpdated(fn ($state, Set $set) => $set('wallet_member_code', filled($state) ? strtoupper(trim((string) $state)) : null))
-                            ->helperText(fn (Get $get) => self::walletHint($get('wallet_member_code'), $get('cart') ?? [], $get('branch_id'))),
+                            ->afterStateUpdated(function ($state, Set $set, Get $get) {
+                                $set('wallet_member_code', filled($state) ? strtoupper(trim((string) $state)) : null);
+                                if ($get('payment_type') === \App\Services\SalesService::PAY_PARTIAL) {
+                                    $set('wallet_amount', self::walletOffer($state, $get('cart') ?? [], $get('branch_id')));
+                                }
+                            })
+                            ->helperText(fn (Get $get) => self::walletHint($get('wallet_member_code'), $get('cart') ?? [], $get('branch_id'),
+                                $get('payment_type') === \App\Services\SalesService::PAY_PARTIAL)),
+                        TextInput::make('wallet_amount')->label('From the cash wallet (₹)')->prefix('₹')
+                            ->visible(fn (Get $get) => $get('payment_type') === \App\Services\SalesService::PAY_PARTIAL)
+                            ->required()->numeric()->minValue(0.01)->live(onBlur: true)
+                            ->helperText(fn (Get $get) => ($rest = round(self::dueBase($get('cart') ?? [], $get('branch_id')) - (float) $get('wallet_amount'), 2)) > 0 && (float) $get('wallet_amount') > 0
+                                ? new HtmlString('Branch cash to collect: <b>₹' . \App\Support\Money::group($rest) . '</b>') : null),
                         // The wallet is the distributor's money: the bill needs the code sent to their app inbox.
                         TextInput::make('wallet_code')->label("Distributor's code (cash wallet)")
-                            ->visible(fn (Get $get) => $get('payment_type') === \App\Services\SalesService::PAY_WALLET)
+                            ->visible(fn (Get $get) => in_array($get('payment_type'), \App\Services\SalesService::WALLET_MODES, true))
                             ->required()->numeric()->length(6)
                             ->suffixAction(\Filament\Forms\Components\Actions\Action::make('sendWalletCode')
                                 ->label('Send code')->icon('heroicon-o-paper-airplane')
                                 ->action(function (Get $get) {
-                                    $branch = Branch::find($get('branch_id'));
                                     try {
                                         $sales = app(\App\Services\SalesService::class);
                                         $payer = $sales->walletPayer(['wallet_member_code' => $get('wallet_member_code')], null, true);
                                         $customer = $get('mode') === 'existing' ? Member::find($get('customer.member_id')) : null;
                                         $for = $customer ? ($customer->id === $payer->id ? null : $customer->name . ' (' . $customer->member_code . ')')
                                             : (filled($get('customer.name')) ? (string) $get('customer.name') : null);
-                                        $sales->sendWalletCode((int) $get('branch_id'), (int) $payer->id,
-                                            round(self::totals($get('cart') ?? [])['grand'] * ($branch?->fxRateToBase() ?? 1.0), 2), $for);
+                                        $due = self::dueBase($get('cart') ?? [], $get('branch_id'));
+                                        if ($due > 0 && $get('payment_type') === \App\Services\SalesService::PAY_PARTIAL) {
+                                            $due = $sales::partialWalletAmount($get('wallet_amount'), $due);
+                                        }
+                                        $sales->sendWalletCode((int) $get('branch_id'), (int) $payer->id, $due, $for);
                                     } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
                                         Notification::make()->danger()->title($e->getMessage())->send();
 
@@ -996,7 +1014,7 @@ class Sales extends Page implements HasForms
     }
 
     /** Under the wallet holder's ID: who it is, what the wallet holds, and whether it covers the bill. */
-    protected static function walletHint(?string $code, array $cart, $branchId): ?HtmlString
+    protected static function walletHint(?string $code, array $cart, $branchId, bool $partial = false): ?HtmlString
     {
         if (blank($code)) {
             return null;
@@ -1006,11 +1024,26 @@ class Sales extends Page implements HasForms
             return new HtmlString('<span style="color:#dc2626">No distributor has this ID.</span>');
         }
         $held = (float) (\App\Models\MemberWallet::where('member_id', $member->id)->value('cash_balance') ?? 0);
-        $due = round(self::totals($cart)['grand'] * (Branch::find($branchId)?->fxRateToBase() ?? 1.0), 2);
-        $short = $due > 0 && $held + 0.005 < $due;
+        $due = self::dueBase($cart, $branchId);
+        $short = ! $partial && $due > 0 && $held + 0.005 < $due;
 
         return new HtmlString(e($member->name) . ' — cash wallet <b>₹' . \App\Support\Money::group($held) . '</b>'
-            . ($short ? ' <span style="color:#dc2626">— not enough for this bill of ₹' . \App\Support\Money::group($due) . '</span>' : ''));
+            . ($short ? ' <span style="color:#dc2626">— not enough for this bill of ₹' . \App\Support\Money::group($due) . ' — use Partial wallet</span>' : ''));
+    }
+
+    /** The bill total in INR base — what a cash wallet is asked for. */
+    protected static function dueBase(array $cart, $branchId): float
+    {
+        return round(self::totals($cart)['grand'] * (Branch::find($branchId)?->fxRateToBase() ?? 1.0), 2);
+    }
+
+    /** Partial wallet: everything the wallet holds, when that is less than the bill. */
+    protected static function walletOffer(?string $code, array $cart, $branchId): ?float
+    {
+        $member = filled($code) ? Member::where('member_code', strtoupper(trim($code)))->first() : null;
+        $held = $member ? round((float) (\App\Models\MemberWallet::where('member_id', $member->id)->value('cash_balance') ?? 0), 2) : 0.0;
+
+        return $held > 0 && $held < self::dueBase($cart, $branchId) ? $held : null;
     }
 
     protected static function stockOptions($branchId, array $exclude = []): array
@@ -1036,7 +1069,7 @@ class Sales extends Page implements HasForms
             return [];
         }
 
-        return [$cash->id => Translatable::pick($cash->name, $default) . " [{$cash->code}] · no cash stock — Distributor's cash wallet pay mode only"];
+        return [$cash->id => Translatable::pick($cash->name, $default) . " [{$cash->code}] · no cash stock — cash wallet pay modes only"];
     }
 
     protected static function heldStockOptions($branchId, array $exclude, string $default): array

@@ -144,6 +144,32 @@ Route::get('/admin/advance-booking-documents/{booking}/{index}', function (\App\
     return $disk->response($path);
 })->whereNumber('index')->middleware(['web', 'auth'])->name('advance-booking.document');
 
+// Admin: advance payment vouchers to vendors (Head Office only, board 2026-12-15) - the item files, the receipts, the printed voucher.
+Route::middleware(['web', 'auth'])->group(function () {
+    $gate = fn () => abort_unless(\App\Filament\Resources\PurchaseAdvanceResource::canViewAny(), 403);
+    $serve = function (?string $path) {
+        $disk = \Illuminate\Support\Facades\Storage::disk('local');
+        abort_unless($path && $disk->exists($path), 404, 'File not found on the server.');
+
+        return $disk->response($path);
+    };
+    Route::get('/admin/purchase-advance-items/{advance}/{index}', function (\App\Models\PurchaseAdvance $advance, int $index) use ($gate, $serve) {
+        $gate();
+
+        return $serve(array_values((array) $advance->attachments)[$index] ?? null);
+    })->whereNumber('index')->name('purchase-advance.item');
+    Route::get('/admin/purchase-advance-receipts/{payment}', function (\App\Models\PurchaseAdvancePayment $payment) use ($gate, $serve) {
+        $gate();
+
+        return $serve($payment->attachment);
+    })->name('purchase-advance.receipt');
+    Route::get('/admin/purchase-advance-voucher/{advance}', function (\App\Models\PurchaseAdvance $advance) use ($gate) {
+        $gate();
+
+        return app(\App\Services\PurchaseAdvanceService::class)->pdf($advance)->stream($advance->voucher_no . '.pdf');
+    })->name('purchase-advance.pdf');
+});
+
 // Admin: open the bill / receipt of an expense (Head Office only) - private disk.
 Route::get('/admin/expense-attachments/{expense}/{index}', function (\App\Models\Expense $expense, int $index) {
     abort_unless(auth()->check() && ! auth()->user()->isDistributor() && ! auth()->user()->isSupport(), 403);

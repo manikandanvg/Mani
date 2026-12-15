@@ -80,6 +80,18 @@ class GstAuditorReportTest extends TestCase
         return $inv;
     }
 
+    /** 2026-12-15: a QR of billed stock keeps grams in `quantity` and no unit_weight — weight and QTY stay true. */
+    public function test_a_line_kept_in_grams_gives_the_true_weight_and_pieces(): void
+    {
+        $this->redeem('RDM-HQ-0009', '2026-11-13', $this->hq, [['10 g Gold', 20, 0, 13000, 10]]);          // 20 g = 2 pieces
+        $this->redeem('RDM-HQ-0010', '2026-11-14', $this->hq, [['100 mg Gold', 0.1, 0, 13000, 40]]);       // one 100 mg coin
+        [$a, $b] = (new GstAuditorReport('new', '2026-11-01', '2026-11-30'))->b2cRows();
+        $json = fn (array $r) => json_encode($r);
+        $this->assertSame([2, 20.0], [$a['QTY'], (float) $a['GOLD WEIGHT(GM)']], $json($a));
+        $this->assertSame([1, 0.1], [$b['QTY'], (float) $b['GOLD WEIGHT(GM)']], $json($b));
+        $this->assertSame(286000.0, $a['TAXABLE AMOUNT']);
+    }
+
     /**
      * User 2026-11-13: a redemption is billed GST-INSIDE — the line value (gold + making + wastage)
      * is the bill. The register takes the GST out of net value and charges, and still ties

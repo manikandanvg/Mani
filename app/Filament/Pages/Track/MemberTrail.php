@@ -397,6 +397,8 @@ class MemberTrail
             __('Digi gold held (g)') => static::grams($gold),
             __('Digi silver held (g)') => static::grams($silver),
             __('Worth at today\'s rate') => $rate ? static::m($gold * (float) $rate->gold + $silver * (float) $rate->silver) : null,
+            __('Worth at today\'s DG rate (incl. 3% GST)') => $rate && (float) $rate->gold > 0 && (float) $rate->silver > 0
+                ? static::m($gold * app(\App\Services\Wallet\DigiMarketService::class)->dgRate('gold') + $silver * app(\App\Services\Wallet\DigiMarketService::class)->dgRate('silver')) : null,
             __('Invested in all') => static::m($paid->sum('amount')) . ' (' . $paid->sum('n') . ')',
             __('Invested in gold') => $metal('gold'),
             __('Invested in silver') => $metal('silver'),
@@ -530,6 +532,9 @@ class MemberTrail
         }
         foreach (static::range(SalesInvoice::where('wallet_member_id', $member->id)->where('wallet_paid', '>', 0), 'date', $from, $to)->get() as $s) {
             $push($s->date, $out, __('Bill paid from the wallet'), $s->invoice_no, $s->wallet_paid);
+        }
+        foreach (static::range(RdEntry::with('bond')->where('wallet_member_id', $member->id)->where('wallet_paid', '>', 0), 'paid_on', $from, $to)->get() as $r) {
+            $push($r->paid_on, $out, __('Gold Saving renewal paid from the wallet'), ($r->bond?->invoice_no ?: 'Contract #' . $r->bond_id) . ' · Due #' . $r->due_count, $r->wallet_paid);
         }
         foreach (static::range(SalesReturn::where('member_id', $member->id)->whereNotNull('disbursed_at'), 'disbursed_at', $from, $to)->get() as $s) {
             $push($s->disbursed_at, $in, __('Sales return paid by the branch'), $s->return_no, $s->disbursed_amount);

@@ -57,7 +57,7 @@
             <span class="icl-fo-matches" x-show="q && matches" x-cloak x-text="matches + (matches === 1 ? ' match' : ' matches')"></span>
         </div>
         <button type="button" class="icl-btn" @click="openAll(true)">Expand all</button>
-        <button type="button" class="icl-btn" @click="openAll(false)">Collapse all</button>
+        <button type="button" class="icl-btn" @click="openAll(false)">Shrink all</button>
         <span class="icl-sep"></span>
         <button type="button" class="icl-btn icl-btn-ghost" @click="printTree()">⎙ Print</button>
         <span class="icl-hint"><span x-text="total"></span> distributors</span>
@@ -282,7 +282,7 @@
             </div>
         </div>
         <button type="button" class="icl-btn" @click="$dispatch('icl-expand')">Expand all</button>
-        <button type="button" class="icl-btn" @click="$dispatch('icl-collapse')">Collapse all</button>
+        <button type="button" class="icl-btn" @click="$dispatch('icl-collapse')">Shrink all</button>
         <span class="icl-sep"></span>
         <button type="button" class="icl-btn" @click="zoomOut()">&minus;</button>
         <button type="button" class="icl-btn" @click="reset()">Reset</button>

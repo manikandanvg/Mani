@@ -49,6 +49,24 @@ class SupportTicket extends Model
     /** A request to cancel an invoice / contract — listed on its own on the admin To-do. */
     public const CATEGORY_CANCEL = 'cancel';
 
+    /**
+     * Board 2026-12-15: Head Office acts on each of these requests by itself, so they are NEVER
+     * merged with the branch's other tickets — own line, own popup, own close.
+     */
+    public const UNMERGED = [self::CATEGORY_CANCEL, 'settlement'];
+
+    /** A settlement / cancel request — always a ticket of its own. */
+    public function standsAlone(): bool
+    {
+        return in_array($this->category, self::UNMERGED, true);
+    }
+
+    /** The tickets that may be read / closed / folded together with the others of their branch. */
+    public function scopeMergeable($query)
+    {
+        return $query->where(fn ($q) => $q->whereNull('category')->orWhereNotIn('category', self::UNMERGED));
+    }
+
     public const PRIORITIES = [
         'low' => 'Low',
         'medium' => 'Medium',
@@ -128,10 +146,10 @@ class SupportTicket extends Model
         return $this->hasMany(SupportTicketReply::class, 'ticket_id');
     }
 
-    /** Every ticket of this ticket's branch, itself included (the list is one line per branch). */
+    /** The branch's tickets that share one line on the list (settlement / cancel requests never do). */
     public function branchTickets(): HasMany
     {
-        return $this->hasMany(self::class, 'branch_id', 'branch_id');
+        return $this->hasMany(self::class, 'branch_id', 'branch_id')->mergeable();
     }
 
     /** The newest reply —the list shows who spoke last, so the desk sees what waits for it. */

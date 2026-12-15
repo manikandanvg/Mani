@@ -69,6 +69,7 @@ class AdvanceBookingService
                 'purpose' => filled($data['purpose'] ?? null) ? mb_substr(trim((string) $data['purpose']), 0, 255) : null,
                 'booker_name' => filled($data['booker_name'] ?? null) ? mb_substr(trim((string) $data['booker_name']), 0, 150) : null,
                 'booker_phone' => filled($data['booker_phone'] ?? null) ? mb_substr(preg_replace('/[^0-9+]/', '', (string) $data['booker_phone']), 0, 20) : null,
+                'booker_area' => filled($data['booker_area'] ?? null) ? mb_substr(trim((string) $data['booker_area']), 0, 150) : null,
                 'items' => $items ?: null,
                 'documents' => array_values(array_filter((array) ($data['documents'] ?? []))) ?: null,
                 'target_amount' => $target,

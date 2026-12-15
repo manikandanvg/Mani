@@ -175,7 +175,7 @@ class GenealogyRenderer
         }
         echo '</div>';
         if ($kids) {
-            echo '<button type="button" class="icl-toggle" @click.stop="open = ! open; $nextTick(() => centerOn($el.closest(\'.icl-card\')))" :title="open ? \'Collapse\' : \'Expand\'">';
+            echo '<button type="button" class="icl-toggle" @click.stop="open = ! open; $nextTick(() => centerOn($el.closest(\'.icl-card\')))" :title="open ? \'Shrink\' : \'Expand\'">';
             echo '<span x-text="open ? \'–\' : \'+\'"></span><span class="icl-count">', (int) $n['descendants'], '</span></button>';
         }
         echo '</div>';

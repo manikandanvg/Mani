@@ -135,6 +135,7 @@ class SupportTicketResource extends BaseResource
      * line (its newest ticket of the tab), and the popup reads all of them, past ticket numbers
      * included, as one conversation. Nothing is removed: every ticket keeps its own number, files
      * and open / closed state. A dealer's list is its own branch already and stays as it was.
+     * Board 2026-12-15: a settlement / cancel request is never merged — it always has its own line.
      */
     public static function onePerBranch(\Illuminate\Database\Eloquent\Builder $query, string $status, mixed $livewire): \Illuminate\Database\Eloquent\Builder
     {
@@ -142,9 +143,13 @@ class SupportTicketResource extends BaseResource
             return $query;
         }
 
-        return $query->where(fn ($w) => $w->whereNull('support_tickets.branch_id')->orWhereRaw(
-            'support_tickets.id = (select max(t2.id) from support_tickets t2 where t2.branch_id = support_tickets.branch_id and t2.status = ?)',
-            [$status]));
+        $alone = SupportTicket::UNMERGED;
+        $marks = implode(',', array_fill(0, count($alone), '?'));
+
+        return $query->where(fn ($w) => $w->whereNull('support_tickets.branch_id')
+            ->orWhereIn('support_tickets.category', $alone)
+            ->orWhereRaw('support_tickets.id = (select max(t2.id) from support_tickets t2 where t2.branch_id = support_tickets.branch_id and t2.status = ?'
+                . " and (t2.category is null or t2.category not in ({$marks})))", [$status, ...$alone]));
     }
 
     public static function form(Form $form): Form
@@ -231,7 +236,7 @@ class SupportTicketResource extends BaseResource
         return $table
             ->defaultSort('created_at', 'desc')
             ->modifyQueryUsing(fn (\Illuminate\Database\Eloquent\Builder $query) => $query->with('latestReply.user.roles')
-                ->when(! static::forDealer(), fn ($q) => $q->with('branchTickets:id,branch_id,ticket_no,status')))
+                ->when(! static::forDealer(), fn ($q) => $q->with('branchTickets:id,branch_id,ticket_no,status,category')))
             ->columns([
                 Tables\Columns\TextColumn::make('ticket_no')->label('Ticket #')->sortable()
                     // a past number (a ticket folded into this one by "Merge branch tickets") finds it too
@@ -244,13 +249,13 @@ class SupportTicketResource extends BaseResource
                 Tables\Columns\TextColumn::make('branch_tickets')->label('Branch tickets')
                     ->visible(fn () => ! static::forDealer())
                     ->state(function (SupportTicket $r) {
-                        $all = $r->branch_id ? $r->branchTickets : collect([$r]);
+                        $all = $r->branch_id && ! $r->standsAlone() ? $r->branchTickets : collect([$r]);
                         $open = $all->where('status', 'open')->count();
 
                         return $all->count() . ($open ? ' (' . $open . ' ' . __('open') . ')' : '');
                     })
                     ->description(function (SupportTicket $r) {
-                        $past = $r->branch_id ? $r->branchTickets->where('id', '!=', $r->id)->sortByDesc('id')->pluck('ticket_no') : collect();
+                        $past = $r->branch_id && ! $r->standsAlone() ? $r->branchTickets->where('id', '!=', $r->id)->sortByDesc('id')->pluck('ticket_no') : collect();
 
                         return $past->isEmpty() ? null
                             : $past->take(3)->implode(', ') . ($past->count() > 3 ? ' +' . ($past->count() - 3) : '');

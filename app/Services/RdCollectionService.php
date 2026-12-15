@@ -29,7 +29,9 @@ class RdCollectionService
     protected ?int $pendingBondId = null;
 
     /**
-     * @param  array  $data  keys: bond_id, branch_id, amount, cash_stock_id?, paid_on?, created_by?
+     * @param  array  $data  keys: bond_id, branch_id, amount, cash_stock_id?, paid_on?, created_by?,
+     *                       payment_mode? (cash / wallet / partial), and for the wallet modes
+     *                       wallet_member_code?, wallet_code, wallet_amount (partial; INR base)
      */
     public function collect(array $data): RdEntry
     {
@@ -68,6 +70,21 @@ class RdCollectionService
             // starts at N+3 (a row count would wrongly restart at N+1).
             $dueCount = self::nextDueNumber($bond);
 
+            // Board 2026-12-15: a renewal may be paid from a distributor's cash wallet — the saver's own
+            // or another's, with their code — in full, or in part with the rest in branch cash.
+            $mode = (string) ($data['payment_mode'] ?? RdEntry::PAY_CASH);
+            abort_unless(in_array($mode, [RdEntry::PAY_CASH, ...SalesService::WALLET_MODES], true), 422, 'Pick how the renewal is paid.');
+            $walletPaid = null;
+            $payer = null;
+            if ($mode !== RdEntry::PAY_CASH) {
+                $sales = app(SalesService::class);
+                $payer = $sales->walletPayer($data, $bond->member);
+                $due = round($amount * $fx, 2);
+                $walletPaid = $sales->takeFromWallet($payer, $bond->member,
+                    $mode === SalesService::PAY_PARTIAL ? SalesService::partialWalletAmount($data['wallet_amount'] ?? 0, $due) : $due,
+                    $branchId, $branch, $data['wallet_code'] ?? null, self::walletPurpose($bond->id));
+            }
+
             $entry = RdEntry::create([
                 'bond_id' => $bond->id,
                 'member_id' => $bond->member_id,
@@ -77,11 +94,17 @@ class RdCollectionService
                 'branch_id' => $branchId,
                 'currency_code' => $currency,
                 'fx_rate' => $fx,
+                'payment_mode' => $mode,
+                'wallet_paid' => $walletPaid,
+                'wallet_member_id' => $payer?->id,
             ]);
 
             // Every collection comes out of the branch's cash stock (complaint 2026-11-18: the
-            // field was optional, so a renewal saved with it left blank deducted nothing).
-            $this->deductCashStock((int) ($data['cash_stock_id'] ?? 0), $branchId, $amount, $paidOn, $userId, $entry->id);
+            // field was optional, so a renewal saved with it left blank deducted nothing) — less
+            // what a cash wallet paid: that money never came to the branch.
+            if (($cash = RdEntry::branchCashPart($entry)) > 0) {
+                $this->deductCashStock((int) ($data['cash_stock_id'] ?? 0), $branchId, $cash, $paidOn, $userId, $entry->id);
+            }
 
             $this->payBillMargin($bond, $branchId, $userId, $amount, $paidOn, $currency, $fx);
             // Legacy Trade::rdsales (user 2026-11-04): every instalment pays the plan's IC
@@ -273,6 +296,12 @@ class RdCollectionService
         }
     }
 
+    /** What a wallet code for a renewal is tied to — it cannot pay a bill or another renewal. */
+    public static function walletPurpose(int $bondId): string
+    {
+        return 'renewal:' . $bondId;
+    }
+
     /** Cash stock is held as rupee value (CashStockSeeder), so we deduct the collected amount. */
     protected function deductCashStock(int $stockId, int $branchId, float $amount, string $paidOn, ?int $userId, ?int $entryId = null): void
     {
@@ -326,10 +355,10 @@ class RdCollectionService
 
         return DB::table('rd_entries')->where('created_at', '>=', $from)->orderBy('id')->get()
             ->reject(function ($e) use ($byId, &$pool) {
-                if (isset($byId[$e->id])) {
+                if (isset($byId[$e->id]) || RdEntry::branchCashPart($e) <= 0) {   // nothing was due from the cash stock
                     return true;
                 }
-                $k = $e->branch_id . '|' . substr((string) $e->paid_on, 0, 10) . '|' . number_format((float) $e->value, 2, '.', '');
+                $k = $e->branch_id . '|' . substr((string) $e->paid_on, 0, 10) . '|' . number_format(RdEntry::branchCashPart($e), 2, '.', '');
                 if (($pool[$k] ?? 0) > 0) {
                     $pool[$k]--;
 
@@ -343,7 +372,7 @@ class RdCollectionService
     /** Deduct a past renewal that was saved without a cash deduction. */
     public function deductForEntry(object $entry, ?int $userId = null): void
     {
-        $this->deductCashStock(0, (int) $entry->branch_id, (float) $entry->value, substr((string) $entry->paid_on, 0, 10), $userId, (int) $entry->id);
+        $this->deductCashStock(0, (int) $entry->branch_id, RdEntry::branchCashPart($entry), substr((string) $entry->paid_on, 0, 10), $userId, (int) $entry->id);
     }
 
     /** The branch's cash stock row (ordinary stock, not a custom piece); created at 0 when missing. */

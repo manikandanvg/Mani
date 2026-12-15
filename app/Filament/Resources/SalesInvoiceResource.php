@@ -63,11 +63,25 @@ class SalesInvoiceResource extends BaseResource
     public const PAY_MODES = [
         'cash' => 'Cash',
         \App\Services\SalesService::PAY_WALLET => "Distributor's cash wallet",
+        \App\Services\SalesService::PAY_PARTIAL => 'Partial wallet',
         'online' => 'Online',
         'upi' => 'UPI',
         'cheque' => 'Cheque',
         'fx' => 'FX',
     ];
+
+    /** "Wallet ₹8,000.00 (LJT01) + branch cash ₹2,000.00" of a bill a cash wallet paid in part. */
+    public static function walletSplit(SalesInvoice $r): ?string
+    {
+        if ($r->payment_type !== \App\Services\SalesService::PAY_PARTIAL) {
+            return null;
+        }
+        $base = round((float) $r->grand_total * ((float) ($r->fx_rate ?: 1)), 2);
+
+        return 'Wallet ₹' . \App\Support\Money::group((float) $r->wallet_paid)
+            . ($r->walletMember ? ' (' . $r->walletMember->member_code . ')' : '')
+            . ' + branch cash ₹' . \App\Support\Money::group(max(0.0, $base - (float) $r->wallet_paid));
+    }
 
     public static function canCancel(SalesInvoice $record): bool
     {
@@ -121,6 +135,9 @@ class SalesInvoiceResource extends BaseResource
                     ->default(0.00),
                 Forms\Components\TextInput::make('payment_type')
                     ->required(),
+                Forms\Components\Placeholder::make('wallet_split')->label('Paid by')
+                    ->visible(fn (?SalesInvoice $record) => $record && static::walletSplit($record) !== null)
+                    ->content(fn (?SalesInvoice $record) => $record ? static::walletSplit($record) : null),
                 Forms\Components\TextInput::make('remarks')
                     ->required(),
                 // Cart items — the sale's actual lines, editable like the Sales screen
@@ -228,7 +245,8 @@ class SalesInvoiceResource extends BaseResource
                     ->numeric()
                     ->sortable(),
                 Tables\Columns\TextColumn::make('payment_type')->label('Pay mode')
-                    ->formatStateUsing(fn (?string $state) => static::PAY_MODES[$state] ?? ucfirst((string) $state)),
+                    ->formatStateUsing(fn (?string $state) => static::PAY_MODES[$state] ?? ucfirst((string) $state))
+                    ->description(fn (SalesInvoice $r) => static::walletSplit($r)),
                 Tables\Columns\TextColumn::make('remarks'),
                 Tables\Columns\TextColumn::make('status')->badge()
                     ->formatStateUsing(fn (?string $state) => ucfirst((string) ($state ?: 'active')))
@@ -245,7 +263,7 @@ class SalesInvoiceResource extends BaseResource
                     ->sortable()
                     ->toggleable(isToggledHiddenByDefault: true),
             ])
-            ->modifyQueryUsing(fn (Builder $query) => $query->with(['customer', 'branch', 'plan']))
+            ->modifyQueryUsing(fn (Builder $query) => $query->with(['customer', 'branch', 'plan', 'walletMember']))
             ->recordClasses(fn (SalesInvoice $r) => $r->status === 'cancelled' ? 'opacity-60 line-through' : null)
             ->filters([
                 Tables\Filters\SelectFilter::make('status')

@@ -48,7 +48,8 @@ class SupportTicketPanel extends Component implements HasForms
     /**
      * User 2026-12-12: Head Office reads the BRANCH, not one ticket — every ticket of the ticket's
      * branch, oldest first, with its number, files and replies, as one conversation like the
-     * Support Chat. A dealer (and a ticket with no branch) reads the one ticket, as before.
+     * Support Chat. A dealer (and a ticket with no branch) reads the one ticket, as before — and so
+     * does everybody for a settlement / cancel request (board 2026-12-15).
      *
      * @return \Illuminate\Support\Collection<int, SupportTicket>
      */
@@ -57,11 +58,11 @@ class SupportTicketPanel extends Component implements HasForms
         $with = ['member', 'branch', 'opener.roles', 'assignee', 'closer',
             'replies' => fn ($q) => $q->with('user.roles')->orderBy('created_at')->orderBy('id')];
 
-        if (! static::isDesk() || ! $ticket->branch_id) {
+        if (! static::isDesk() || ! $ticket->branch_id || $ticket->standsAlone()) {
             return collect([$ticket->load($with)]);
         }
 
-        $all = SupportTicketResource::getEloquentQuery()->where('branch_id', $ticket->branch_id)
+        $all = SupportTicketResource::getEloquentQuery()->mergeable()->where('branch_id', $ticket->branch_id)
             ->with($with)->latest('id')->limit(self::HISTORY)->get();
         if (! $all->contains('id', $ticket->id)) {
             $all->push($ticket->load($with));   // an old ticket found by a search: shown with the newest
@@ -76,7 +77,8 @@ class SupportTicketPanel extends Component implements HasForms
         abort_unless(static::isDesk(), 403);
         $current = $this->ticket();
         $target = SupportTicketResource::getEloquentQuery()->findOrFail($id);
-        abort_unless($current->branch_id && (int) $target->branch_id === (int) $current->branch_id, 404);
+        abort_unless($current->branch_id && (int) $target->branch_id === (int) $current->branch_id
+            && ! $current->standsAlone() && ! $target->standsAlone(), 404);
 
         $this->ticketId = $target->id;
         $this->suggestedKey = null;
@@ -161,15 +163,15 @@ class SupportTicketPanel extends Component implements HasForms
     /**
      * User 2026-12-12: "Close all tickets" — every OPEN ticket of the branch is closed in one click.
      * Each one is closed the same way as by its own button (its distributor gets the usual
-     * "ticket resolved" notice).
+     * "ticket resolved" notice). Settlement / cancel requests are closed one by one, never here.
      */
     public function closeAll(): void
     {
         abort_unless(static::isDesk(), 403);
         $ticket = $this->ticket();
-        abort_unless((bool) $ticket->branch_id, 404);
+        abort_unless($ticket->branch_id && ! $ticket->standsAlone(), 404);
 
-        SupportTicketResource::getEloquentQuery()->where('branch_id', $ticket->branch_id)->where('status', 'open')
+        SupportTicketResource::getEloquentQuery()->mergeable()->where('branch_id', $ticket->branch_id)->where('status', 'open')
             ->orderBy('id')->get()
             ->each(fn (SupportTicket $t) => $t->update(['status' => 'closed', 'closed_by' => auth()->id(), 'closed_at' => now()]));
 
@@ -201,8 +203,8 @@ class SupportTicketPanel extends Component implements HasForms
         return view('livewire.support-ticket-panel', [
             'ticket' => $ticket,     // the one the reply / close goes to
             'tickets' => $tickets,   // the conversation: the branch's tickets (one for a dealer)
-            'earlier' => static::isDesk() && $ticket->branch_id
-                ? max(0, SupportTicketResource::getEloquentQuery()->where('branch_id', $ticket->branch_id)->count() - $tickets->count()) : 0,
+            'earlier' => static::isDesk() && $ticket->branch_id && ! $ticket->standsAlone()
+                ? max(0, SupportTicketResource::getEloquentQuery()->mergeable()->where('branch_id', $ticket->branch_id)->count() - $tickets->count()) : 0,
             'isDesk' => static::isDesk(),
             'facts' => static::isDesk() && $ticket->member
                 ? \App\Services\Support\SupportBot::factsForMember($ticket->member) : [],

@@ -88,7 +88,7 @@ class SavingGoalController extends Controller
         $days = max(1, (int) Carbon::today()->diffInDays($g->target_date, false));
         $overdue = $g->target_date->lt(Carbon::today());
         try {
-            $rate = $this->market->rate($g->metal);
+            $rate = $this->market->dgRate($g->metal);
         } catch (\RuntimeException) {
             $rate = 0.0;
         }

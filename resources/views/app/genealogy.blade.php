@@ -170,7 +170,7 @@
             <span class="icl-notfound" x-show="notFound" x-cloak x-text="`No match for “${q}”`"></span>
         </div>
         <button type="button" class="icl-btn icl-btn-ghost" @click="openAll(true)">Expand</button>
-        <button type="button" class="icl-btn icl-btn-ghost" @click="openAll(false)">Collapse</button>
+        <button type="button" class="icl-btn icl-btn-ghost" @click="openAll(false)">Shrink</button>
         <span class="icl-hint"><span x-text="total"></span> distributors</span>
     </div>
 
@@ -310,7 +310,7 @@
             </div>
         </div>
         <button type="button" class="icl-btn icl-btn-ghost" @click="$dispatch('icl-expand')">Expand</button>
-        <button type="button" class="icl-btn icl-btn-ghost" @click="$dispatch('icl-collapse')">Collapse</button>
+        <button type="button" class="icl-btn icl-btn-ghost" @click="$dispatch('icl-collapse')">Shrink</button>
         <button type="button" class="icl-btn" @click="zoomOut()">−</button>
         <button type="button" class="icl-btn" @click="reset()">⟲</button>
         <button type="button" class="icl-btn" @click="zoomIn()">+</button>

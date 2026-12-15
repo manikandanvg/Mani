@@ -30,7 +30,8 @@ class NativePaymentTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        LiveRate::create(['country' => 'IN', 'gold' => 6000, 'silver' => 80, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+        // DG rate = live rate + 3 % GST (board 2026-12-15): this live rate gives a round ₹6,000 a gram
+        LiveRate::create(['country' => 'IN', 'gold' => 5825.24, 'silver' => 80, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
         $this->member = Member::create([
             'member_code' => 'NP1', 'name' => 'Native Payer', 'phone' => '9000000600', 'joined_on' => now(),
             'placement' => 'level', 'rank_id' => Rank::firstOrCreate(['code' => 'MEMBER'], ['name' => ['en' => 'Member'], 'depth' => 0, 'target_bv' => 0])->id,

@@ -18,8 +18,6 @@ class SocialPost extends Model
     public function author() { return $this->belongsTo(User::class, 'author_id'); }
     public function poster() { return $this->morphTo(); }   // app author (Member/Customer)
     public function media() { return $this->hasMany(SocialPostMedia::class, 'post_id'); }
-    public function comments() { return $this->hasMany(SocialComment::class, 'post_id'); }
-    public function likes() { return $this->hasMany(SocialLike::class, 'post_id'); }
 
     // App-facing (Member/Customer) engagement — Phase 5a.
     public function reactions() { return $this->hasMany(SocialPostReaction::class, 'post_id'); }

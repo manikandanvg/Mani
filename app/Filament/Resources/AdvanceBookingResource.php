@@ -99,6 +99,7 @@ class AdvanceBookingResource extends BaseResource
                 Forms\Components\TextInput::make('booker_phone')->label('Booker phone number')->tel()->required()
                     ->regex('/^\+?[0-9]{10,15}$/')->maxLength(20)
                     ->validationMessages(['regex' => 'Enter the phone number in digits (10 to 15).']),
+                Forms\Components\TextInput::make('booker_area')->label('Area')->required()->maxLength(150),
             ]),
             Forms\Components\Repeater::make('items')->label('Stock items expected to purchase')
                 ->schema([
@@ -187,6 +188,7 @@ class AdvanceBookingResource extends BaseResource
                 // Board 2026-12-09: who booked, what stock, which papers — all on the row.
                 Tables\Columns\TextColumn::make('booker_name')->label('Booker')->searchable()->sortable()->placeholder('—')->wrap(),
                 Tables\Columns\TextColumn::make('booker_phone')->label('Booker phone')->searchable()->placeholder('—'),
+                Tables\Columns\TextColumn::make('booker_area')->label('Area')->searchable()->sortable()->placeholder('—')->wrap(),
                 Tables\Columns\TextColumn::make('items')->label('Expected to purchase')
                     ->state(fn (AdvanceBooking $r) => $r->itemLines() ?: null)
                     ->listWithLineBreaks()->placeholder('—'),
@@ -319,6 +321,7 @@ class AdvanceBookingResource extends BaseResource
                     ->formatStateUsing(fn ($state, AdvanceBooking $r) => trim($state . ' — ' . Translatable::pick($r->plan?->name ?? []), ' —')),
                 Infolists\Components\TextEntry::make('booker_name')->label('Booker name')->placeholder('—'),
                 Infolists\Components\TextEntry::make('booker_phone')->label('Booker phone number')->placeholder('—')->copyable(),
+                Infolists\Components\TextEntry::make('booker_area')->label('Area')->placeholder('—'),
                 Infolists\Components\TextEntry::make('purpose')->placeholder('—')->visible(fn (AdvanceBooking $r) => filled($r->purpose)),
                 Infolists\Components\TextEntry::make('items')->label('Stock items expected to purchase')
                     ->state(fn (AdvanceBooking $r) => $r->itemLines() ?: null)->listWithLineBreaks()->placeholder('—'),

@@ -4,9 +4,12 @@ namespace App\Filament\Pages;
 
 use App\Models\Bond;
 use App\Models\Branch;
+use App\Models\Member;
+use App\Models\MemberWallet;
 use App\Models\RdEntry;
 use App\Models\Stock;
 use App\Services\RdCollectionService;
+use App\Services\SalesService;
 use App\Support\Translatable;
 use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\Placeholder;
@@ -56,6 +59,7 @@ class RdCollection extends Page implements HasForms
             'branch_id' => $branchId,
             // the branch's cash holding is picked already — the counter cannot skip it
             'cash_stock_id' => $branchId ? RdCollectionService::branchCashStock((int) $branchId)?->id : null,
+            'payment_mode' => RdEntry::PAY_CASH,
             'paid_on' => now()->toDateString(),
         ]);
     }
@@ -85,6 +89,10 @@ class RdCollection extends Page implements HasForms
                                 }
                             }
                             $set('amount', $fixed ?? ($bond ? (float) $bond->value : null));
+                            // the saver most often pays from the own wallet — the ID can be changed
+                            $set('wallet_member_code', $bond?->member?->member_code);
+                            $set('wallet_code', null);
+                            $this->offerWallet();
                         })
                         ->columnSpanFull(),
                     Placeholder::make('schedule')
@@ -93,7 +101,33 @@ class RdCollection extends Page implements HasForms
                         ->columnSpanFull(),
                 ]),
                 Section::make('Collection')->columns(2)->schema([
+                    // Board 2026-12-15: branch cash, a distributor's cash wallet, or both.
+                    Select::make('payment_mode')->label('Paid by')
+                        ->options([
+                            RdEntry::PAY_CASH => 'Branch Cash',
+                            SalesService::PAY_WALLET => "Distributor's cash wallet",
+                            SalesService::PAY_PARTIAL => 'Partial — cash wallet + branch cash',
+                        ])
+                        ->default(RdEntry::PAY_CASH)->required()->selectablePlaceholder(false)->live()
+                        ->afterStateUpdated(fn () => $this->offerWallet()),
+                    TextInput::make('wallet_member_code')->label('Distributor ID (cash wallet holder)')
+                        ->visible(fn (Get $get) => static::usesWallet($get))
+                        ->required()->maxLength(30)->live(onBlur: true)
+                        ->afterStateUpdated(fn () => $this->offerWallet())
+                        ->helperText(fn (Get $get) => $this->walletHint($get('wallet_member_code'))),
+                    TextInput::make('wallet_amount')->label('From the cash wallet (₹)')->prefix('₹')
+                        ->visible(fn (Get $get) => $get('payment_mode') === SalesService::PAY_PARTIAL)
+                        ->required()->numeric()->minValue(0.01)->live(onBlur: true)
+                        ->helperText(fn (Get $get) => (float) $get('wallet_amount') > 0 && ($rest = round($this->dueBase() - (float) $get('wallet_amount'), 2)) > 0
+                            ? new HtmlString('Branch cash to collect: <b>₹' . \App\Support\Money::group($rest) . '</b>') : null),
+                    TextInput::make('wallet_code')->label("Distributor's code (cash wallet)")
+                        ->visible(fn (Get $get) => static::usesWallet($get))
+                        ->required()->numeric()->length(6)
+                        ->suffixAction(\Filament\Forms\Components\Actions\Action::make('sendWalletCode')
+                            ->label('Send code')->icon('heroicon-o-paper-airplane')
+                            ->action(fn () => $this->sendWalletCode())),
                     Select::make('cash_stock_id')
+                        ->visible(fn (Get $get) => $get('payment_mode') !== SalesService::PAY_WALLET)
                         ->label('Cash stock (this branch)')
                         ->options(fn (Get $get) => $this->cashStockOptions($get('branch_id')))
                         ->helperText('The collected amount is deducted from this cash holding.')
@@ -142,6 +176,67 @@ class RdCollection extends Page implements HasForms
                 ]),
             ])
             ->statePath('data');
+    }
+
+    protected static function usesWallet(Get $get): bool
+    {
+        return in_array($get('payment_mode'), SalesService::WALLET_MODES, true);
+    }
+
+    /** The renewal amount in INR base — what a cash wallet is asked for. */
+    protected function dueBase(): float
+    {
+        return round((float) ($this->data['amount'] ?? 0) * (Branch::find($this->data['branch_id'] ?? null)?->fxRateToBase() ?? 1.0), 2);
+    }
+
+    protected function walletHeld(?string $code): ?float
+    {
+        $member = filled($code) ? Member::where('member_code', strtoupper(trim($code)))->first() : null;
+
+        return $member ? round((float) (MemberWallet::where('member_id', $member->id)->value('cash_balance') ?? 0), 2) : null;
+    }
+
+    /** Partial: everything the wallet holds, when that is less than the renewal. */
+    protected function offerWallet(): void
+    {
+        $held = $this->walletHeld($this->data['wallet_member_code'] ?? null);
+        $this->data['wallet_amount'] = ($this->data['payment_mode'] ?? null) === SalesService::PAY_PARTIAL && $held > 0 && $held < $this->dueBase() ? $held : null;
+    }
+
+    protected function walletHint(?string $code): ?HtmlString
+    {
+        if (blank($code)) {
+            return null;
+        }
+        $member = Member::where('member_code', strtoupper(trim($code)))->first();
+        if (! $member) {
+            return new HtmlString('<span style="color:#dc2626">No distributor has this ID.</span>');
+        }
+
+        return new HtmlString(e($member->name) . ' — cash wallet <b>₹' . \App\Support\Money::group((float) $this->walletHeld($code)) . '</b>');
+    }
+
+    /** The code that lets this branch take the money — to the wallet holder's app inbox. */
+    protected function sendWalletCode(): void
+    {
+        $bond = Bond::with('member')->find($this->data['bond_id'] ?? null);
+        try {
+            abort_unless($bond, 422, 'Pick the Gold Saving profile first.');
+            $sales = app(SalesService::class);
+            $payer = $sales->walletPayer(['wallet_member_code' => $this->data['wallet_member_code'] ?? null], $bond->member);
+            $due = $this->dueBase();
+            if (($this->data['payment_mode'] ?? null) === SalesService::PAY_PARTIAL) {
+                $due = SalesService::partialWalletAmount($this->data['wallet_amount'] ?? 0, $due);
+            }
+            $sales->sendWalletCode((int) $this->data['branch_id'], (int) $payer->id, $due,
+                $bond->member && $bond->member_id !== $payer->id ? $bond->member->name . ' (' . $bond->member->member_code . ')' : null,
+                RdCollectionService::walletPurpose($bond->id));
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            Notification::make()->danger()->title($e->getMessage())->send();
+
+            return;
+        }
+        Notification::make()->success()->title('Code sent to the app inbox of ' . $payer->name . ' (' . $payer->member_code . ')')->send();
     }
 
     /** Active RD/Gold-Saving bonds, labelled member (code) — plan — ₹installment. */
@@ -228,6 +323,10 @@ class RdCollection extends Page implements HasForms
                 'amount' => $data['amount'],
                 'cash_stock_id' => $data['cash_stock_id'] ?? null,
                 'created_by' => auth()->id(),
+                'payment_mode' => $data['payment_mode'] ?? RdEntry::PAY_CASH,
+                'wallet_member_code' => $data['wallet_member_code'] ?? null,
+                'wallet_code' => $data['wallet_code'] ?? null,
+                'wallet_amount' => $data['wallet_amount'] ?? null,
             ]);
         } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
             Notification::make()->danger()->title('Renewal not saved')->body($e->getMessage())->persistent()->send();
@@ -261,6 +360,7 @@ class RdCollection extends Page implements HasForms
         $this->form->fill([
             'branch_id' => $data['branch_id'],
             'cash_stock_id' => RdCollectionService::branchCashStock((int) $data['branch_id'])?->id,
+            'payment_mode' => RdEntry::PAY_CASH,
             'paid_on' => now()->toDateString(),
         ]);
     }

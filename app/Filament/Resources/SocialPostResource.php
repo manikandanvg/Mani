@@ -95,6 +95,11 @@ class SocialPostResource extends BaseResource
                     ),
             ])
             ->actions([
+                // Board 2026-12-15: who liked it and every comment, in a popup.
+                Tables\Actions\Action::make('engagement')->label('Likes & comments')->icon('heroicon-m-heart')->color('gray')
+                    ->modalHeading('Likes & comments')->modalWidth('3xl')
+                    ->modalSubmitAction(false)->modalCancelActionLabel('Close')
+                    ->modalContent(fn (SocialPost $record) => view('filament.modals.social-post-engagement', ['record' => $record])),
                 // Moderation (item 8): hide keeps the row for the record; the app stops showing it.
                 Tables\Actions\Action::make('toggleHidden')
                     ->label(fn (SocialPost $r) => $r->is_hidden ? 'Unhide' : 'Hide')

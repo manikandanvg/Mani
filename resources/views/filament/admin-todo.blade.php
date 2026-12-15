@@ -22,6 +22,12 @@
                         </span>
                         <span class="icl-todo-pill {{ $item['count'] > 0 ? 'is-on' : '' }}">{{ number_format($item['count']) }}</span>
                     </a>
+                    @foreach ($item['tickets'] ?? [] as $ticket)
+                        <a href="{{ $ticket['url'] }}" class="icl-todo-sub"><b>{{ $ticket['no'] }}</b> {{ $ticket['text'] }}</a>
+                    @endforeach
+                    @if (($more = $item['count'] - count($item['tickets'] ?? [])) > 0 && ! empty($item['tickets']))
+                        <a href="{{ $item['url'] }}" class="icl-todo-sub">+ {{ number_format($more) }}</a>
+                    @endif
                 </li>
             @endforeach
         </ul>
@@ -53,6 +59,9 @@
     .icl-todo-row { display: flex; align-items: center; gap: .75rem; padding: .65rem 1rem; border-bottom: 1px solid rgba(128, 128, 128, .12); }
     .icl-todo-row:hover { background: rgba(171, 34, 47, .07); }
     .icl-todo-row.is-clear { opacity: .6; }
+    .icl-todo-sub { display: block; padding: .4rem 1rem .4rem 3.25rem; font-size: .78rem; border-bottom: 1px solid rgba(128, 128, 128, .12);
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .icl-todo-sub:hover { background: rgba(171, 34, 47, .07); }
     .icl-todo-no { width: 1.5rem; height: 1.5rem; flex: none; border-radius: 9999px; background: rgba(128, 128, 128, .15); font-size: .72rem;
         font-weight: 700; line-height: 1.5rem; text-align: center; }
     .icl-todo-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }

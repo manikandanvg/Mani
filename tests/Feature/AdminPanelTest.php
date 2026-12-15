@@ -54,7 +54,7 @@ class AdminPanelTest extends TestCase
             'live-rates', 'settings',
             // community modules
             'memos', 'drive-folders', 'drive-files',
-            'social-posts', 'social-comments',
+            'social-posts',
         ];
 
         foreach ($resources as $slug) {

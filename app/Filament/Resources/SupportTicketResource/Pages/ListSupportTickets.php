@@ -27,13 +27,13 @@ class ListSupportTickets extends ListRecords
                     $open = $svc->groups();
                     $all = $svc->groups(true);
                     if ($all->isEmpty()) {
-                        return 'No branch has more than one ticket.';
+                        return 'No branch has more than one ticket to merge (Settlement and Cancel Invoice/Contract tickets are left out).';
                     }
 
                     return $open->count() . ' branch(es) have more than one OPEN ticket (' . $open->sum->count() . ' tickets); counting closed tickets too, '
                         . $all->count() . ' branch(es) have ' . $all->sum->count() . ' tickets between them. '
                         . 'Each branch\'s tickets become ONE ticket with the whole conversation in the order it was written; '
-                        . 'the past ticket numbers stay on it. No message is sent. This cannot be undone.';
+                        . 'the past ticket numbers stay on it. Settlement and Cancel Invoice/Contract tickets are left out. No message is sent. This cannot be undone.';
                 })
                 ->form([
                     \Filament\Forms\Components\Checkbox::make('with_closed')

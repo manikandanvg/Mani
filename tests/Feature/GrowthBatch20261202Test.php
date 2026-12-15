@@ -27,7 +27,8 @@ class GrowthBatch20261202Test extends TestCase
         $rank = Rank::create(['code' => 'MEMBER', 'name' => ['en' => 'Distributor'], 'depth' => 0, 'is_active' => true]);
         $this->member = Member::forceCreate(['member_code' => 'GB1', 'name' => 'Saver', 'phone' => '9000000901',
             'joined_on' => '2026-01-01', 'placement' => 'level', 'status' => 'active', 'rank_id' => $rank->id]);
-        LiveRate::create(['country' => 'IN', 'gold' => 10000, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+        // DG rate = live rate + 3 % GST (board 2026-12-15): this live rate gives a round ₹10,000 a gram
+        LiveRate::create(['country' => 'IN', 'gold' => 9708.74, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
     }
 
     public function test_a_goal_says_what_to_put_aside_each_day_and_closes_itself_when_reached(): void
