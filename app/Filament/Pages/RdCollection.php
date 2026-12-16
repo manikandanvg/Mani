@@ -130,10 +130,12 @@ class RdCollection extends Page implements HasForms
                         ->visible(fn (Get $get) => $get('payment_mode') !== SalesService::PAY_WALLET)
                         ->label('Cash stock (this branch)')
                         ->options(fn (Get $get) => $this->cashStockOptions($get('branch_id')))
-                        ->helperText('The collected amount is deducted from this cash holding.')
+                        ->helperText(fn (Get $get) => $this->cashHint($get))
                         // complaint 2026-11-18: it was optional and empty, so renewals deducted nothing
                         ->required()
-                        ->searchable(),
+                        // board 2026-12-16: a plain select — the searchable one kept showing the balance
+                        // of before the last renewal until the page was refreshed
+                        ->native()->selectablePlaceholder(false),
                     TextInput::make('amount')
                         ->label('Payment received (₹)')
                         ->numeric()
@@ -181,6 +183,27 @@ class RdCollection extends Page implements HasForms
     protected static function usesWallet(Get $get): bool
     {
         return in_array($get('payment_mode'), SalesService::WALLET_MODES, true);
+    }
+
+    /** The branch's cash stock as it stands NOW, and what this renewal leaves of it. */
+    protected function cashHint(Get $get): ?HtmlString
+    {
+        $branchId = (int) $get('branch_id');
+        if (! $branchId) {
+            return null;
+        }
+        $money = fn (float $v) => '₹' . \App\Support\Money::group($v);
+        $held = (float) (RdCollectionService::branchCashStock($branchId, false)?->quantity ?? 0);
+        $need = (float) $get('amount');
+        if ($get('payment_mode') === SalesService::PAY_PARTIAL) {
+            $need -= (float) $get('wallet_amount') / (Branch::find($branchId)?->fxRateToBase() ?: 1.0);
+        }
+        $need = round(max(0.0, $need), 2);
+        if (($short = RdCollectionService::cashShortage($branchId, $need)) !== null) {
+            return new HtmlString('<span style="color:#dc2626;font-weight:600">' . e($short) . '</span>');
+        }
+
+        return new HtmlString('Available <b>' . $money($held) . '</b>' . ($need > 0 ? ' — after this renewal <b>' . $money($held - $need) . '</b>' : ''));
     }
 
     /** The renewal amount in INR base — what a cash wallet is asked for. */

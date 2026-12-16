@@ -68,7 +68,7 @@ class CreateSalesReturn extends CreateRecord
     }
 
     /**
-     * User 2026-12-07: Redeem QR sends a settlement QR here (?qr=id&branch=id) — the form opens
+     * A link with ?qr=id&branch=id opens the form
      * with the branch, the distributor, the QR and its auto cart already picked. A QR this branch
      * may not take back (not pending, another branch's) fills nothing.
      */

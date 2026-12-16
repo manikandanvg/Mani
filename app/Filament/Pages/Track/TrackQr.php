@@ -163,7 +163,7 @@ class TrackQr extends TrackPage
             if ($qr->kind === 'settlement') {
                 $only = (int) ($qr->only_branch_id ?? 0);
                 $only = $only ? (int) (Branch::settlementBranchId($only) ?: $only) : 0;
-                $add('info', __('Settlement QR — taken on Sales Returns, not on Redeem QR'),
+                $add('info', __('Settlement QR — redeemed on Redeem QR, or taken back on Sales Returns'),
                     __('At') . ' ' . (($only ? Branch::whereKey($only)->value('name') : null) ?: __('the dealer branch of the contract')) . ' ' . __('or at Head Office.')
                     . ' ' . __('The branch that billed the contract may also take it back on Sales Returns.'));
             } elseif ($modeA) {
@@ -307,7 +307,7 @@ class TrackQr extends TrackPage
                     $qr->status === 'cancelled' => __('QR cancelled — it can no longer be redeemed'),
                     (bool) $inv => __('Redemption invoice') . ' ' . $inv->invoice_no . ' · ₹' . $this->money($inv->grand_total),
                     $qr->status === 'redeemed' => null,
-                    $qr->kind === 'settlement' => __('Settlement QR — taken on Sales Returns'),
+                    $qr->kind === 'settlement' => __('Settlement QR — Redeem QR or Sales Returns'),
                     default => $branchLocked ? __('Redeemable only at') . ' ' . ($qr->branch?->name ?? __('the billing branch')) : __('Redeemable at any dealer'),
                 }],
             ['title' => __('Stock given from'), 'done' => (bool) $inv, 'when' => $inv ? $this->dmy($inv->invoice_date) : null,

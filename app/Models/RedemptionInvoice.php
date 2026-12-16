@@ -47,16 +47,8 @@ class RedemptionInvoice extends Model
         return $this->hasOne(SalesReturn::class, 'redemption_invoice_id');
     }
 
-    /**
-     * Was a SETTLEMENT QR redeemed here? (user 2026-12-07) No restock order is raised for it —
-     * a settlement is taken in cash on Sales Returns; coins given for it are not replaced.
-     */
-    public function isSettlementQr(): bool
-    {
-        return $this->qr?->kind === 'settlement';
-    }
-
-    public const NO_SETTLEMENT_RESTOCK = 'No restock order for a settlement QR — the coins given for it are not replaced. A settlement is taken in cash on Sales Returns.';
+    /** A QR taken back on Sales Returns, or a cancelled redemption: no coin left the branch, nothing to restock. */
+    public const NO_STOCK_GIVEN = 'No restock order for this invoice — it was cancelled or taken back on Sales Returns, so no stock left the branch.';
 
     public function isResale(): bool
     {

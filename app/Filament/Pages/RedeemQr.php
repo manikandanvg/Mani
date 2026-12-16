@@ -244,28 +244,11 @@ class RedeemQr extends Page implements HasForms
 
         try {
             $svc = app(RedemptionService::class);
-            // a settlement QR only passes through here on its way to Sales Returns, so it is checked
-            // by the Sales Returns rule (its billed branch may take it back too)
-            $lookup = $svc->lookup($code, $branchId, RedeemableQr::where('qr_code', $code)->value('kind') === 'settlement');
+            // board 2026-12-16: a settlement QR is redeemed here like any other; only one waiting on
+            // Sales Returns for Head Office is refused (lookup checks it)
+            $lookup = $svc->lookup($code, $branchId);
         } catch (\Throwable $e) {
             Notification::make()->danger()->title('Cannot redeem this QR')->body($e->getMessage())->send();
-
-            return;
-        }
-
-        // board 2026-12-09: a QR waiting on Sales Returns for Head Office goes nowhere from here
-        if (($waiting = $svc->awaitingSalesReturn($lookup['qr'])) !== null) {
-            Notification::make()->danger()->persistent()->title('Cannot redeem this QR')
-                ->body('This QR is on sales return ' . $waiting . ', awaiting Head Office approval.')->send();
-
-            return;
-        }
-
-        // user 2026-12-07: a settlement QR is not redeemed here — straight to Sales Returns, QR picked
-        if ($svc->settlementBlock($lookup['qr'], $branchId) !== null) {
-            Notification::make()->warning()->title('Settlement QR — taken on Sales Returns')
-                ->body('This QR was issued from the Settlements page. It is opened on Sales Returns for you.')->send();
-            $this->redirect(\App\Filament\Resources\SalesReturnResource::getUrl('create', ['qr' => $lookup['qr']->id, 'branch' => $branchId]));
 
             return;
         }

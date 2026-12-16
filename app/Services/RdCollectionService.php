@@ -76,6 +76,12 @@ class RdCollectionService
             abort_unless(in_array($mode, [RdEntry::PAY_CASH, ...SalesService::WALLET_MODES], true), 422, 'Pick how the renewal is paid.');
             $walletPaid = null;
             $payer = null;
+            $dueLocal = $mode === SalesService::PAY_PARTIAL ? $amount - (float) ($data['wallet_amount'] ?? 0) / ($fx ?: 1) : $amount;
+            // Board 2026-12-16: the cash stock is checked FIRST — before a wallet code is used up.
+            // deductCashStock() checks it again on the locked row.
+            if ($mode !== SalesService::PAY_WALLET) {
+                abort_if(($short = self::cashShortage($branchId, $dueLocal)) !== null, 422, (string) $short);
+            }
             if ($mode !== RdEntry::PAY_CASH) {
                 $sales = app(SalesService::class);
                 $payer = $sales->walletPayer($data, $bond->member);
@@ -302,6 +308,27 @@ class RdCollectionService
         return 'renewal:' . $bondId;
     }
 
+    /** Why this branch cannot collect `$amount` in branch cash, or null when its cash stock covers it. */
+    public static function cashShortage(int $branchId, float $amount): ?string
+    {
+        // no cash product in the catalogue at all → nothing is held or deducted
+        if ($amount <= 0 || ! \App\Models\CatalogProduct::where('material', 'cash')->exists()) {
+            return null;
+        }
+
+        return self::shortage((float) (self::branchCashStock($branchId, false)?->quantity ?? 0), $amount);
+    }
+
+    private static function shortage(float $held, float $amount): ?string
+    {
+        $held = max(0.0, $held);
+
+        return $held + 0.005 < $amount
+            ? 'Not enough cash stock at this branch: the renewal is ₹' . \App\Support\Money::group($amount)
+                . ', available ₹' . \App\Support\Money::group($held) . '. Raise an order request for cash stock first.'
+            : null;
+    }
+
     /** Cash stock is held as rupee value (CashStockSeeder), so we deduct the collected amount. */
     protected function deductCashStock(int $stockId, int $branchId, float $amount, string $paidOn, ?int $userId, ?int $entryId = null): void
     {
@@ -315,9 +342,7 @@ class RdCollectionService
         // HARD GATE (major complaint 2026-11-25): a renewal is billed out of the branch's cash
         // stock and may never take more than the branch holds — it used to go below zero silently.
         $stock = Stock::whereKey($stock->id)->lockForUpdate()->first();
-        $held = max(0.0, (float) $stock->quantity);
-        abort_if($held + 0.005 < $amount, 422, 'Not enough cash stock at this branch: the renewal is ₹' . \App\Support\Money::group($amount)
-            . ', available ₹' . \App\Support\Money::group($held) . '. Raise an order request for cash stock first.');
+        abort_if(($short = self::shortage((float) $stock->quantity, $amount)) !== null, 422, (string) $short);
         $stock->decrement('quantity', $amount);
         StockMovement::create([
             'branch_id' => $branchId,

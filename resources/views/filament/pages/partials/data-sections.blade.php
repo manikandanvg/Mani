@@ -1,6 +1,6 @@
 {{-- Generic renderer for $sections built by Track / Report / wallet pages:
      each section = ['heading' => …, 'kv' => [label => value]] and/or
-     ['columns' => […], 'rows' => [[cell, …]]]. Values are escaped — plain text only.
+     ['columns' => […], 'rows' => [[cell, …]]]; 'marks' => [row index => true] tints a row red. Values are escaped — plain text only.
 
      Board 2026-08-11: tables are interactive DATA-TABLES — per-table search,
      click-to-sort (numeric-aware), pagination — powered by the tiny Alpine
@@ -182,7 +182,7 @@
                         <tbody x-ref="tbody">
                             @forelse ($section['rows'] as $ri => $row)
                                 @php $pick = $section['pick'][$ri] ?? null; @endphp
-                                <tr data-row class="border-b border-gray-100 last:border-0 dark:border-white/5">
+                                <tr data-row @if (! empty($section['marks'][$ri])) style="background:#dc26261f" @endif class="border-b border-gray-100 last:border-0 dark:border-white/5">
                                     @foreach ($row as $cell)
                                         <td class="whitespace-nowrap px-3 py-2 text-gray-900 dark:text-gray-100">
                                             {{-- 'pick' rows: the first cell opens that record on this page --}}

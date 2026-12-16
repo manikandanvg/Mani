@@ -197,8 +197,9 @@ class BranchOrderService
 
     public function createFromRedemption(RedemptionInvoice $invoice, ?int $userId = null): BranchOrderRequest
     {
-        // user 2026-12-07: a settlement QR is never restocked, whoever redeemed it
-        abort_if($invoice->isSettlementQr(), 422, RedemptionInvoice::NO_SETTLEMENT_RESTOCK);
+        // user 2026-12-16: a settlement QR redeemed for coins is restocked like any other; a QR taken
+        // back on Sales Returns (its invoice is raised and cancelled) never is
+        abort_if($invoice->trashed(), 422, RedemptionInvoice::NO_STOCK_GIVEN);
         self::forgetRestockHolds();
         abort_if(($hold = self::restockHold($invoice->branch_id)) !== null, 422, (string) ($hold['message'] ?? ''));
 
@@ -826,7 +827,6 @@ class BranchOrderService
             // Restock of a redemption: the QR data is verified before the approval (user 2026-11-20).
             if ($request->source === self::SOURCE_REDEMPTION && ($redemption = $request->redemptionInvoice)) {
                 $this->assertNotRedeemedBefore($redemption);
-                abort_if($redemption->isSettlementQr(), 422, RedemptionInvoice::NO_SETTLEMENT_RESTOCK);
                 // 2026-12-06: the 20 % rule is checked AGAIN here — a bill made to open the lock and
                 // cancelled after the order was raised no longer counts. Orders raised before the
                 // rule (2026-12-05) are approved as before.

@@ -226,21 +226,13 @@ class SettlementsPage20261119Test extends TestCase
                 'lines' => [['catalog_product_id' => $cp->id, 'unit_weight' => 1, 'quantity' => 6]]]);
         };
 
-        // user 2026-12-07: a settlement QR is no longer redeemed on Redeem QR (it goes to Sales Returns) …
+        // user 2026-12-16: a settlement QR redeemed on Redeem QR is restocked, and the order approved
         $contract = $this->contract($this->qrPlan(), 'SETRST1', '9000000061', now()->subDay()->toDateString());
         $row = app(\App\Services\ContractSettlementService::class)->generateQr($contract, null, null, null, stage: 'final');
-        try {
-            $redeem($row->qr);
-            $this->fail('A settlement QR must not be redeemed on Redeem QR.');
-        } catch (HttpException $e) {
-            $this->assertStringContainsString('use Sales Returns', $e->getMessage());
-        }
-        // … a restock order raised for one BEFORE that rule keeps its own type on the list
-        $old = $this->contract([], 'OLDSET1', '9000000063', now()->addYear()->toDateString());
-        $oldQr = RedeemableQr::create(['bond_id' => $old->bond_id, 'member_id' => $old->member_id, 'branch_id' => $this->home->id,
-            'invoice_no' => 'INV-OLDSET1', 'qr_code' => 'OLDSETQR', 'qr_mode' => 'cash', 'cash_worth' => 36000, 'status' => 'pending']);
-        $settlementOrder = $orders->createFromRedemption($redeem($oldQr), null);
-        $oldQr->update(['kind' => 'settlement']);
+        $invoice = $redeem($row->qr);
+        Livewire::test(\App\Filament\Resources\RedemptionInvoiceResource\Pages\ListRedemptionInvoices::class)
+            ->assertTableActionVisible('restock', $invoice);
+        $settlementOrder = $orders->createFromRedemption($invoice, null);
 
         // an ordinary QR, redeemed and restocked
         $plain = $this->contract([], 'PLAINR1', '9000000062', now()->addYear()->toDateString());

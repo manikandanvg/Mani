@@ -307,8 +307,8 @@ class SalesReturnService
     /**
      * Gold coins of the auto cart of a QR take-back (board 2026-12-07, second ruling): the MAIN
      * coins are 1 g … 8 g, biggest first — their making / wastage is the low one. The coins below
-     * 1 g (500 / 300 / 100 mg, dearer making / wastage) only finish what no main coin fits into.
-     * Never a bar.
+     * 1 g (500 / 300 / 100 mg, dearer making / wastage) only finish the cart, when that costs less
+     * than one more main coin. Never a bar.
      */
     public const QR_GOLD_MAIN_MIN_G = 1.0;
 
@@ -376,9 +376,11 @@ class SalesReturnService
     }
 
     /**
-     * Auto cart (user 2026-12-05): the coins that cover a QR's worth with the least over it —
-     * the biggest coins of the QR's metal first, the smallest coin to finish. What it comes to over
-     * the worth is always less than one smallest coin.
+     * Auto cart (user 2026-12-05): the coins that cover a QR's worth, the biggest coins of the QR's
+     * metal first. Gold (board 2026-12-16): what is left is finished with the coins that cost the
+     * least making + wastage + GST — 500 / 300 / 100 mg, or ONE MORE main coin when that is cheaper
+     * (₹25,000 at ₹12,025/g is 2 × 1 g, not 1 × 1 g + 7 × 100 mg). The part over the worth costs the
+     * customer nothing: credit = worth − making − wastage − GST.
      *
      * @return array<int, array{catalog_product_id: int, quantity: int}>
      */
@@ -413,7 +415,7 @@ class SalesReturnService
             }
             $price = $branch ? round((float) $line['taxable'] + (float) $branch->taxOn((float) $line['taxable'], (float) $line['gst'])['total'], 2) : (float) $line['line_total'];
             if ($price > 0) {
-                $coins[] = ['id' => (int) $cp->id, 'price' => $price, 'grams' => (float) $cp->default_weight];
+                $coins[] = ['id' => (int) $cp->id, 'price' => $price, 'cost' => round($price - (float) $line['amount'], 2), 'grams' => (float) $cp->default_weight];
             }
         }
         if ($coins === [] || $left <= 0) {
@@ -437,9 +439,10 @@ class SalesReturnService
             }
         }
         if ($left > 0.01 && $small !== []) {
-            // what is left is less than one main coin: the small coins that cover it with the least over
-            foreach (self::cheapestCover($small, $left - 0.01) as $id => $n) {
-                $rows[$id] = $n;
+            // what is left is less than the smallest main coin: small coins, or one more of that coin
+            $finish = $main !== [] ? [end($main), ...$small] : $small;
+            foreach (self::cheapestCover($finish, $left - 0.01) as $id => $n) {
+                $rows[$id] = ($rows[$id] ?? 0) + $n;
             }
         } elseif ($left > 0.01) {
             $rows[$smallest['id']] = ($rows[$smallest['id']] ?? 0) + (int) ceil(($left - 0.01) / $smallest['price']);
@@ -454,20 +457,21 @@ class SalesReturnService
     }
 
     /**
-     * The pieces of these coins that come to at least `$amount` with the least over it — on a tie
-     * the fewer pieces. A handful of small coins and an amount below one main coin, so every
-     * combination is simply tried.
+     * The pieces of these coins that come to at least `$amount` with the least making + wastage +
+     * GST (`cost`) — on a tie the least over the amount, then the fewer pieces. A handful
+     * of small coins and an amount below one main coin, so every combination is simply tried.
      *
-     * @param  array<int, array{id: int, price: float}>  $coins
+     * @param  array<int, array{id: int, price: float, cost: float}>  $coins
      * @return array<int, int>  coin id => pieces
      */
     protected static function cheapestCover(array $coins, float $amount): array
     {
         $best = null;
-        $try = function (int $i, float $total, int $pieces, array $picked) use (&$try, &$best, $coins, $amount) {
+        $try = function (int $i, float $total, float $cost, int $pieces, array $picked) use (&$try, &$best, $coins, $amount) {
             if ($total >= $amount) {
-                if ($best === null || $total < $best['total'] - 0.005 || (abs($total - $best['total']) <= 0.005 && $pieces < $best['pieces'])) {
-                    $best = ['total' => $total, 'pieces' => $pieces, 'picked' => $picked];
+                $rank = [round($cost, 2), round($total, 2), $pieces];
+                if ($best === null || $rank < $best['rank']) {
+                    $best = ['rank' => $rank, 'picked' => $picked];
                 }
 
                 return;
@@ -477,10 +481,10 @@ class SalesReturnService
             }
             $max = (int) ceil(($amount - $total) / $coins[$i]['price']);
             for ($n = $max; $n >= 0; $n--) {
-                $try($i + 1, round($total + $n * $coins[$i]['price'], 2), $pieces + $n, $n > 0 ? $picked + [$coins[$i]['id'] => $n] : $picked);
+                $try($i + 1, round($total + $n * $coins[$i]['price'], 2), $cost + $n * $coins[$i]['cost'], $pieces + $n, $n > 0 ? $picked + [$coins[$i]['id'] => $n] : $picked);
             }
         };
-        $try(0, 0.0, 0, []);
+        $try(0, 0.0, 0.0, 0, []);
 
         return $best['picked'] ?? [];
     }

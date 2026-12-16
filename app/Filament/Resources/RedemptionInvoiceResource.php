@@ -183,10 +183,9 @@ class RedemptionInvoiceResource extends BaseResource
      */
     protected static function canRestock(RedemptionInvoice $record): bool
     {
-        return ! $record->trashed()   // a cancelled redemption gave out nothing
+        return ! $record->trashed()   // cancelled, or a QR taken back on Sales Returns: gave out nothing
             && $record->restockOrder === null
             && ! static::restockedInLegacy($record)
-            && ! $record->isSettlementQr()          // user 2026-12-07: a settlement QR is never restocked
             && ! static::isCustomized($record);
     }
 

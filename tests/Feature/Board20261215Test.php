@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Filament\Pages\RdCollection;
 use App\Filament\Pages\Reports\BranchScorecard;
 use App\Filament\Pages\Sales;
+use App\Filament\Pages\Track\TrackStock;
 use App\Filament\Resources\AdvanceBookingResource\Pages\ManageAdvanceBookings;
 use App\Filament\Resources\PurchaseAdvanceResource\Pages\ManagePurchaseAdvances;
 use App\Filament\Resources\RdEntryResource\Pages\ListRdEntries;
@@ -29,6 +30,7 @@ use App\Models\RedemptionLine;
 use App\Models\SalesInvoice;
 use App\Models\SocialPost;
 use App\Models\Stock;
+use App\Models\StockMovement;
 use App\Models\SupportTicket;
 use App\Models\User;
 use App\Models\Vendor;
@@ -261,6 +263,58 @@ class Board20261215Test extends TestCase
         $this->assertSame([0.0, 98000.0], [$this->wallet(), $this->stock($this->cash)]);
     }
 
+    /** Board 2026-12-16: several renewals from one screen, never below zero, and the balance shown is the one left. */
+    public function test_renewals_from_one_screen_stop_when_the_cash_stock_is_used_up(): void
+    {
+        $this->stock($this->cash, 12000);
+        $bond = $this->saving();
+        $page = Livewire::test(RdCollection::class)->set('data.branch_id', $this->branch->id)
+            ->set('data.cash_stock_id', RdCollectionService::branchCashStock($this->branch->id)->id);
+        foreach ([7000.0, 2000.0] as $left) {
+            $page->set('data.bond_id', $bond->id)->call('save')->assertHasNoFormErrors()->assertNotified('Renewal saved');
+            $this->assertSame($left, $this->stock($this->cash));
+            $page->assertSee('balance ₹' . \App\Support\Money::group($left));
+        }
+        $page->set('data.bond_id', $bond->id)->assertSee('Not enough cash stock at this branch')
+            ->call('save')->assertNotified('Renewal not saved');
+        $this->assertSame([2, 2000.0], [RdEntry::count(), $this->stock($this->cash)]);
+
+        // a partial payment short of branch cash is refused before the wallet code is used
+        $purpose = ':' . RdCollectionService::walletPurpose($bond->id);
+        $this->code(1000, $purpose);
+        $this->refused(fn () => app(RdCollectionService::class)->collect(['bond_id' => $bond->id, 'branch_id' => $this->branch->id, 'amount' => 5000,
+            'payment_mode' => 'partial', 'wallet_amount' => 1000, 'wallet_code' => '654321']), 'Not enough cash stock');
+        $this->assertNotNull(Cache::get('wallet-pay-code:' . $this->branch->id . ':' . $this->member->id . $purpose));
+        $this->assertSame(8000.0, $this->wallet());
+    }
+
+    public function test_track_stock_shows_the_movement_that_went_below_zero(): void
+    {
+        $bond = $this->saving();
+        $entry = RdEntry::create(['bond_id' => $bond->id, 'member_id' => $this->member->id, 'paid_on' => '2026-11-10', 'value' => 1500, 'due_count' => 2, 'branch_id' => $this->branch->id]);
+        $move = fn (float $change, float $after, string $on, ?int $ref = null) => StockMovement::create(['branch_id' => $this->branch->id,
+            'catalog_product_id' => $this->cash->id, 'type' => 'sale', 'qty_change' => $change, 'balance_after' => $after, 'ref_type' => 'rd_entry',
+            'ref_id' => $ref, 'moved_on' => $on, 'created_by' => $this->admin->id]);
+        $move(-500, 1000, '2026-11-15');
+        $move(-1500, -500, '2026-11-10', $entry->id);   // recorded last, with an older bill date
+        $this->stock($this->cash, -500);
+
+        $sections = collect(Livewire::test(TrackStock::class)->set('data.branch_id', $this->branch->id)->call('lookup')
+            ->assertSee('Went below zero')->get('sections'))->keyBy('heading');
+        $crossed = $sections['Where the stock went below zero']['rows'];
+        $this->assertCount(1, $crossed);
+        $this->assertSame(['Gold Saving renewal', 'INV-GSX · Buyer (LJT01) · Due #2', '', '₹1,500.00', '₹1,000.00', '-₹500.00', $this->admin->name, 'Went below zero'],
+            array_slice($crossed[0], 3));
+        $this->assertSame($crossed[0], $sections['Recent movements']['rows'][0]);   // the order recorded, not the bill date
+        $this->assertSame([0 => true], $sections['Recent movements']['marks']);
+
+        // a coin is counted in pieces, and says so
+        StockMovement::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'type' => 'sale', 'qty_change' => -1,
+            'balance_after' => 49, 'ref_type' => 'redemption', 'moved_on' => '2026-11-15']);
+        $row = collect(Livewire::test(TrackStock::class)->set('data.branch_id', $this->branch->id)->call('lookup')->get('sections'))->last()['rows'][0];
+        $this->assertSame(['', '1 pc', '50 pcs', '49 pcs'], array_slice($row, 5, 4));
+    }
+
     public function test_settlement_and_cancel_tickets_are_never_merged(): void
     {
         $make = fn (string $category, string $subject) => SupportTicket::create(['subject' => $subject, 'category' => $category, 'priority' => 'medium',
@@ -281,9 +335,8 @@ class Board20261215Test extends TestCase
 
         $todo = collect(AdminTodo::items())->keyBy('label');
         $this->assertSame([2, 1, 2], [$todo['Settlements']['count'], $todo['Cancel Invoice/Contract']['count'], $todo['Distributor Tickets']['count']]);
-        $this->assertSame([$settle->ticket_no, $settle2->ticket_no], array_column($todo['Settlements']['tickets'], 'no'));
-        $this->assertSame([$cancel->ticket_no], array_column($todo['Cancel Invoice/Contract']['tickets'], 'no'));
-        $this->view('filament.admin-todo')->assertSee($settle2->ticket_no)->assertSee('Cancel it');
+        // board 2026-12-16: the count only, never the tickets themselves
+        $this->view('filament.admin-todo')->assertSee('Settlements')->assertDontSee($settle2->ticket_no)->assertDontSee('Cancel it');
 
         app(TicketMergeService::class)->mergeAll(true);
         $this->assertEqualsCanonicalizing([$a->id, $settle->id, $cancel->id, $settle2->id], SupportTicket::pluck('id')->all());
