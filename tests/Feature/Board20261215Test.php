@@ -315,6 +315,15 @@ class Board20261215Test extends TestCase
         $this->assertSame(['', '1 pc', '50 pcs', '49 pcs'], array_slice($row, 5, 4));
     }
 
+    public function test_track_stock_opens_on_the_dealers_own_branch(): void
+    {
+        $dealer = User::forceCreate(['name' => 'Dealer', 'email' => 'dealer@example.test', 'password' => bcrypt('x'), 'status' => 'active',
+            'branch_id' => $this->branch->id, 'member_code' => 'LJT01']);
+        $dealer->assignRole('distributor');
+        $this->actingAs($dealer);
+        Livewire::test(TrackStock::class)->assertSet('data.branch_id', $this->branch->id)->call('lookup')->assertHasNoFormErrors()->assertSee('Current stock');
+    }
+
     public function test_settlement_and_cancel_tickets_are_never_merged(): void
     {
         $make = fn (string $category, string $subject) => SupportTicket::create(['subject' => $subject, 'category' => $category, 'priority' => 'medium',

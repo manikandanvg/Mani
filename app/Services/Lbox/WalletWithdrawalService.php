@@ -224,7 +224,7 @@ class WalletWithdrawalService
             'disbursal_mode' => $mode,
             'disbursed_by' => $userId,
             'disbursed_at' => Carbon::now(),
-            'note' => $note,
+            'note' => filled($note) ? $note : $withdrawal->note,   // never wipes a note already there
         ]);
 
         \App\Services\Push\Notifier::to($withdrawal->member, 'wallet',

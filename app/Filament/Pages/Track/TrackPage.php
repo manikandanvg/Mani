@@ -42,7 +42,8 @@ abstract class TrackPage extends Page implements HasForms
     {
         // ?q=… opens the page with the search done — how one Track screen links to another.
         $q = trim((string) request()->query('q', ''));
-        $this->form->fill($q !== '' ? ['query' => $q] : []);
+        // null, not []: only null fills in the fields' defaults (Track Stock's own branch)
+        $this->form->fill($q !== '' ? ['query' => $q] : null);
         if ($q !== '') {
             $this->lookup();
         }

@@ -119,7 +119,7 @@ class BranchPayoutFlowTest extends TestCase
         Livewire::test(ListWalletWithdrawals::class)
             ->assertTableActionVisible('disburse', $a->fresh())
             ->assertTableActionHidden('cancel', $a->fresh())
-            ->callTableAction('disburse', $a->fresh(), ['mode' => 'cash'])
+            ->mountTableAction('disburse', $a->fresh())   // user 2026-12-16: one click, no popup, handed over as cash
             ->assertNotified();
         $this->assertSame('disbursed', $a->fresh()->status);
         $this->assertSame('cash', $a->fresh()->disbursal_mode);

@@ -208,25 +208,29 @@ class WalletWithdrawalResource extends BaseResource
                     ->color('success')
                     // Step 4 — the branch only after HQ paid; HQ may serve its own counter directly
                     ->visible(fn (WalletWithdrawal $w) => $w->status === 'admin_paid' || ($hq && $w->status === 'pending'))
-                    ->form([
+                    // User 2026-12-16: at a BRANCH one click is enough — no popup, handed over as cash.
+                    // Head Office still picks cash / gold.
+                    ->form($hq ? [
                         Forms\Components\Select::make('mode')
                             ->label('Handed over as')
                             ->options(['cash' => 'Cash', 'gold' => 'Gold'])
                             ->required(),
                         Forms\Components\TextInput::make('note'),
-                    ])
+                    ] : null)
+                    ->modalHidden(! $hq)
                     ->modalDescription(fn (WalletWithdrawal $w) => 'Confirm only AFTER the gold/cash is physically handed to the distributor.'
                         . ($w->payout_request_id ? ' Funded by HQ under payout request #' . $w->payout_request_id . '.' : '')
                         . ($w->member?->bank_acno ? ' Bank on file: ' . $w->member->bank_name . ' · A/c ' . $w->member->bank_acno . ' · IFSC ' . $w->member->ifsc : ' No bank account on file for this distributor.'))
                     ->action(function (WalletWithdrawal $record, array $data) use ($hq) {
                         try {
-                            app(WalletWithdrawalService::class)->disburse($record, $data['mode'], auth()->id(), $data['note'] ?? null, byHq: $hq);
+                            app(WalletWithdrawalService::class)->disburse($record, $data['mode'] ?? 'cash', auth()->id(), $data['note'] ?? null, byHq: $hq);
                         } catch (\Throwable $e) {
                             Notification::make()->danger()->title(__('Not disbursed'))->body($e->getMessage())->send();
 
                             return;
                         }
-                        Notification::make()->title('Withdrawal disbursed')->success()->send();
+                        Notification::make()->title('Withdrawal disbursed')->success()
+                            ->body('₹' . \App\Support\Money::group((float) $record->amount) . ' — ' . ($record->member?->name ?? '') . ' (' . ucfirst((string) $record->disbursal_mode) . ')')->send();
                     }),
                 Tables\Actions\Action::make('cancel')
                     ->label('Cancel & refund')
