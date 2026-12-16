@@ -349,6 +349,60 @@ class Board20261215Test extends TestCase
         $this->view('filament.admin-todo')->assertSee('Settlements')->assertDontSee($settle2->ticket_no)->assertDontSee('Cancel it');
     }
 
+    /** User 2026-12-16: tickets joined on live on 12 Dec come back as they were raised. */
+    public function test_joined_tickets_are_split_back(): void
+    {
+        \App\Services\Activity\ActivityLogger::$enabled = true;
+        $at = now()->subDays(4)->startOfSecond();
+        $make = function (string $subject, int $minutes, array $extra = []) use ($at) {
+            $this->travelTo($at->copy()->addMinutes($minutes));
+            $file = 'ticket-attachments/' . \Illuminate\Support\Str::ulid(now()) . '.jpg';
+
+            return SupportTicket::create($extra + ['subject' => $subject, 'category' => 'settlement', 'priority' => 'medium', 'status' => 'open',
+                'branch_id' => $this->branch->id, 'attachments' => [$file]]);
+        };
+        $keep = $make('Settle one', 0);
+        $two = $make('Settle two', 3, ['priority' => 'urgent', 'member_id' => $this->member->id]);
+        $three = $make('Bill three', 8, ['category' => 'billing']);
+        $old = $make('Old four', 11);
+        \App\Models\ActivityLog::where('subject_label', $old->ticket_no)->delete();   // raised before the log existed
+        $reply = $two->replies()->create(['user_id' => $this->admin->id, 'body' => 'On two']);
+        $before = collect([$keep, $two, $three, $old])->mapWithKeys(fn ($t) => [$t->ticket_no => $t->fresh()->only(['id', 'subject', 'category', 'priority', 'status',
+            'member_id', 'branch_id', 'opened_by', 'attachments']) + ['at' => (string) $t->created_at]]);
+
+        // as the merge of 12 Dec wrote it
+        $this->travelTo($at->copy()->addHour());
+        foreach ([$two, $three, $old] as $t) {
+            DB::table('support_ticket_replies')->insert(['ticket_id' => $keep->id, 'user_id' => $t->opened_by, 'body' => "[{$t->ticket_no}] {$t->subject}",
+                'created_at' => $t->created_at, 'updated_at' => $t->created_at]);
+            DB::table('support_ticket_replies')->where('ticket_id', $t->id)->update(['ticket_id' => $keep->id]);
+        }
+        $keep->forceFill(['merged_ticket_nos' => [$two->ticket_no, $three->ticket_no, $old->ticket_no], 'priority' => 'urgent', 'member_id' => $this->member->id,
+            'attachments' => collect([$keep, $two, $three, $old])->flatMap->attachments->all()])->save();
+        SupportTicket::whereIn('id', [$two->id, $three->id, $old->id])->delete();
+        $later = $keep->replies()->create(['user_id' => $this->admin->id, 'body' => 'After the merge']);
+        $this->travelBack();
+
+        $this->artisan('support:split-tickets')->expectsOutputToContain('3 ticket(s) to bring back')->assertSuccessful();
+        $this->assertSame(1, SupportTicket::count());
+        $this->artisan('support:split-tickets', ['--apply' => true])->assertSuccessful();
+
+        foreach ($before as $no => $was) {
+            $t = SupportTicket::where('ticket_no', $no)->firstOrFail();
+            $now = $t->only(array_keys(\Illuminate\Support\Arr::except($was, 'at'))) + ['at' => (string) $t->created_at];
+            if ($no === $old->ticket_no) {   // no log: new id, the kept ticket's priority and distributor
+                foreach (['id', 'priority', 'member_id'] as $k) {
+                    unset($was[$k], $now[$k]);
+                }
+            }
+            $this->assertEquals($was, $now, $no);
+        }
+        $this->assertNull($keep->fresh()->merged_ticket_nos);
+        $this->assertSame($two->id, $reply->fresh()->ticket_id);
+        $this->assertSame([$later->id], $keep->replies()->pluck('id')->all());
+        $this->artisan('support:split-tickets', ['--apply' => true])->expectsOutputToContain('0 ticket(s) to bring back')->assertSuccessful();
+    }
+
     public function test_the_scorecard_activity_filter_works(): void
     {
         $idle = Branch::create(['name' => 'Idle', 'country' => 'IN', 'level' => 'taluk', 'is_active' => true]);

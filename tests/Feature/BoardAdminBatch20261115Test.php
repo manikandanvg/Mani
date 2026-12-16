@@ -311,7 +311,7 @@ class BoardAdminBatch20261115Test extends TestCase
         $this->assertSame($other->pickLabel(), $other->optionLabel());
 
         $member = Member::first() ?? Member::create(['member_code' => 'ROW1', 'name' => 'Row', 'phone' => '9000000000', 'joined_on' => now(), 'placement' => 'level', 'status' => 'active']);
-        $plan = \App\Models\Plan::firstOrFail();
+        $plan = \App\Models\Plan::create(['code' => 'HQF', 'name' => ['en' => 'Filter'], 'type' => 'gold', 'plan_type' => 1, 'min_value' => 1000, 'allocation_bv' => 0, 'allocation_cont' => 100, 'is_contract' => true, 'is_active' => true]);
         $make = function (Branch $b) use ($member, $plan) {
             $bond = Bond::create(['member_id' => $member->id, 'plan_id' => $plan->id, 'branch_id' => $b->id, 'bond_date' => now(), 'value' => 1000, 'status' => 'active']);
             $contract = \App\Models\MemberContract::create(['contract_no' => 'C-' . $b->id, 'member_id' => $member->id, 'plan_id' => $plan->id, 'branch_id' => $b->id,
