@@ -38,7 +38,7 @@ class CommonFilters
     {
         if ($filter->queriesRelationships()) {
             return $filter
-                ->getOptionLabelFromRecordUsing(fn (Branch $record) => $record->pickLabel())
+                ->getOptionLabelFromRecordUsing(fn (Branch $record) => $record->optionLabel())
                 ->searchable(['name', 'incharge', 'city', 'phone'])
                 ->preload(false)
                 ->indicateUsing(fn (array $state) => static::branchIndicator($filter, $state));
@@ -47,7 +47,7 @@ class CommonFilters
         return $filter
             ->options(fn () => Branch::pickOptions(null, 50))
             ->getSearchResultsUsing(fn (string $search) => Branch::pickOptions($search))
-            ->getOptionLabelUsing(fn ($value) => Branch::find($value)?->pickLabel())
+            ->getOptionLabelUsing(fn ($value) => Branch::find($value)?->optionLabel())
             ->searchable()
             ->indicateUsing(fn (array $state) => static::branchIndicator($filter, $state));
     }
@@ -58,7 +58,7 @@ class CommonFilters
         if (! $ids) {
             return [];
         }
-        $names = Branch::whereKey($ids)->get()->map->pickLabel()->implode(', ');
+        $names = Branch::whereKey($ids)->get()->map->optionLabel()->implode(', ');
 
         return $names === '' ? [] : [$filter->getLabel() . ': ' . $names];
     }
@@ -66,24 +66,10 @@ class CommonFilters
     /** The same full-name, searchable behaviour for a form Select holding a branch id. */
     public static function branchSelect(Select $select, ?\Closure $scope = null): Select
     {
-        $options = function (?string $search, int $limit) use ($scope) {
-            $q = Branch::query()->orderBy('name')->orderBy('city');
-            if ($scope) {
-                $scope($q);
-            }
-            if (filled($search)) {
-                $like = '%' . trim($search) . '%';
-                $q->where(fn ($w) => $w->where('name', 'like', $like)->orWhere('city', 'like', $like)
-                    ->orWhere('phone', 'like', $like)->orWhere('incharge', 'like', $like));
-            }
-
-            return $q->limit($limit)->get()->mapWithKeys(fn (Branch $b) => [$b->id => $b->pickLabel()])->all();
-        };
-
         return $select
-            ->options(fn () => $options(null, 50))
-            ->getSearchResultsUsing(fn (string $search) => $options($search, 50))
-            ->getOptionLabelUsing(fn ($value) => Branch::find($value)?->pickLabel())
+            ->options(fn () => Branch::pickOptions(null, 50, $scope))
+            ->getSearchResultsUsing(fn (string $search) => Branch::pickOptions($search, 50, $scope))
+            ->getOptionLabelUsing(fn ($value) => Branch::find($value)?->optionLabel())
             ->searchable();
     }
 

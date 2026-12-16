@@ -331,6 +331,12 @@ class Branch extends Model
         return trim((string) $this->name) . ($parts ? ' (' . implode(' / ', $parts) . ')' : '');
     }
 
+    /** pickLabel() as a dropdown shows it: Head Office is named as such. */
+    public function optionLabel(): string
+    {
+        return ($this->level === 'hq' ? 'Head Office — ' : '') . $this->pickLabel();
+    }
+
     /**
      * [id => full name] of every branch, for a form dropdown (board 2026-11-15: every branch
      * dropdown is searchable on the full name). Kept for the request — a page may hold several.
@@ -341,22 +347,32 @@ class Branch extends Model
 
         return $cache[(int) $activeOnly] ??= static::query()
             ->when($activeOnly, fn ($q) => $q->where('is_active', true))
-            ->orderBy('name')->orderBy('city')
-            ->get(['id', 'name', 'incharge', 'city', 'phone'])
-            ->mapWithKeys(fn (self $b) => [$b->id => $b->pickLabel()])->all();
+            ->orderByRaw("level = 'hq' desc")->orderBy('name')->orderBy('city')
+            ->get(['id', 'name', 'level', 'incharge', 'city', 'phone'])
+            ->mapWithKeys(fn (self $b) => [$b->id => $b->optionLabel()])->all();
     }
 
-    /** Options for a searchable branch select: matches name, city, phone or in-charge. */
-    public static function pickOptions(?string $search = null, int $limit = 50): array
+    /**
+     * Options for a searchable branch select: matches name, city, phone or in-charge.
+     * User 2026-12-16: Head Office comes first and is found by "HQ" / "Head Office" too — it
+     * was lost among the branches of the same name, beyond the first 50.
+     */
+    public static function pickOptions(?string $search = null, int $limit = 50, ?\Closure $scope = null): array
     {
-        $q = static::query()->orderBy('name')->orderBy('city');
+        $q = static::query()->orderByRaw("level = 'hq' desc")->orderBy('name')->orderBy('city');
+        if ($scope) {
+            $scope($q);
+        }
         if (filled($search)) {
-            $like = '%' . trim($search) . '%';
+            $term = trim($search);
+            $like = '%' . $term . '%';
+            $hq = mb_strlen($term) >= 2 && (stripos('head office', $term) === 0 || stripos('hq', $term) === 0);
             $q->where(fn ($w) => $w->where('name', 'like', $like)->orWhere('city', 'like', $like)
-                ->orWhere('phone', 'like', $like)->orWhere('incharge', 'like', $like));
+                ->orWhere('phone', 'like', $like)->orWhere('incharge', 'like', $like)
+                ->when($hq, fn ($x) => $x->orWhere('level', 'hq')));
         }
 
-        return $q->limit($limit)->get()->mapWithKeys(fn (self $b) => [$b->id => $b->pickLabel()])->all();
+        return $q->limit($limit)->get()->mapWithKeys(fn (self $b) => [$b->id => $b->optionLabel()])->all();
     }
 
     public function members() { return $this->hasMany(Member::class); }

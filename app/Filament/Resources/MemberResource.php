@@ -411,10 +411,7 @@ class MemberResource extends BaseResource
                     ->label('TBP Stage')
                     ->options(fn () => Rank::query()->orderBy('depth')->get()
                         ->mapWithKeys(fn (Rank $r) => [$r->id => is_array($r->name) ? ($r->name['en'] ?? reset($r->name)) : (string) $r->name])->all()),
-                Tables\Filters\SelectFilter::make('branch_id')
-                    ->label('Branch')
-                    ->relationship('branch', 'name')
-                    ->searchable()->preload(),
+                \App\Filament\Support\CommonFilters::branch('branch_id', false),
                 Tables\Filters\SelectFilter::make('kyc')
                     ->label('KYC')
                     ->options(['verified' => 'Verified', 'partial' => 'Partial', 'pending' => 'Pending'])

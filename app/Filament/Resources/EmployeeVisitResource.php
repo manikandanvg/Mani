@@ -69,8 +69,7 @@ class EmployeeVisitResource extends BaseResource
                     ->relationship('employee', 'employee_code'),
                 Tables\Filters\SelectFilter::make('device_id')->label('Box')
                     ->relationship('device', 'name'),
-                Tables\Filters\SelectFilter::make('branch_id')->label('Branch')
-                    ->relationship('branch', 'name'),
+                \App\Filament\Support\CommonFilters::branch('branch_id', false),
                 Tables\Filters\Filter::make('meeting_arena')->label('Meeting arena only')
                     ->query(fn ($query) => $query->whereNull('branch_id'))
                     ->toggle(),

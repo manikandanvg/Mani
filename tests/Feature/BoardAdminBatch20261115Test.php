@@ -295,6 +295,39 @@ class BoardAdminBatch20261115Test extends TestCase
         $this->assertSame($b->pickLabel(), Branch::fullOptions()[$b->id] ?? null);
     }
 
+    /** User 2026-12-16: Contracts and Settlements could not be filtered on Head Office. */
+    public function test_head_office_leads_the_branch_filter_of_contracts_and_settlements(): void
+    {
+        $this->actingAs($this->admin());
+        $hq = Branch::where('level', 'hq')->firstOrFail();
+        $hq->update(['name' => 'LORD JEWELLER', 'city' => 'Sivakasi']);
+        foreach (range(1, 60) as $i) {
+            $other = Branch::create(['name' => 'LORD JEWELLER', 'city' => 'A' . $i, 'country' => 'IN', 'level' => 'taluk', 'is_active' => true]);
+        }
+        foreach ([null, 'lord', 'HQ', 'Head Office'] as $term) {
+            $this->assertSame($hq->id, array_key_first(Branch::pickOptions($term)), (string) $term);
+        }
+        $this->assertStringStartsWith('Head Office — ', $hq->optionLabel());
+        $this->assertSame($other->pickLabel(), $other->optionLabel());
+
+        $member = Member::first() ?? Member::create(['member_code' => 'ROW1', 'name' => 'Row', 'phone' => '9000000000', 'joined_on' => now(), 'placement' => 'level', 'status' => 'active']);
+        $plan = \App\Models\Plan::firstOrFail();
+        $make = function (Branch $b) use ($member, $plan) {
+            $bond = Bond::create(['member_id' => $member->id, 'plan_id' => $plan->id, 'branch_id' => $b->id, 'bond_date' => now(), 'value' => 1000, 'status' => 'active']);
+            $contract = \App\Models\MemberContract::create(['contract_no' => 'C-' . $b->id, 'member_id' => $member->id, 'plan_id' => $plan->id, 'branch_id' => $b->id,
+                'bond_id' => $bond->id, 'amount' => 1000, 'start_date' => now(), 'end_date' => now()->addYear(), 'status' => 'active']);
+
+            return [$bond, $contract];
+        };
+        [$hqBond, $hqContract] = $make($hq);
+        [$bond, $contract] = $make($other);
+
+        Livewire::test(\App\Filament\Resources\BondResource\Pages\ListBonds::class)
+            ->filterTable('branch_id', $hq->id)->assertCanSeeTableRecords([$hqBond])->assertCanNotSeeTableRecords([$bond]);
+        Livewire::test(\App\Filament\Resources\MemberContractResource\Pages\ListMemberContracts::class)
+            ->filterTable('branch_id', $hq->id)->assertCanSeeTableRecords([$hqContract])->assertCanNotSeeTableRecords([$contract]);
+    }
+
     public function test_tickets_are_one_entry_for_head_office_and_open_closed_for_a_dealer(): void
     {
         $this->actingAs($this->admin());
