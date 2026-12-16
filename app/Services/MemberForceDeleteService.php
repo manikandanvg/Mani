@@ -104,6 +104,10 @@ class MemberForceDeleteService
         if (\App\Models\EmployeeProfile::withTrashed()->where('member_id', $member->id)->exists()) {
             $out[] = $code . ' is on the payroll — remove the employee record first.';
         }
+        $expos = \App\Models\ExpoEntryItem::with('entry.expo')->where('member_id', $member->id)->unused()->get()->pluck('entry.expo.expo_no')->unique();
+        if ($expos->isNotEmpty()) {
+            $out[] = $code . ' has bills, QRs or wallet money frozen for expo ' . $expos->implode(', ') . ' — reject that application or cancel the expo first.';
+        }
         foreach ($this->invoices($member) as $invoice) {
             if (BranchOrderLine::where('sales_invoice_id', $invoice->id)->exists()) {
                 $out[] = 'Bill ' . $invoice->invoice_no . ' carries customized-order pieces — cancel the order flow first.';

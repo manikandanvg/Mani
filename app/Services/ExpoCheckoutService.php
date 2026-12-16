@@ -1,0 +1,390 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\DigiGoldTxn;
+use App\Models\Expo;
+use App\Models\ExpoEntry;
+use App\Models\ExpoEntryItem as Item;
+use App\Models\ExpoParticipant;
+use App\Models\ExpoSale;
+use App\Models\LiveRate;
+use App\Models\Member;
+use App\Models\MemberWallet;
+use App\Models\RedeemableQr;
+use App\Models\Stock;
+use App\Models\StockMovement;
+use App\Models\User;
+use App\Services\Charges\ChargeResolver;
+use App\Services\Push\Notifier;
+use App\Services\Redeem\RedemptionService;
+use App\Services\Wallet\DigiMarketService;
+use App\Support\Money;
+use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+
+/**
+ * Checkout at an expo (board 2026-12-16): the jewellery a distributor picked is paid with what was
+ * frozen for it — at the value frozen on submission — and the balance is collected on the spot.
+ *
+ *   order     bills and QRs first (they are used whole), the wallets last
+ *   too much  the unused part of a wallet returns to that wallet; what a bill / QR is worth over
+ *             the jewellery goes to the cash wallet, as a Sales Return pays it
+ *   QR        marked redeemed          bill   its coins are taken in to Head Office stock
+ *   code      the distributor confirms with the code sent to the app (user 2026-12-16)
+ *   invoice   Head Office bills the jewellery: a tax invoice in the GST registers, no stock moves
+ *   undo      cancel() puts all of it back as it was before the checkout
+ */
+class ExpoCheckoutService
+{
+    /** stock_movements.ref_type; ref_id = the sale. */
+    public const MOVEMENT_REF = 'expo_sale';
+
+    public const CODE_TTL_MINUTES = 10;
+
+    public const CODE_MAX_ATTEMPTS = 5;
+
+    public const METALS = ['gold' => 'Gold', 'silver' => 'Silver'];
+
+    public const GST_PCT = 3.0;
+
+    /** Today's rate per gram. */
+    public function rate(string $metal): float
+    {
+        return (float) (LiveRate::where('country', 'IN')->latest('effective_at')->first()?->{$metal === 'silver' ? 'silver' : 'gold'} ?? 0);
+    }
+
+    /** MC / WC % of the Charge Bracket for this weight, as billing uses. @return array{making_pct: ?float, wastage_pct: ?float} */
+    public function charges(string $metal, float $grams): array
+    {
+        $slab = $grams > 0 ? app(ChargeResolver::class)->forWeight($metal, $grams) : [];
+
+        return empty($slab['bracket_id']) ? ['making_pct' => null, 'wastage_pct' => null]
+            : ['making_pct' => (float) $slab['making_pct'], 'wastage_pct' => (float) $slab['wastage_pct']];
+    }
+
+    /**
+     * One jewellery row priced like the sales cart: weight × rate + making + wastage, then GST on top.
+     *
+     * @return array{value: float, making: float, wastage: float, gst: float, amount: float}
+     */
+    public static function price(array $l): array
+    {
+        $value = round((float) ($l['net_weight'] ?? 0) * (float) ($l['rate'] ?? 0), 2);
+        $making = round($value * (float) ($l['making_pct'] ?? 0) / 100, 2);
+        $wastage = round($value * (float) ($l['wastage_pct'] ?? 0) / 100, 2);
+        $gst = round(($value + $making + $wastage) * self::GST_PCT / 100, 2);
+
+        return ['value' => $value, 'making' => $making, 'wastage' => $wastage, 'gst' => $gst, 'amount' => round($value + $making + $wastage + $gst, 2)];
+    }
+
+    /** Who can buy: owners of something frozen and unused, and everybody holding a pass. [id => label] */
+    public function buyers(Expo $expo): array
+    {
+        $approved = fn ($q) => $q->where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED);
+        $ids = Item::unused()->whereHas('entry', $approved)->pluck('member_id')
+            ->merge(ExpoParticipant::whereHas('entry', $approved)->pluck('member_id'))->unique();
+
+        return Member::whereIn('id', $ids)->orderBy('name')->get()->mapWithKeys(fn (Member $m) => [$m->id => "{$m->name} ({$m->member_code}) {$m->phone}"])->all();
+    }
+
+    /** What the buyer may pay with. */
+    public function available(Expo $expo, ?int $memberId): Collection
+    {
+        return $memberId ? Item::unused()->with('entry.branch')->where('member_id', $memberId)
+            ->whereHas('entry', fn ($q) => $q->where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED))->orderBy('id')->get() : collect();
+    }
+
+    /**
+     * How the total is settled, without saving anything.
+     *
+     * @return array{total: float, credit: float, used: array<int, float>, left: array<int, float>, balance: float, idle: ?Item}
+     *   used / left = by item id; idle = something ticked that the total does not need
+     */
+    public function settle(float $total, Collection $items): array
+    {
+        $remaining = round($total, 2);
+        $used = $left = [];
+        $idle = null;
+        foreach ($items->sortBy(fn (Item $i) => [in_array($i->type, Item::WALLETS, true) ? 1 : 0, $i->id]) as $item) {
+            $take = min((float) $item->amount, $remaining);
+            $idle ??= $take < 0.005 ? $item : null;
+            $used[$item->id] = round($take, 2);
+            $left[$item->id] = round((float) $item->amount - $take, 2);
+            $remaining = round($remaining - $take, 2);
+        }
+
+        return ['total' => round($total, 2), 'credit' => round(array_sum($used), 2), 'used' => $used, 'left' => $left, 'balance' => max(0.0, $remaining), 'idle' => $idle];
+    }
+
+    /**
+     * Send the buyer the code that confirms the checkout. It is good for exactly this expo, these
+     * frozen things and this jewellery.
+     *
+     * @return bool  false = no phone is registered, the code waits in the app inbox only
+     */
+    public function sendCode(Expo $expo, array $data, ?User $by = null): bool
+    {
+        $this->headOffice($by);
+        $member = Member::find((int) ($data['member_id'] ?? 0));
+        abort_unless($member && isset($this->buyers($expo)[$member->id]), 422, 'Pick the distributor who is buying.');
+        $lines = $this->lines($data);
+        $ids = $this->itemIds($data);
+        $s = $this->settle(array_sum(array_column($lines, 'amount')), $this->available($expo, $member->id)->whereIn('id', $ids));
+        $code = (string) random_int(100000, 999999);
+        Cache::put(self::codeKey($expo, $member->id), ['hash' => Hash::make($code), 'for' => self::codeSubject($lines, $ids), 'attempts' => 0],
+            now()->addMinutes(self::CODE_TTL_MINUTES));
+        Notifier::to($member, 'system', 'Expo checkout code', 'Jewellery of ₹' . Money::group($s['total']) . ' at ' . $expo->name . ': ₹' . Money::group($s['credit'])
+            . ' from what was set aside, ₹' . Money::group($s['balance']) . ' to pay at the counter. Give the code ' . $code
+            . ' at the counter only if you agree. Valid for ' . self::CODE_TTL_MINUTES . ' minutes.', route: '/inbox', data: ['sensitive' => true]);
+
+        return $member->deviceTokens()->exists();
+    }
+
+    protected static function codeKey(Expo $expo, int $memberId): string
+    {
+        return 'expo-checkout-code:' . $expo->id . ':' . $memberId;
+    }
+
+    protected static function codeSubject(array $lines, array $itemIds): string
+    {
+        sort($itemIds);
+
+        return hash('sha256', json_encode([$lines, $itemIds]));
+    }
+
+    protected function checkCode(Expo $expo, int $memberId, string $subject, string $code): void
+    {
+        $key = self::codeKey($expo, $memberId);
+        $sent = Cache::get($key);
+        abort_if(blank($code), 422, 'Enter the code sent to the distributor\'s app.');
+        abort_unless(is_array($sent), 422, 'No code is waiting for this distributor — send the code first (it is valid for ' . self::CODE_TTL_MINUTES . ' minutes).');
+        abort_if($sent['attempts'] >= self::CODE_MAX_ATTEMPTS, 422, 'Too many wrong tries — send a new code.');
+        abort_unless($sent['for'] === $subject, 422, 'The jewellery or what it is paid with changed after the code was sent — send a new code.');
+        if (! Hash::check(trim($code), $sent['hash'])) {
+            $sent['attempts']++;
+            Cache::put($key, $sent, now()->addMinutes(self::CODE_TTL_MINUTES));
+            abort(422, 'Wrong code.');
+        }
+        Cache::forget($key);   // one code, one checkout
+    }
+
+    protected function headOffice(?User $by): User
+    {
+        $by ??= auth()->user();
+        abort_if(! $by || $by->isDistributor() || $by->isSupport(), 403, 'Head Office only.');
+
+        return $by;
+    }
+
+    /** @return array<int, int> */
+    protected function itemIds(array $data): array
+    {
+        return array_values(array_unique(array_map('intval', (array) ($data['item_ids'] ?? []))));
+    }
+
+    /** The jewellery rows, checked: the tax invoice needs a description, a weight and a price on each. */
+    protected function lines(array $data): array
+    {
+        $lines = [];
+        foreach ((array) ($data['lines'] ?? []) as $l) {
+            $row = ['net_weight' => round((float) ($l['net_weight'] ?? 0), 4), 'rate' => round((float) ($l['rate'] ?? 0), 2),
+                'making_pct' => round((float) ($l['making_pct'] ?? 0), 3), 'wastage_pct' => round((float) ($l['wastage_pct'] ?? 0), 3)];
+            abort_if(blank($l['description'] ?? null) || $row['net_weight'] <= 0 || $row['rate'] <= 0, 422, 'Enter the item, its net weight and the rate per gram on every jewellery row.');
+            abort_if(blank($l['making_pct'] ?? null) || blank($l['wastage_pct'] ?? null) || min($row['making_pct'], $row['wastage_pct']) < 0, 422, 'Enter MC % and WC % on every jewellery row.');
+            $metal = (string) ($l['metal'] ?? 'gold');
+            abort_unless(isset(self::METALS[$metal]), 422, 'Pick gold or silver on every jewellery row.');
+            $lines[] = ['store' => filled($l['store'] ?? null) ? mb_substr((string) $l['store'], 0, 150) : null, 'description' => mb_substr(trim((string) $l['description']), 0, 200),
+                'metal' => $metal] + $row + self::price($row);
+        }
+        abort_if($lines === [], 422, 'Add the jewellery selected.');
+
+        return $lines;
+    }
+
+    /**
+     * @param  array  $data  member_id, item_ids[], lines[{store?, description, metal?, net_weight, rate, making_pct, wastage_pct}],
+     *   payments[{mode, amount, reference?}], otp_code
+     */
+    public function checkout(Expo $expo, array $data, ?User $by = null): ExpoSale
+    {
+        $by = $this->headOffice($by);
+        $lines = $this->lines($data);
+        $payments = [];
+        foreach ((array) ($data['payments'] ?? []) as $p) {
+            $amount = round((float) ($p['amount'] ?? 0), 2);
+            if ($amount == 0.0) {
+                continue;
+            }
+            abort_if($amount < 0 || ! isset(ExpoSale::MODES[$p['mode'] ?? '']), 422, 'Pick how the balance is paid.');
+            $payments[] = ['mode' => $p['mode'], 'amount' => $amount, 'reference' => filled($p['reference'] ?? null) ? mb_substr((string) $p['reference'], 0, 100) : null];
+        }
+
+        $sale = DB::transaction(function () use ($expo, $data, $lines, $payments, $by) {
+            $expo = Expo::whereKey($expo->id)->lockForUpdate()->firstOrFail();
+            abort_if($expo->status === 'cancelled', 422, 'This expo is cancelled.');
+            abort_if(now()->lt($expo->starts_at->copy()->startOfDay()), 422, 'The expo starts on ' . $expo->starts_at->format('d M Y') . '.');
+            $memberId = (int) ($data['member_id'] ?? 0);
+            abort_unless(isset($this->buyers($expo)[$memberId]), 422, 'Pick the distributor who is buying.');
+
+            $ids = $this->itemIds($data);
+            $items = $this->available($expo, $memberId)->whereIn('id', $ids)->values();
+            abort_unless($items->count() === count($ids), 422, 'A bill, QR or wallet amount was already used or released — open the distributor again.');
+            $s = $this->settle(array_sum(array_column($lines, 'amount')), $items);
+            abort_if($s['idle'] !== null, 422, ($s['idle'] ? Item::TYPES[$s['idle']->type] . ' ' . $s['idle']->reference : '') . ' is not needed for this amount — untick it.');
+            $collected = round(array_sum(array_column($payments, 'amount')), 2);
+            abort_if(abs($collected - $s['balance']) >= 0.005, 422, 'The balance to collect is ₹' . Money::group($s['balance']) . ' — ₹' . Money::group($collected) . ' entered.');
+            $this->checkCode($expo, $memberId, self::codeSubject($lines, $ids), (string) ($data['otp_code'] ?? ''));
+
+            $branchId = (int) ($items->first()?->entry->branch_id ?: ExpoEntry::where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED)
+                ->whereHas('people', fn ($q) => $q->where('member_id', $memberId))->value('branch_id'));
+            $sale = ExpoSale::create(['expo_id' => $expo->id, 'branch_id' => $branchId, 'member_id' => $memberId, 'total' => $s['total'], 'credit_used' => $s['credit'],
+                'collected' => $collected, 'payments' => $payments, 'otp_verified_at' => now(), 'created_by' => $by->id,
+                'paid_with' => $items->map(fn (Item $i) => ['label' => Item::TYPES[$i->type] . ' ' . ($i->reference ?: ucfirst((string) $i->metal)), 'amount' => $s['used'][$i->id]])->all()]);
+            $sale->lines()->createMany($lines);
+
+            $cash = 0.0;
+            foreach ($items as $item) {
+                $left = $s['left'][$item->id];
+                match ($item->type) {
+                    Item::BILL => $this->takeCoins($item, $sale, $by),
+                    Item::DIGI_WALLET => $this->returnMetal($item, $left, $sale),
+                    Item::CASH_WALLET => null,
+                    default => $this->useQr($item, $sale, $by),
+                };
+                $cash += $item->type === Item::DIGI_WALLET ? 0.0 : $left;
+                $item->update(['expo_sale_id' => $sale->id, 'used_amount' => $s['used'][$item->id]]);
+            }
+            if (round($cash, 2) > 0) {
+                MemberWallet::firstOrCreate(['member_id' => $memberId]);
+                MemberWallet::lockForUpdate()->find($memberId)->increment('cash_balance', round($cash, 2));
+                $sale->update(['cash_returned' => round($cash, 2)]);
+            }
+            app(RedemptionService::class)->invoiceExpoSale($sale->load('lines', 'member'));
+
+            return $sale->fresh(['lines', 'items', 'member', 'branch', 'expo', 'invoice']);
+        });
+
+        Notifier::to($sale->member, 'invoice', 'Jewellery bought at ' . $sale->expo->name,
+            $sale->invoice->invoice_no . ': ₹' . Money::group((float) $sale->total) . ' — ₹' . Money::group((float) $sale->credit_used) . ' from what was set aside, ₹'
+                . Money::group((float) $sale->collected) . ' paid at the counter.'
+                . ((float) $sale->cash_returned > 0 ? ' ₹' . Money::group((float) $sale->cash_returned) . ' was added to your cash wallet.' : '')
+                . ' The tax invoice is in My Documents.', route: '/business/documents');
+
+        return $sale;
+    }
+
+    /** The QR is spent: nobody can redeem it any more. */
+    protected function useQr(Item $item, ExpoSale $sale, User $by): void
+    {
+        $qr = RedeemableQr::whereKey($item->redeemable_qr_id)->lockForUpdate()->first();
+        abort_unless($qr && $qr->status === 'pending', 422, 'QR ' . $item->reference . ' is no longer pending.');
+        $qr->update(['status' => 'redeemed', 'redeemed_at' => now(), 'redeem_branch_id' => SalesReturnService::HQ_BRANCH_ID, 'otp' => null, 'otp_sent_at' => null]);
+        $this->takeCoins($item, $sale, $by);   // the QR of a gold / silver purchase bill stands for that bill's coins
+    }
+
+    /** Real coins of a bill come in to Head Office stock, as on a Sales Return. */
+    protected function takeCoins(Item $item, ExpoSale $sale, User $by): void
+    {
+        foreach ($item->lines ?? [] as $l) {
+            if (empty($l['product_id']) || (float) $l['pieces'] <= 0) {
+                continue;
+            }
+            $hq = Stock::firstOrCreate(['branch_id' => SalesReturnService::HQ_BRANCH_ID, 'catalog_product_id' => $l['product_id'], 'order_line_id' => 0], ['quantity' => 0]);
+            $hq->increment('quantity', (float) $l['pieces']);
+            StockMovement::create(['branch_id' => SalesReturnService::HQ_BRANCH_ID, 'catalog_product_id' => $l['product_id'], 'type' => 'sales_return',
+                'qty_change' => (float) $l['pieces'], 'balance_after' => $hq->fresh()->quantity, 'ref_type' => self::MOVEMENT_REF, 'ref_id' => $sale->id,
+                'note' => 'Coins of bill ' . $item->invoice_no . ' taken in at expo checkout ' . $sale->sale_no, 'moved_on' => now()->toDateString(), 'created_by' => $by->id]);
+        }
+    }
+
+    /** The grams of a Digi wallet the jewellery did not need. */
+    protected function returnMetal(Item $item, float $left, ExpoSale $sale): void
+    {
+        if ($left < 0.005) {
+            return;
+        }
+        $column = app(DigiMarketService::class)->gramsColumn((string) $item->metal);
+        $grams = round((float) $item->{$item->metal . '_grams'} * $left / (float) $item->amount, 4);
+        MemberWallet::firstOrCreate(['member_id' => $item->member_id]);
+        $wallet = MemberWallet::lockForUpdate()->find($item->member_id);
+        $wallet->increment($column, $grams);
+        DigiGoldTxn::create(['member_id' => $item->member_id, 'metal' => $item->metal, 'type' => 'credit', 'grams' => $grams,
+            'rate' => round((float) $item->amount / (float) $item->{$item->metal . '_grams'}, 2), 'value' => $left, 'source' => 'expo_return',
+            'reference' => $sale->sale_no, 'balance_after' => (float) $wallet->fresh()->{$column}]);
+    }
+
+    /**
+     * Undo a checkout (Head Office): the tax invoice is cancelled and everything used is frozen for
+     * this expo again — spend it afresh or release it. Money collected is handed back at the counter.
+     */
+    public function cancel(ExpoSale $sale, string $reason, ?User $by = null): ExpoSale
+    {
+        $by = $this->headOffice($by);
+        abort_if(blank($reason), 422, 'Give the reason.');
+
+        $sale = DB::transaction(function () use ($sale, $reason, $by) {
+            $sale = ExpoSale::whereKey($sale->id)->lockForUpdate()->firstOrFail();
+            abort_if($sale->cancelled_at !== null, 422, 'This checkout is already undone.');
+
+            // what the checkout gave back to the wallets is needed again
+            MemberWallet::firstOrCreate(['member_id' => $sale->member_id]);
+            $wallet = MemberWallet::lockForUpdate()->find($sale->member_id);
+            $cash = (float) $sale->cash_returned;
+            abort_if($cash > (float) $wallet->cash_balance + 0.005, 422, '₹' . Money::group($cash) . ' went to the cash wallet at this checkout and was already spent — it cannot be undone.');
+            if ($cash > 0) {
+                $wallet->decrement('cash_balance', $cash);
+            }
+            foreach (DigiGoldTxn::where('member_id', $sale->member_id)->where('source', 'expo_return')->where('reference', $sale->sale_no)->get() as $txn) {
+                $column = app(DigiMarketService::class)->gramsColumn((string) $txn->metal);
+                abort_if((float) $txn->grams > (float) $wallet->{$column} + 0.00001, 422, 'The Digi wallet grams returned at this checkout were already used — it cannot be undone.');
+                $wallet->decrement($column, (float) $txn->grams);
+                DigiGoldTxn::create(['member_id' => $sale->member_id, 'metal' => $txn->metal, 'type' => 'debit', 'grams' => $txn->grams, 'rate' => $txn->rate,
+                    'value' => $txn->value, 'source' => 'expo', 'reference' => $sale->sale_no, 'balance_after' => (float) $wallet->fresh()->{$column}]);
+            }
+
+            // the coins of a bill leave Head Office stock again
+            foreach (StockMovement::where('ref_type', self::MOVEMENT_REF)->where('ref_id', $sale->id)->get()->groupBy('catalog_product_id') as $productId => $rows) {
+                $pieces = (float) $rows->sum('qty_change');
+                $hq = Stock::where('branch_id', SalesReturnService::HQ_BRANCH_ID)->where('catalog_product_id', $productId)->where('order_line_id', 0)->lockForUpdate()->first();
+                abort_if(! $hq || (float) $hq->quantity + 1e-6 < $pieces, 422, 'Head Office no longer holds the coins taken in at this checkout — it cannot be undone.');
+                $hq->decrement('quantity', $pieces);
+                StockMovement::create(['branch_id' => SalesReturnService::HQ_BRANCH_ID, 'catalog_product_id' => $productId, 'type' => 'adjustment', 'qty_change' => -$pieces,
+                    'balance_after' => $hq->fresh()->quantity, 'ref_type' => self::MOVEMENT_REF, 'ref_id' => $sale->id, 'note' => 'Expo checkout ' . $sale->sale_no . ' undone',
+                    'moved_on' => now()->toDateString(), 'created_by' => $by->id]);
+            }
+
+            foreach ($sale->items()->lockForUpdate()->get() as $item) {
+                if ($item->redeemable_qr_id) {
+                    RedeemableQr::whereKey($item->redeemable_qr_id)->lockForUpdate()->first()?->update(['status' => 'pending', 'redeemed_at' => null, 'redeem_branch_id' => null]);
+                }
+                $item->update(['expo_sale_id' => null, 'used_amount' => null]);
+            }
+
+            $reason = mb_substr($reason, 0, 255);
+            if (($invoice = $sale->invoice) && ! $invoice->trashed()) {
+                $invoice->forceFill(['cancelled_by' => $by->id, 'cancel_reason' => $reason])->save();
+                $invoice->delete();   // soft delete = CANCELLED, out of the GST registers
+            }
+            $sale->update(['cancelled_at' => now(), 'cancelled_by' => $by->id, 'cancel_reason' => $reason]);
+
+            return $sale->fresh(['member', 'expo', 'invoice']);
+        });
+
+        Notifier::to($sale->member, 'invoice', 'Expo checkout undone', 'The checkout of ₹' . Money::group((float) $sale->total) . ' at ' . $sale->expo->name
+            . ' was undone by Head Office. What it was paid with is set aside for this expo again.', route: '/business/documents');
+
+        return $sale;
+    }
+
+    public function receipt(ExpoSale $sale)
+    {
+        $sale->loadMissing('lines', 'invoice', 'member', 'branch', 'expo', 'createdBy');
+
+        return Pdf::setOptions(['isFontSubsettingEnabled' => true, 'defaultFont' => 'DejaVu Sans'])->loadView('pdf.expo-sale', ['sale' => $sale])
+            ->setPaper('a5')->stream($sale->sale_no . '.pdf');
+    }
+}

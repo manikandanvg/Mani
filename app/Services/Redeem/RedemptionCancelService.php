@@ -38,9 +38,15 @@ class RedemptionCancelService
         if ($invoice->trashed()) {
             return 'this redemption is already cancelled.';
         }
+        if ($invoice->expo_sale_id) {
+            return 'it belongs to expo checkout ' . $invoice->payment_reference . ' — undo that checkout on Expo → Checkout.';
+        }
         // an old-system redemption is final: cancelling it would make its QR redeemable again
         if ($invoice->legacy_restock !== null || ! $invoice->redeemable_qr_id || ! $invoice->qr) {
             return 'it was carried over from the old system (no QR on record here) — nothing to undo in this system.';
+        }
+        if (($held = \App\Models\ExpoEntryItem::holdOnBill($invoice->invoice_no)) !== null) {
+            return $held;
         }
         $order = $invoice->restockOrder;
         if ($order && ! in_array($order->status, ['rejected', 'cancelled'], true)) {

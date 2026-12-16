@@ -76,6 +76,7 @@ class StockAuditDeductions extends Command
         $reds = DB::table('redemption_invoices as r')
             ->leftJoin('bonds as b', 'b.id', '=', 'r.bond_id')->leftJoin('plans as p', 'p.id', '=', 'b.plan_id')
             ->leftJoin('redeemable_qrs as q', 'q.id', '=', 'r.redeemable_qr_id')
+            ->whereNull('r.expo_sale_id')   // expo jewellery: billed by Head Office, no stock moves
             ->whereNull('r.deleted_at')->where('r.created_at', '>=', $from)
             ->get(['r.id', 'r.invoice_no', 'r.invoice_date', 'r.branch_id', 'p.type as plan_type', 'p.code as plan_code', 'q.source as qr_source']);
         $sum['Redemptions checked'] = $reds->count();

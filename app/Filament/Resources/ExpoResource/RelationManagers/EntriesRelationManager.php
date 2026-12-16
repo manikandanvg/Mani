@@ -1,0 +1,117 @@
+<?php
+
+namespace App\Filament\Resources\ExpoResource\RelationManagers;
+
+use App\Filament\Resources\ExpoResource;
+use App\Models\Branch;
+use App\Models\ExpoEntry;
+use App\Models\ExpoEntryItem;
+use App\Services\ExpoService;
+use App\Support\Money;
+use Filament\Forms;
+use Filament\Notifications\Notification;
+use Filament\Resources\RelationManagers\RelationManager;
+use Filament\Tables;
+use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
+use Symfony\Component\HttpKernel\Exception\HttpException;
+
+/** Head Office: the application of every branch for this expo — review, approve, reject. */
+class EntriesRelationManager extends RelationManager
+{
+    protected static string $relationship = 'entries';
+
+    protected static ?string $title = 'Branch applications';
+
+    public static function canViewForRecord(Model $ownerRecord, string $pageClass): bool
+    {
+        return ExpoResource::isHq();
+    }
+
+    public function isReadOnly(): bool
+    {
+        return false;
+    }
+
+    public function table(Table $table): Table
+    {
+        return $table
+            ->modifyQueryUsing(fn (Builder $query) => $query->whereNotNull('expo_entries.submitted_at')
+                ->with('branch.distributorUser')->withCount('people')
+                ->withSum('people', 'fee')->withSum('items', 'pieces')->withSum('items', 'gold_grams')->withSum('items', 'silver_grams')->withSum('items', 'amount')
+                ->addSelect(['distributors' => ExpoEntryItem::selectRaw('COUNT(DISTINCT member_id)')->whereColumn('expo_entry_id', 'expo_entries.id')])
+                // what waits for a decision first, the oldest of it on top
+                ->orderByRaw("CASE WHEN expo_entries.status = 'submitted' THEN 0 ELSE 1 END")->orderBy('expo_entries.submitted_at'))
+            ->recordAction('review')
+            ->columns([
+                Tables\Columns\TextColumn::make('branch.name')->label('Branch')->searchable()->weight('bold')
+                    ->description(fn (ExpoEntry $record) => implode(' · ', array_filter([$record->branch?->distributorUser?->name ?: $record->branch?->incharge, $record->branch?->city]))),
+                Tables\Columns\TextColumn::make('submitted_at')->label('Submitted')->dateTime('d M Y H:i'),
+                Tables\Columns\TextColumn::make('distributors')->alignCenter(),
+                Tables\Columns\TextColumn::make('items_sum_pieces')->label('Items')->alignCenter()->formatStateUsing(fn ($state) => ExpoService::grams((float) $state)),
+                Tables\Columns\TextColumn::make('net_weight')->label('Net weight')
+                    ->state(fn (ExpoEntry $record) => ExpoService::weight((float) $record->items_sum_gold_grams, (float) $record->items_sum_silver_grams)),
+                Tables\Columns\TextColumn::make('items_sum_amount')->label('Amount')->baseMoney()->weight('bold'),
+                Tables\Columns\TextColumn::make('people_count')->label('Participants')->alignCenter(),
+                Tables\Columns\TextColumn::make('people_sum_fee')->label('Participant fees')->baseMoney(),
+                Tables\Columns\TextColumn::make('status')->badge()->formatStateUsing(fn ($state) => ExpoEntry::STATUSES[$state] ?? $state)
+                    ->color(fn ($state) => ExpoEntry::COLORS[$state] ?? 'gray'),
+            ])
+            ->filters([
+                Tables\Filters\SelectFilter::make('status')->options(collect(ExpoEntry::STATUSES)->except(ExpoEntry::DRAFT)->all()),
+                Tables\Filters\SelectFilter::make('branch_id')->label('Branch')->options(fn () => Branch::fullOptions())->searchable(),
+            ])
+            ->actions([
+                Tables\Actions\Action::make('review')->label('Review')->icon('heroicon-o-eye')->modalWidth('7xl')
+                    ->modalHeading(fn (ExpoEntry $record) => $record->branch?->name . ' — ' . $this->getOwnerRecord()->name)
+                    ->modalContent(fn (ExpoEntry $record) => view('filament.expo.review', [
+                        'entry' => $record->load('items.member', 'people.member', 'branch', 'submittedBy', 'decidedBy')]))
+                    ->modalSubmitAction(false)->modalCancelActionLabel('Close')
+                    ->extraModalFooterActions([$this->approveAction()->cancelParentActions(), $this->rejectAction()->cancelParentActions()]),
+                $this->approveAction(),
+                $this->rejectAction(),
+            ])
+            ->bulkActions([]);
+    }
+
+    protected function approveAction(): Tables\Actions\Action
+    {
+        return Tables\Actions\Action::make('approve')->label('Approve')->icon('heroicon-o-check-circle')->color('success')
+            ->visible(fn (ExpoEntry $record) => $record->status === ExpoEntry::SUBMITTED)
+            ->requiresConfirmation()
+            ->modalDescription(function (ExpoEntry $record) {
+                $t = ExpoService::totals($record->items()->get());
+
+                return $record->branch?->name . ': ' . $t['distributors'] . ' distributor(s), ₹' . Money::group($t['amount']) . ', '
+                    . $record->people()->count() . ' participant(s). It can no longer be changed after the approval.';
+            })
+            ->fillForm(fn (ExpoEntry $record) => ['revision' => $record->revision])
+            ->form([Forms\Components\Hidden::make('revision')])
+            ->action(fn (ExpoEntry $record, array $data, Tables\Actions\Action $action) => $this->decide(
+                fn () => app(ExpoService::class)->approve($record, (int) $data['revision']), 'Application approved', $action));
+    }
+
+    protected function rejectAction(): Tables\Actions\Action
+    {
+        return Tables\Actions\Action::make('reject')->label('Reject')->icon('heroicon-o-x-circle')->color('danger')
+            ->visible(fn (ExpoEntry $record) => in_array($record->status, [ExpoEntry::SUBMITTED, ExpoEntry::CORRECTING], true))
+            ->requiresConfirmation()
+            ->modalDescription('The frozen bills, QRs and wallet money are released and the participant fees go back to the branch cash stock. The dealer can correct and submit again.')
+            ->form([Forms\Components\TextInput::make('reason')->required()->maxLength(200)])
+            ->action(fn (ExpoEntry $record, array $data, Tables\Actions\Action $action) => $this->decide(
+                fn () => app(ExpoService::class)->reject($record, $data['reason']), 'Application rejected', $action));
+    }
+
+    protected function decide(\Closure $do, string $done, Tables\Actions\Action $action): void
+    {
+        try {
+            $do();
+        } catch (HttpException $e) {
+            Notification::make()->danger()->title($e->getMessage())->persistent()->send();
+            $action->halt();
+        }
+        Notification::make()->success()->title($done)->send();
+        $this->dispatch('expo-changed');
+    }
+}

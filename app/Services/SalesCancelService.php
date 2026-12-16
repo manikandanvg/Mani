@@ -52,6 +52,12 @@ class SalesCancelService
         if ($invoice->status === 'cancelled') {
             return 'This invoice is already cancelled.';
         }
+        // on a submitted expo application (board 2026-12-16): not even a force delete takes it away
+        $held = \App\Models\ExpoEntryItem::holdOnBill($invoice->invoice_no)
+            ?? \App\Models\ExpoEntryItem::holdOnBond(Bond::where('invoice_no', $invoice->invoice_no)->value('id'));
+        if ($held !== null) {
+            return $held;
+        }
         if ($force) {
             if (BranchOrderLine::where('sales_invoice_id', $invoice->id)->exists()) {
                 return 'Customized-order pieces are billed here; cancel the order flow instead.';

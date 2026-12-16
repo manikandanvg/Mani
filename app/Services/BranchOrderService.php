@@ -200,6 +200,7 @@ class BranchOrderService
         // user 2026-12-16: a settlement QR redeemed for coins is restocked like any other; a QR taken
         // back on Sales Returns (its invoice is raised and cancelled) never is
         abort_if($invoice->trashed(), 422, RedemptionInvoice::NO_STOCK_GIVEN);
+        abort_if($invoice->expo_sale_id !== null, 422, 'An expo invoice is billed by Head Office — no stock left a branch, so there is nothing to restock.');
         self::forgetRestockHolds();
         abort_if(($hold = self::restockHold($invoice->branch_id)) !== null, 422, (string) ($hold['message'] ?? ''));
 

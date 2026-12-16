@@ -52,9 +52,18 @@ class MemberDocumentController extends Controller
                 'download_url' => $this->signedUrl('redemption_invoice', $i->id, $member->id),
             ]);
 
-        $docs = $contracts->concat($invoices)
-            ->sortByDesc('date')
-            ->values();
+        // Expo Mela (board 2026-12-16): the Premium Pass, from the approval until the expo is over — first on the list
+        $passes = app(\App\Services\ExpoPassService::class)->passesOf($member)
+            ->map(fn (\App\Models\ExpoParticipant $p) => [
+                'type' => 'premium_pass',
+                'id' => $p->id,
+                'title' => 'Premium Pass — ' . $p->entry->expo->name,
+                'reference' => $p->pass_no,
+                'date' => $p->entry->expo->starts_at->toDateString(),
+                'download_url' => $this->signedUrl('premium_pass', $p->id, $member->id),
+            ]);
+
+        $docs = $passes->concat($contracts->concat($invoices)->sortByDesc('date'))->values();
 
         // Item 10 (board 2026-08-12): the member's redeemable contract QRs with
         // status + worth. Image URLs are request-host-derived (QrCodeService).
@@ -91,6 +100,9 @@ class MemberDocumentController extends Controller
             ),
             'redemption_invoice' => app(RedemptionInvoicePdf::class)->stream(
                 RedemptionInvoice::where('id', $id)->where('member_id', $memberId)->firstOrFail()
+            ),
+            'premium_pass' => app(\App\Services\ExpoPassService::class)->stream(
+                \App\Models\ExpoParticipant::where('id', $id)->where('member_id', $memberId)->firstOrFail()
             ),
             default => abort(404),
         };

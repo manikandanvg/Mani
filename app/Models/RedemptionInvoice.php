@@ -50,6 +50,12 @@ class RedemptionInvoice extends Model
     /** A QR taken back on Sales Returns, or a cancelled redemption: no coin left the branch, nothing to restock. */
     public const NO_STOCK_GIVEN = 'No restock order for this invoice — it was cancelled or taken back on Sales Returns, so no stock left the branch.';
 
+    /** Raised at an expo checkout (user 2026-12-16): billed by Head Office, no stock moves, nothing to restock. */
+    public function expoSale()
+    {
+        return $this->belongsTo(ExpoSale::class);
+    }
+
     public function isResale(): bool
     {
         return $this->salesReturn !== null;

@@ -109,6 +109,7 @@ class AdminPanelProvider extends PanelProvider
             ->navigationGroups([
                 \Filament\Navigation\NavigationGroup::make('Cloud Data')->label(fn () => __('Cloud Data')),
                 \Filament\Navigation\NavigationGroup::make('Trade')->label(fn () => __('Trade')),
+                \Filament\Navigation\NavigationGroup::make('Expo')->label(fn () => __('Expo')),
                 \Filament\Navigation\NavigationGroup::make('Sales & Contracts')->label(fn () => __('Sales & Contracts')),
                 \Filament\Navigation\NavigationGroup::make('Commissions')->label(fn () => __('Commissions')),
                 \Filament\Navigation\NavigationGroup::make('Payroll')->label(fn () => __('Payroll')),

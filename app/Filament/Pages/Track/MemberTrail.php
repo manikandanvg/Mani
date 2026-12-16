@@ -539,6 +539,16 @@ class MemberTrail
         foreach (static::range(SalesReturn::where('member_id', $member->id)->whereNotNull('disbursed_at'), 'disbursed_at', $from, $to)->get() as $s) {
             $push($s->disbursed_at, $in, __('Sales return paid by the branch'), $s->return_no, $s->disbursed_amount);
         }
+        foreach (static::range(\App\Models\ExpoEntryItem::with('entry.expo')->where('member_id', $member->id)
+            ->where('type', \App\Models\ExpoEntryItem::CASH_WALLET)->whereNotNull('held_at'), 'held_at', $from, $to)->get() as $x) {
+            $push($x->held_at, $out, __('Set aside for an expo'), $x->entry?->expo?->expo_no, $x->amount);
+        }
+        foreach (static::range(\App\Models\ExpoSale::where('member_id', $member->id)->where('cash_returned', '>', 0), 'created_at', $from, $to)->get() as $x) {
+            $push($x->created_at, $in, __('Not needed at the expo checkout'), $x->sale_no, $x->cash_returned);
+        }
+        foreach (static::range(\App\Models\ExpoSale::where('member_id', $member->id)->where('cash_returned', '>', 0)->whereNotNull('cancelled_at'), 'cancelled_at', $from, $to)->get() as $x) {
+            $push($x->cancelled_at, $out, __('Expo checkout undone'), $x->sale_no, $x->cash_returned);
+        }
         foreach (static::range(DigiWithdrawal::where('member_id', $member->id)->where('decision', DigiWithdrawal::DECISION_CASH), 'decided_at', $from, $to)->get() as $d) {
             $push($d->decided_at, $in, __('Old-system Digi withdrawal sent to the cash wallet'), $d->qr_code, $d->worth);
         }

@@ -151,6 +151,8 @@ class GoldSavingSettlementService
             $contract = MemberContract::with(['plan', 'bond.plan'])->whereKey($contract->id)->lockForUpdate()->firstOrFail();
             abort_unless(self::canSettle($contract, $today), 422, 'This Gold Saving contract cannot be settled: it is settled one month after its end date, or it is already settled.');
 
+            abort_if(($held = \App\Models\ExpoEntryItem::holdOnBond((int) $contract->bond_id)) !== null, 422, (string) $held);
+
             $q = $this->quote($contract, $coinsReturned);
             $ruleWorth = $q['worth'];
             if ($approvedWorth !== null) {

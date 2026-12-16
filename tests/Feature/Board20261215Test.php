@@ -39,7 +39,6 @@ use App\Services\PurchaseAdvanceService;
 use App\Services\RdCollectionService;
 use App\Services\SalesCancelService;
 use App\Services\SalesService;
-use App\Services\Support\TicketMergeService;
 use App\Support\AdminTodo;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -324,7 +323,8 @@ class Board20261215Test extends TestCase
         Livewire::test(TrackStock::class)->assertSet('data.branch_id', $this->branch->id)->call('lookup')->assertHasNoFormErrors()->assertSee('Current stock');
     }
 
-    public function test_settlement_and_cancel_tickets_are_never_merged(): void
+    /** User 2026-12-16: the branch merge is undone — every ticket has its own line, popup and close. */
+    public function test_every_ticket_stands_on_its_own(): void
     {
         $make = fn (string $category, string $subject) => SupportTicket::create(['subject' => $subject, 'category' => $category, 'priority' => 'medium',
             'status' => 'open', 'branch_id' => $this->branch->id]);
@@ -334,21 +334,19 @@ class Board20261215Test extends TestCase
         $settle2 = $make('settlement', 'Settle me too');
         $b = $make('stock', 'Stock two');
 
-        Livewire::test(ListSupportTickets::class)->assertCanSeeTableRecords([$settle, $cancel, $settle2, $b])->assertCanNotSeeTableRecords([$a]);
+        Livewire::test(ListSupportTickets::class)->assertCanSeeTableRecords([$a, $settle, $cancel, $settle2, $b])->assertDontSee('Merge branch tickets')
+            ->mountTableAction('chat', $a)->assertHasNoTableActionErrors();
 
-        // own popup, and "close all" of the others leaves them open
-        Livewire::test(SupportTicketPanel::class, ['ticketId' => $settle->id])->assertSee('Settle me')->assertDontSee('Stock two')->call('closeAll')->assertNotFound();
-        Livewire::test(SupportTicketPanel::class, ['ticketId' => $b->id])->assertSee('Bill one')->assertDontSee('Cancel it')->call('closeAll');
-        $this->assertSame(['closed', 'closed', 'open', 'open', 'open'], [$a->fresh()->status, $b->fresh()->status, $settle->fresh()->status, $cancel->fresh()->status, $settle2->fresh()->status]);
-        SupportTicket::whereKey([$a->id, $b->id])->update(['status' => 'open']);
+        Livewire::test(SupportTicketPanel::class, ['ticketId' => $b->id])->assertSee('Stock two')->assertDontSee('Bill one')->assertDontSee('Close all tickets')
+            ->set('data.reply', '<p>Sent today</p>')->call('send', true);
+        $this->assertSame(['open', 'closed'], [$a->fresh()->status, $b->fresh()->status]);
+        $this->assertSame([0, 1], [$a->replies()->count(), $b->replies()->count()]);
+        $b->fresh()->update(['status' => 'open']);
 
         $todo = collect(AdminTodo::items())->keyBy('label');
         $this->assertSame([2, 1, 2], [$todo['Settlements']['count'], $todo['Cancel Invoice/Contract']['count'], $todo['Distributor Tickets']['count']]);
         // board 2026-12-16: the count only, never the tickets themselves
         $this->view('filament.admin-todo')->assertSee('Settlements')->assertDontSee($settle2->ticket_no)->assertDontSee('Cancel it');
-
-        app(TicketMergeService::class)->mergeAll(true);
-        $this->assertEqualsCanonicalizing([$a->id, $settle->id, $cancel->id, $settle2->id], SupportTicket::pluck('id')->all());
     }
 
     public function test_the_scorecard_activity_filter_works(): void

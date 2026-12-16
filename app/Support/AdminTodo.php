@@ -66,7 +66,7 @@ class AdminTodo
             [
                 'label' => 'Distributor Tickets', 'hint' => 'Open tickets', 'icon' => 'heroicon-o-ticket',
                 'count' => SupportTicket::where('status', 'open')
-                    ->mergeable()->count(),
+                    ->notRequests()->count(),
                 'url' => SupportTicketResource::getUrl('index', ['activeTab' => 'open']),
             ],
             // Board 2026-12-02: settlement tickets on their own line, counted once.
@@ -79,6 +79,11 @@ class AdminTodo
                 'label' => 'Advance Bookings', 'hint' => 'Fully collected — waiting for approval', 'icon' => 'heroicon-o-bookmark-square',
                 'count' => \App\Models\AdvanceBooking::where('status', 'open')->whereColumn('paid_amount', '>=', 'target_amount')->count(),
                 'url' => \App\Filament\Resources\AdvanceBookingResource::getUrl('index', $filter(['status' => 'open'])),
+            ],
+            [
+                'label' => 'Expo Mela', 'hint' => 'Branch applications waiting for approval', 'icon' => 'heroicon-o-building-storefront',
+                'count' => \App\Models\ExpoEntry::where('status', \App\Models\ExpoEntry::SUBMITTED)->count(),
+                'url' => \App\Filament\Resources\ExpoResource::getUrl('index'),
             ],
             [
                 'label' => 'Support Chats', 'hint' => 'Waiting for a staff reply', 'icon' => 'heroicon-o-chat-bubble-left-right',

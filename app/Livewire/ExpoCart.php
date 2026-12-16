@@ -1,0 +1,246 @@
+<?php
+
+namespace App\Livewire;
+
+use App\Filament\Resources\ExpoResource;
+use App\Models\Expo;
+use App\Models\ExpoEntry;
+use App\Models\ExpoEntryItem as Item;
+use App\Models\Member;
+use App\Services\ExpoService;
+use App\Services\RdCollectionService;
+use App\Support\Money;
+use Filament\Actions\Action;
+use Filament\Actions\Concerns\InteractsWithActions;
+use Filament\Actions\Contracts\HasActions;
+use Filament\Forms;
+use Filament\Forms\Concerns\InteractsWithForms;
+use Filament\Forms\Contracts\HasForms;
+use Filament\Forms\Form;
+use Filament\Forms\Get;
+use Filament\Forms\Set;
+use Filament\Notifications\Notification;
+use Livewire\Attributes\Locked;
+use Livewire\Component;
+use Symfony\Component\HttpKernel\Exception\HttpException;
+
+/**
+ * The dealer's side of an expo (board 2026-12-16): distributor → type → bill / QR / wallet → cart,
+ * then the people the branch brings, then Submit. All rules live in ExpoService.
+ */
+class ExpoCart extends Component implements HasActions, HasForms
+{
+    use InteractsWithActions;
+    use InteractsWithForms;
+
+    #[Locked]
+    public int $expoId;
+
+    public ?array $data = [];
+
+    public ?array $person = [];
+
+    /** The drop-down after "Type": read once, when the distributor or the type changes. */
+    #[Locked]
+    public array $sources = [];
+
+    /** The row as it would go into the cart … */
+    #[Locked]
+    public ?array $preview = null;
+
+    /** … or why it cannot. */
+    #[Locked]
+    public ?string $problem = null;
+
+    public function mount(int $expoId): void
+    {
+        $this->expoId = $expoId;
+        $this->branchId();
+        $this->cartForm->fill();
+        $this->personForm->fill();
+    }
+
+    protected function branchId(): int
+    {
+        $id = (int) ExpoResource::ownBranchId();
+        abort_unless($id && auth()->user()?->isDistributor(), 403);
+
+        return $id;
+    }
+
+    protected function expo(): Expo
+    {
+        return Expo::findOrFail($this->expoId);
+    }
+
+    protected function entry(): ?ExpoEntry
+    {
+        return ExpoEntry::with('items.member', 'people.member')->where('expo_id', $this->expoId)->where('branch_id', $this->branchId())->first();
+    }
+
+    protected function getForms(): array
+    {
+        return ['cartForm', 'personForm'];
+    }
+
+    protected function memberSelect(string $label): Forms\Components\Select
+    {
+        return Forms\Components\Select::make('member_id')->label($label)->searchable()->required()
+            ->searchPrompt('Type a name, distributor ID or phone')
+            ->getSearchResultsUsing(fn (string $search) => app(ExpoService::class)->membersFor($this->branchId())
+                ->where(fn ($q) => $q->where('name', 'like', "%{$search}%")->orWhere('member_code', 'like', "%{$search}%")->orWhere('phone', 'like', "%{$search}%"))
+                ->limit(50)->get()->mapWithKeys(fn (Member $m) => [$m->id => "{$m->name} ({$m->member_code})"])->all())
+            // the id comes from the browser: only a distributor of this branch is named
+            ->getOptionLabelUsing(fn ($value) => ($m = app(ExpoService::class)->membersFor($this->branchId())->whereKey($value)->first())
+                ? "{$m->name} ({$m->member_code})" : null);
+    }
+
+    public function cartForm(Form $form): Form
+    {
+        return $form->statePath('data')->columns(['default' => 1, 'md' => 2, 'xl' => 4])->schema([
+            $this->memberSelect('Distributor')->live()->afterStateUpdated(fn (Set $set, Get $get) => $this->loadSources($set, $get)),
+            Forms\Components\Select::make('type')->options(Item::TYPES)->required()->live()->native(false)
+                ->afterStateUpdated(fn (Set $set, Get $get) => $this->loadSources($set, $get)),
+            Forms\Components\Select::make('source')->label(fn (Get $get) => Item::TYPES[$get('type')] ?? 'Bill / QR / Wallet')
+                ->options(fn () => $this->sources)->required()->live()->native(false)->searchable()
+                ->disabled(fn (Get $get) => blank($get('member_id')) || blank($get('type')))
+                ->placeholder(fn (Get $get) => match (true) {
+                    blank($get('member_id')) => 'Pick the distributor first',
+                    blank($get('type')) => 'Pick the type first',
+                    $this->sources === [] => 'Nothing available',
+                    default => 'Select',
+                })
+                ->afterStateUpdated(fn (Set $set, Get $get) => $this->pickSource($set, $get)),
+            Forms\Components\TextInput::make('quantity')->numeric()->minValue(0)->required()->live(onBlur: true)
+                ->label(fn (Get $get) => $get('type') === Item::CASH_WALLET ? 'Amount (₹)' : 'Weight (g)')
+                ->visible(fn (Get $get) => in_array($get('type'), Item::WALLETS, true) && filled($get('source')))
+                ->afterStateUpdated(fn (Get $get) => $this->look($get)),
+        ]);
+    }
+
+    public function personForm(Form $form): Form
+    {
+        return $form->statePath('person')->schema([$this->memberSelect('Distributor ID')]);
+    }
+
+    protected function loadSources(Set $set, Get $get): void
+    {
+        $memberId = (int) $get('member_id');
+        $service = app(ExpoService::class);
+        $this->sources = $memberId && $get('type') && $service->membersFor($this->branchId())->whereKey($memberId)->exists()
+            ? $service->sources($this->branchId(), $memberId, $get('type')) : [];
+        $set('source', count($this->sources) === 1 ? (string) array_key_first($this->sources) : null);
+        $this->pickSource($set, $get);
+    }
+
+    /** A wallet is offered in full; the dealer lowers the amount. */
+    protected function pickSource(Set $set, Get $get): void
+    {
+        $set('quantity', in_array($get('type'), Item::WALLETS, true) && isset($this->sources[$get('source') ?? ''])
+            ? (app(ExpoService::class)->balance((int) $get('member_id'), $get('type'), $get('source')) ?: null) : null);
+        $this->look($get);
+    }
+
+    protected function look(Get $get): void
+    {
+        $this->preview = $this->problem = null;
+        // only what the drop-down offered is looked up
+        if (blank($get('source')) || ! isset($this->sources[$get('source')])) {
+            return;
+        }
+        try {
+            $this->preview = app(ExpoService::class)->line($this->branchId(), (int) $get('member_id'), (string) $get('type'), (string) $get('source'),
+                filled($get('quantity')) ? (float) $get('quantity') : null);
+        } catch (HttpException $e) {
+            $this->problem = $e->getMessage();
+        }
+    }
+
+    public function add(): void
+    {
+        $data = $this->cartForm->getState();
+        if (! $this->attempt(fn () => app(ExpoService::class)->addItem($this->expo(), $data))) {
+            return;
+        }
+        Notification::make()->success()->title('Added to the cart')->send();
+        // the same distributor may have more to add: only what was just added is cleared
+        $this->sources = [];
+        $this->preview = $this->problem = null;
+        $this->cartForm->fill(['member_id' => $data['member_id']]);
+    }
+
+    public function addPerson(): void
+    {
+        $data = $this->personForm->getState();
+        if ($this->attempt(fn () => app(ExpoService::class)->addPerson($this->expo(), (int) $data['member_id']))) {
+            $this->personForm->fill();
+        }
+    }
+
+    protected function attempt(\Closure $do): bool
+    {
+        try {
+            $do();
+
+            return true;
+        } catch (HttpException $e) {
+            Notification::make()->danger()->title($e->getMessage())->persistent()->send();
+
+            return false;
+        }
+    }
+
+    public function removeItemAction(): Action
+    {
+        return Action::make('removeItem')->label('Remove')->icon('heroicon-m-trash')->color('danger')->link()->size('sm')->requiresConfirmation()
+            ->action(fn (array $arguments) => $this->attempt(fn () => app(ExpoService::class)->removeItem($this->expo(), (int) ($arguments['id'] ?? 0))));
+    }
+
+    public function removePersonAction(): Action
+    {
+        return Action::make('removePerson')->label('Remove')->icon('heroicon-m-trash')->color('danger')->link()->size('sm')->requiresConfirmation()
+            ->action(fn (array $arguments) => $this->attempt(fn () => app(ExpoService::class)->removePerson($this->expo(), (int) ($arguments['id'] ?? 0))));
+    }
+
+    public function submitAction(): Action
+    {
+        return Action::make('submit')->label('Submit')->icon('heroicon-o-paper-airplane')->size('lg')->requiresConfirmation()
+            ->modalHeading('Submit to Head Office')
+            ->modalDescription(fn () => 'The bills, QRs and wallet amounts in the cart are frozen. ₹' . Money::group($this->feesDue($this->entry(), $this->expo()))
+                . ' participant fees are taken from the branch cash stock.')
+            ->action(function () {
+                if ($this->attempt(fn () => app(ExpoService::class)->submit($this->expo()))) {
+                    Notification::make()->success()->title('Submitted — waiting for Head Office approval')->send();
+                }
+            });
+    }
+
+    public function correctAction(): Action
+    {
+        return Action::make('correct')->label('Correct')->icon('heroicon-o-pencil-square')->color('gray')->requiresConfirmation()
+            ->visible(fn () => ExpoService::correctable($this->expo(), $this->entry()))
+            ->modalDescription('The application must be submitted again after the correction.')
+            ->action(fn () => $this->attempt(fn () => app(ExpoService::class)->correct($this->expo())));
+    }
+
+    /** Fees the next submission takes: those not paid yet, at the expo's fee of now. */
+    protected function feesDue(?ExpoEntry $entry, Expo $expo): float
+    {
+        return round(($entry?->people->whereNull('charged_at')->count() ?? 0) * (float) $expo->participant_fee, 2);
+    }
+
+    public function render()
+    {
+        $expo = $this->expo();
+        $entry = $this->entry();
+        $items = $entry?->items ?? collect();
+
+        return view('livewire.expo-cart', [
+            'expo' => $expo, 'entry' => $entry, 'items' => $items, 'people' => $entry?->people ?? collect(),
+            'totals' => ExpoService::totals($items),
+            'editable' => ExpoService::editable($expo, $entry), 'correctable' => ExpoService::correctable($expo, $entry),
+            'feesDue' => $this->feesDue($entry, $expo),
+            'cashStock' => (float) (RdCollectionService::branchCashStock($this->branchId(), false)?->quantity ?? 0),
+        ]);
+    }
+}

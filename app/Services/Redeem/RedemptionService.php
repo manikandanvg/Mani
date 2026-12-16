@@ -73,6 +73,8 @@ class RedemptionService
         if (! $forSalesReturn && ($waiting = $this->awaitingSalesReturn($qr)) !== null) {
             abort(422, 'This QR is on sales return ' . $waiting . ', awaiting Head Office approval — it cannot be redeemed until Head Office approves or rejects that return.');
         }
+        // Expo Mela (board 2026-12-16): on a submitted application the QR is kept for jewellery
+        abort_if(($held = \App\Models\ExpoEntryItem::holdOnQr($qr)) !== null, 422, (string) $held);
 
         $bond = $qr->bond()->with('plan')->first();
         $plan = $bond?->plan;
@@ -491,6 +493,54 @@ class RedemptionService
                 data: ['invoice_no' => (string) $invoice->invoice_no],
             );
         }
+
+        return $invoice;
+    }
+
+    /** HSN of jewellery articles (the catalogue coins carry their own). */
+    public const JEWELLERY_HSN = '7113';
+
+    /**
+     * The tax invoice of an expo checkout (user 2026-12-16): billed by HEAD OFFICE straight to the
+     * distributor. The jewellery comes from the partner store, so no stock moves, no margin is paid
+     * and no restock order follows. The lines carry their own making, wastage and GST (ExpoCheckoutService::price).
+     */
+    public function invoiceExpoSale(\App\Models\ExpoSale $sale): RedemptionInvoice
+    {
+        $hq = \App\Services\SalesReturnService::HQ_BRANCH_ID;
+        $member = $sale->member;
+        $rate = $this->liveRate();
+        $lines = $sale->lines->map(fn ($l) => ['description' => mb_strtoupper((string) $l->description), 'hsn_code' => self::JEWELLERY_HSN, 'material' => $l->metal,
+            'unit_weight' => $l->net_weight, 'quantity' => 1, 'rate' => $l->value, 'making' => $l->making, 'wastage' => $l->wastage,
+            'gst_pct' => \App\Services\ExpoCheckoutService::GST_PCT, 'amount' => $l->value, 'line_total' => $l->amount]);
+        $gst = round((float) $sale->lines->sum('gst'), 2);
+        $taxable = round((float) $sale->total - $gst, 2);
+        $cgst = round($gst / self::GST_SPLIT, 2);
+
+        $invoice = RedemptionInvoice::create([
+            'invoice_no' => $this->nextInvoiceNo($hq),
+            'invoice_date' => Carbon::now()->toDateString(),
+            'expo_sale_id' => $sale->id,
+            'member_id' => $sale->member_id,
+            'branch_id' => $hq,
+            'reference_no' => $member?->member_code,
+            'referrer_name' => $member?->upline?->name,
+            'buyer_gst' => $this->resolveBuyerGst($member, null),
+            'payment_mode' => 'paid',
+            'payment_reference' => $sale->sale_no,
+            'gold_rate' => (float) ($rate->gold ?? 0),
+            'silver_rate' => (float) ($rate->silver ?? 0),
+            'taxable_total' => $taxable,
+            'cgst' => $cgst,
+            'sgst' => round($gst - $cgst, 2),
+            'tax_regime' => 'gst',
+            'tax_total' => $gst,
+            'grand_total' => $sale->total,
+            'currency_code' => 'INR',
+            'fx_rate' => 1,
+            'created_by' => $sale->created_by,
+        ]);
+        $invoice->lines()->createMany($lines->all());
 
         return $invoice;
     }

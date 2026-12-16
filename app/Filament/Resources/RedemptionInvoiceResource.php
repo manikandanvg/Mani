@@ -184,6 +184,7 @@ class RedemptionInvoiceResource extends BaseResource
     protected static function canRestock(RedemptionInvoice $record): bool
     {
         return ! $record->trashed()   // cancelled, or a QR taken back on Sales Returns: gave out nothing
+            && $record->expo_sale_id === null
             && $record->restockOrder === null
             && ! static::restockedInLegacy($record)
             && ! static::isCustomized($record);
@@ -277,7 +278,7 @@ class RedemptionInvoiceResource extends BaseResource
                 ->whereHas('restockOrder', fn (Builder $o) => $o->whereIn('status', $done))
                 ->orWhere(fn (Builder $l) => $l->whereDoesntHave('restockOrder')->where($legacyDone)->whereNot($customized))),
             // legacy_restock is NULL on a new-system invoice — "NOT IN (…)" alone would drop those rows
-            'not_raised' => $query->whereDoesntHave('restockOrder')
+            'not_raised' => $query->whereDoesntHave('restockOrder')->whereNull('expo_sale_id')
                 ->where(fn (Builder $q) => $q->whereNull('legacy_restock')->orWhereNotIn('legacy_restock', ['ordered', 'approved']))
                 ->whereNot($customized),
             default => $query,
@@ -287,6 +288,9 @@ class RedemptionInvoiceResource extends BaseResource
     /** Badge text for the restock column. */
     protected static function restockState(RedemptionInvoice $record): string
     {
+        if ($record->expo_sale_id !== null) {
+            return 'Expo — no restock';
+        }
         if ($record->restockOrder === null && static::isCustomized($record)) {
             return 'Customized — no restock';
         }

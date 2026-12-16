@@ -1,0 +1,573 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\Branch;
+use App\Models\CatalogProduct;
+use App\Models\DigiGoldTxn;
+use App\Models\Expo;
+use App\Models\ExpoEntry;
+use App\Models\ExpoEntryItem as Item;
+use App\Models\ExpoParticipant;
+use App\Models\Member;
+use App\Models\MemberWallet;
+use App\Models\RedeemableQr;
+use App\Models\Stock;
+use App\Models\User;
+use App\Services\Push\Notifier;
+use App\Services\Redeem\RedemptionService;
+use App\Services\Wallet\DigiMarketService;
+use App\Support\Money;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpKernel\Exception\HttpException;
+
+/**
+ * Expo Mela (board 2026-12-16, second ruling). One application per branch and expo:
+ *
+ *   draft       the dealer fills the cart (any number of its distributors) and names the people it
+ *               brings. Nothing is frozen, nothing is charged.
+ *   submitted   everything in the cart is FROZEN — QRs and bills are blocked, wallet money leaves
+ *               the wallet — and the participant fees leave the branch cash stock.
+ *   correcting  the dealer took it back before the approval. What was frozen stays frozen until it
+ *               is removed from the cart; a person removed gets their fee back to the cash stock.
+ *   approved    final.
+ *   rejected    everything is released and the fees go back; the dealer may correct and submit again.
+ *
+ * Values follow Sales Returns: a bill is worth its items at the live rate + the PCR amount, a QR
+ * the metal value of its auto cart (making, wastage and GST taken off).
+ */
+class ExpoService
+{
+    /** stock_movements.ref_type; ref_id = the application. */
+    public const MOVEMENT_REF = 'expo';
+
+    /** People a branch may bring (board 2026-12-16: "up to 3–5"). */
+    public const MAX_PEOPLE = 5;
+
+    // ───────────────────────────── what can be put in the cart ─────────────────────────────
+
+    /** A branch's distributors: registered at it, billed by it, holding a pending QR issued at it — and the dealer. */
+    public function membersFor(?int $branchId): Builder
+    {
+        $query = Member::query();
+        if (! $branchId || Branch::whereKey($branchId)->value('level') === 'hq') {
+            return $query;
+        }
+
+        return $query->where(fn ($w) => $w->where('branch_id', $branchId)
+            ->orWhereIn('id', DB::table('sales_invoices')->select('customer_member_id')->where('branch_id', $branchId)->whereNotNull('customer_member_id'))
+            ->orWhereIn('id', DB::table('redeemable_qrs')->select('member_id')->where('branch_id', $branchId)->where('status', 'pending')->whereNotNull('member_id'))
+            ->orWhereIn('member_code', User::where('branch_id', $branchId)->whereNotNull('member_code')->pluck('member_code')));
+    }
+
+    /**
+     * What the distributor has of one type, for the drop-down after "Type".
+     *
+     * @return array<int|string, string>  bill number / QR id / metal / "cash" => label
+     */
+    public function sources(int $branchId, ?int $memberId, ?string $type): array
+    {
+        if (! $memberId) {
+            return [];
+        }
+
+        return match ($type) {
+            Item::BILL => $this->bills($branchId, $memberId),
+            Item::BILL_QR, Item::SETTLEMENT_QR => $this->qrs($branchId, $memberId, $type),
+            Item::DIGI_WALLET => collect(DigiMarketService::METALS)->filter(fn ($m) => $this->balance($memberId, $type, $m) > 0)
+                ->mapWithKeys(fn ($m) => [$m => 'Digi ' . ucfirst($m) . ' — ' . self::grams($this->balance($memberId, $type, $m)) . ' g'])->all(),
+            Item::CASH_WALLET => ($held = $this->balance($memberId, $type)) > 0 ? ['cash' => 'Cash Wallet — ₹' . Money::group($held)] : [],
+            default => [],
+        };
+    }
+
+    /** Wallet balance: grams of a Digi metal, rupees of the cash wallet. */
+    public function balance(?int $memberId, string $type, ?string $metal = null): float
+    {
+        $column = $type === Item::CASH_WALLET ? 'cash_balance' : ($metal === 'silver' ? 'digi_silver_grams' : 'digi_gold_grams');
+
+        return $memberId ? max(0.0, (float) (MemberWallet::where('member_id', $memberId)->value($column) ?? 0)) : 0.0;
+    }
+
+    /** Bills whose coins are in the distributor's hands; one whose QR is still pending is offered as a Bill QR. */
+    protected function bills(int $branchId, int $memberId): array
+    {
+        $redeem = app(RedemptionService::class);
+        $pending = Item::billingQr(RedeemableQr::with('bond')->where('member_id', $memberId)->where('status', 'pending'))->get()
+            ->filter(fn (RedeemableQr $qr) => $redeem->redeemedBefore($qr) === null)
+            ->flatMap(fn (RedeemableQr $qr) => [$qr->invoice_no, $qr->bond?->invoice_no])->filter()->map(fn ($n) => (string) $n)->all();
+
+        return collect(app(SalesReturnService::class)->billOptions($memberId, $branchId))
+            ->reject(fn ($label, $no) => in_array((string) $no, $pending, true) || Item::holdOnBill((string) $no) !== null)->all();
+    }
+
+    /** Pending QRs this branch may take, as on Sales Returns, plus those of its own gold / silver purchase bills. */
+    protected function qrs(int $branchId, int $memberId, string $type): array
+    {
+        $out = [];
+        foreach (app(SalesReturnService::class)->pendingQrOptions($memberId, $branchId) as $key => $label) {
+            $out[(int) SalesReturnService::qrIdFromBill($key)] = $label;
+        }
+        $redeem = app(RedemptionService::class);
+        $purchases = RedeemableQr::where('member_id', $memberId)->where('status', 'pending')
+            ->whereHas('bond', fn ($q) => $q->where('branch_id', $branchId)->whereHas('plan', fn ($p) => $p->whereIn('type', ['gold', 'silver'])))
+            ->whereNotIn('id', array_keys($out))->with('bond')->latest('id')->limit(200)->get();
+        foreach ($purchases as $qr) {
+            try {
+                $redeem->lookup($qr->qr_code, $branchId);
+            } catch (HttpException) {
+                continue;
+            }
+            $out[$qr->id] = 'QR ' . $qr->qr_code . ' — Bill QR — bill ' . $qr->bond->invoice_no . ' — ₹' . Money::group((float) $qr->cash_worth);
+        }
+        $settlement = RedeemableQr::whereIn('id', array_keys($out))->where('kind', 'settlement')->pluck('id')->all();
+
+        return array_filter($out, fn ($id) => in_array($id, $settlement) === ($type === Item::SETTLEMENT_QR), ARRAY_FILTER_USE_KEY);
+    }
+
+    /**
+     * One cart row, priced from the records — never from what the form sent.
+     *
+     * @param  string  $source  bill number / QR id / metal / "cash"
+     * @param  float|null  $quantity  wallets only: grams (Digi) or rupees (cash)
+     * @return array  ExpoEntryItem attributes
+     */
+    public function line(int $branchId, int $memberId, string $type, string $source, ?float $quantity = null): array
+    {
+        abort_unless(isset(Item::TYPES[$type]), 422, 'Pick the type.');
+        abort_if($source === '', 422, 'Pick the ' . Item::TYPES[$type] . '.');
+        $row = ['member_id' => $memberId, 'type' => $type, 'redeemable_qr_id' => null, 'invoice_no' => null, 'reference' => null, 'metal' => null,
+            'lines' => [], 'pieces' => 0.0, 'gold_grams' => 0.0, 'silver_grams' => 0.0, 'amount' => 0.0];
+
+        if ($type === Item::BILL) {
+            return $this->billLine($source, $memberId, $branchId) + $row;
+        }
+        if (! in_array($type, Item::WALLETS, true)) {
+            return $this->qrLine((int) $source, $memberId, $branchId, $type) + $row;
+        }
+
+        $cash = $type === Item::CASH_WALLET;
+        abort_unless($cash ? $source === 'cash' : in_array($source, DigiMarketService::METALS, true), 422, 'Pick the wallet.');
+        $quantity = round((float) $quantity, $cash ? 2 : 4);
+        $held = $this->balance($memberId, $type, $source);
+        $name = $cash ? 'Cash Wallet' : 'Digi ' . ucfirst($source);
+        abort_if($quantity <= 0, 422, $cash ? 'Enter the amount to take from the cash wallet.' : 'Enter the weight to take from ' . $name . '.');
+        abort_if($quantity > $held + 0.00001, 422, $name . ' holds only ' . ($cash ? '₹' . Money::group($held) : self::grams($held) . ' g') . '.');
+        if ($cash) {
+            return ['lines' => [['name' => $name]], 'amount' => $quantity] + $row;
+        }
+        try {
+            $amount = round($quantity * app(DigiMarketService::class)->rate($source), 2);   // as a withdrawal pays
+        } catch (\RuntimeException $e) {
+            abort(422, $e->getMessage());
+        }
+
+        return ['metal' => $source, 'lines' => [['name' => $name, 'grams' => $quantity]], $source . '_grams' => $quantity, 'amount' => $amount] + $row;
+    }
+
+    /** A bill goes in whole: every piece of every gold / silver item not returned yet. */
+    protected function billLine(string $billNo, int $memberId, int $branchId): array
+    {
+        $returns = app(SalesReturnService::class);
+        $check = $returns->checkBill($billNo, $memberId, $branchId);
+        abort_unless($check['ok'], 422, $check['message']);
+        $rows = array_map(fn ($r) => ['quantity' => $r['left']] + $r, $returns->billRows($billNo, $memberId, $branchId));
+        $quote = $returns->quoteBill($rows);
+        abort_if($quote['lines'] === [], 422, 'Every item of bill ' . $billNo . ' was already returned.');
+        $products = CatalogProduct::withTrashed()->whereIn('id', array_column($quote['lines'], 'catalog_product_id'))->get()->keyBy('id');
+
+        return $this->metal(array_map(fn ($l) => ['name' => RedemptionService::lineLabel($products[$l['catalog_product_id']]),
+            'pieces' => (float) $l['quantity'], 'grams' => (float) $l['grams'], 'material' => $l['material'],
+            'product_id' => (int) $l['catalog_product_id']], $quote['lines']))   // product_id: real coins, handed over at the checkout
+            + ['invoice_no' => $billNo, 'reference' => $billNo, 'amount' => $quote['total']];
+    }
+
+    /** A QR: the coins of its auto cart; a gold / silver purchase bill's QR: the items of that bill. */
+    protected function qrLine(int $qrId, int $memberId, int $branchId, string $type): array
+    {
+        $qr = RedeemableQr::with('bond.plan')->find($qrId);
+        abort_unless($qr && (int) $qr->member_id === $memberId && ($qr->kind === 'settlement') === ($type === Item::SETTLEMENT_QR), 422,
+            'This QR does not belong to the distributor picked.');
+        // pending, not redeemed, not on a sales return, not frozen, allowed at this branch
+        $redeem = app(RedemptionService::class);
+        abort_if(($waiting = $redeem->awaitingSalesReturn($qr)) !== null, 422, 'QR ' . $qr->qr_code . ' is on sales return ' . $waiting . ', awaiting Head Office approval.');
+        $mode = $redeem->lookup($qr->qr_code, $branchId, true)['mode'];
+        $fields = ['redeemable_qr_id' => $qr->id, 'reference' => $qr->qr_code, 'invoice_no' => $qr->bond?->invoice_no ?: $qr->invoice_no];
+        if ($mode === 'A') {
+            return $fields + $this->billLine((string) $fields['invoice_no'], $memberId, $branchId);
+        }
+        $returns = app(SalesReturnService::class);
+        $quote = $returns->quoteQr($qr->id, $branchId, $returns->autoCart($qr->id, $branchId));
+        abort_unless($quote['ok'], 422, 'QR ' . $qr->qr_code . ': ' . $quote['message']);
+
+        return $fields + $this->metal(array_map(fn ($l) => ['name' => $l['description'], 'pieces' => (float) $l['quantity'],
+            'grams' => round((float) $l['quantity'] * (float) $l['unit_weight'], 4), 'material' => $l['material']], $quote['lines'])) + ['amount' => $quote['credit']];
+    }
+
+    /** @param  array<int, array{name: string, pieces: float, grams: float, material: string}>  $lines */
+    protected function metal(array $lines): array
+    {
+        $sum = fn (string $m) => round(array_sum(array_map(fn ($l) => $l['material'] === $m ? $l['grams'] : 0.0, $lines)), 4);
+
+        return ['lines' => $lines, 'pieces' => array_sum(array_column($lines, 'pieces')), 'gold_grams' => $sum('gold'), 'silver_grams' => $sum('silver')];
+    }
+
+    public static function grams(float $g): string
+    {
+        return rtrim(rtrim(number_format($g, 4), '0'), '.') ?: '0';
+    }
+
+    /** "3.5 g Gold · 10 g Silver", or — for cash. */
+    public static function weight(float $gold, float $silver): string
+    {
+        return implode(' · ', array_filter([$gold > 0 ? self::grams($gold) . ' g Gold' : null, $silver > 0 ? self::grams($silver) . ' g Silver' : null])) ?: '—';
+    }
+
+    /** @return array{distributors: int, pieces: float, gold: float, silver: float, amount: float} */
+    public static function totals(iterable $items): array
+    {
+        $items = collect($items);
+
+        return ['distributors' => $items->pluck('member_id')->unique()->count(), 'pieces' => (float) $items->sum(fn ($i) => (float) $i['pieces']),
+            'gold' => round((float) $items->sum(fn ($i) => (float) $i['gold_grams']), 4), 'silver' => round((float) $items->sum(fn ($i) => (float) $i['silver_grams']), 4),
+            'amount' => round((float) $items->sum(fn ($i) => (float) $i['amount']), 2)];
+    }
+
+    // ───────────────────────────── the dealer's side ─────────────────────────────
+
+    /** May this branch fill in its application now? One already submitted may be corrected until the expo ends. */
+    public static function editable(Expo $expo, ?ExpoEntry $entry): bool
+    {
+        return ($entry === null || in_array($entry->status, ExpoEntry::EDITABLE, true))
+            && ($expo->isOpen() || ($entry?->submitted_at !== null && self::running($expo)));
+    }
+
+    public static function correctable(Expo $expo, ?ExpoEntry $entry): bool
+    {
+        return $entry?->status === ExpoEntry::SUBMITTED && self::running($expo);
+    }
+
+    protected static function running(Expo $expo): bool
+    {
+        return $expo->status !== 'cancelled' && now()->lte($expo->ends_at);
+    }
+
+    /** @param  array  $data  member_id, type, source, quantity? */
+    public function addItem(Expo $expo, array $data, ?User $by = null): Item
+    {
+        return $this->edit($expo, $by, function (ExpoEntry $entry) use ($data) {
+            $memberId = (int) ($data['member_id'] ?? 0);
+            abort_unless($memberId && $this->membersFor((int) $entry->branch_id)->whereKey($memberId)->exists(), 422, 'Pick a distributor of this branch.');
+            $row = $this->line((int) $entry->branch_id, $memberId, (string) ($data['type'] ?? ''), (string) ($data['source'] ?? ''),
+                isset($data['quantity']) ? (float) $data['quantity'] : null);
+            $twice = $entry->items->first(fn (Item $i) => match (true) {
+                $row['redeemable_qr_id'] !== null => (int) $i->redeemable_qr_id === (int) $row['redeemable_qr_id'],
+                $row['type'] === Item::BILL => $i->type === Item::BILL && in_array($i->invoice_no, SalesReturnService::sameCoins($row['invoice_no']), true),
+                default => $i->type === $row['type'] && (int) $i->member_id === $memberId && $i->metal === $row['metal'],
+            });
+            abort_if($twice !== null, 422, ($row['reference'] ?? $row['lines'][0]['name']) . ' is already in the cart — remove it first to change it.');
+
+            return $entry->items()->create($row);
+        });
+    }
+
+    public function removeItem(Expo $expo, int $itemId, ?User $by = null): void
+    {
+        $this->edit($expo, $by, function (ExpoEntry $entry) use ($itemId) {
+            $item = $entry->items()->lockForUpdate()->find($itemId);
+            abort_unless($item, 422, 'This row is no longer in the cart.');
+            $this->release($item, $entry);
+            $item->delete();
+        });
+    }
+
+    /** A person the branch brings — only a distributor can be added. */
+    public function addPerson(Expo $expo, int $memberId, ?User $by = null): ExpoParticipant
+    {
+        return $this->edit($expo, $by, function (ExpoEntry $entry) use ($memberId, $expo) {
+            abort_unless($memberId && $this->membersFor((int) $entry->branch_id)->whereKey($memberId)->exists(), 422, 'Enter the distributor ID of the participant.');
+            abort_if($entry->people->contains('member_id', $memberId), 422, 'This participant is already on the list.');
+            abort_if($entry->people->count() >= self::MAX_PEOPLE, 422, 'A branch can bring up to ' . self::MAX_PEOPLE . ' participants.');
+            $this->assertNotElsewhere($entry, [$memberId]);
+
+            return $entry->people()->create(['member_id' => $memberId, 'fee' => $expo->participant_fee]);
+        });
+    }
+
+    public function removePerson(Expo $expo, int $personId, ?User $by = null): void
+    {
+        $this->edit($expo, $by, function (ExpoEntry $entry, User $by) use ($personId) {
+            $person = $entry->people()->lockForUpdate()->find($personId);
+            abort_unless($person, 422, 'This participant is no longer on the list.');
+            if ($person->charged_at !== null) {
+                $this->moveFees($entry, -(float) $person->fee, $by);
+            }
+            $person->delete();
+        });
+    }
+
+    /** Freeze the cart, take the participant fees from the branch cash stock and send it to Head Office. */
+    public function submit(Expo $expo, ?User $by = null): ExpoEntry
+    {
+        $entry = $this->edit($expo, $by, function (ExpoEntry $entry, User $by) use ($expo) {
+            abort_if($entry->items->isEmpty(), 422, 'Add at least one bill, QR or wallet amount to the cart.');
+            abort_if($entry->people->isEmpty(), 422, 'Add the participants you are bringing.');
+            // one submission at a time for a distributor: the same QR may lie in another branch's cart
+            Member::whereIn('id', $entry->items->pluck('member_id')->merge($entry->people->pluck('member_id'))->unique()->values())
+                ->orderBy('id')->lockForUpdate()->pluck('id');
+            $this->assertNotElsewhere($entry, $entry->people->pluck('member_id')->all());
+
+            foreach ($entry->items->whereNull('held_at') as $item) {
+                // checked and priced again: a draft may be days old
+                $item->fill($this->line((int) $entry->branch_id, (int) $item->member_id, $item->type, match ($item->type) {
+                    Item::BILL => (string) $item->invoice_no,
+                    Item::DIGI_WALLET => (string) $item->metal,
+                    Item::CASH_WALLET => 'cash',
+                    default => (string) $item->redeemable_qr_id,
+                }, $item->type === Item::CASH_WALLET ? (float) $item->amount : (float) $item->gold_grams + (float) $item->silver_grams));
+                $this->moveWallet($item, $entry, -1);
+                $item->held_at = now();
+                $item->save();
+            }
+
+            $new = $entry->people->whereNull('charged_at');
+            $new->each(fn (ExpoParticipant $p) => $p->update(['fee' => $expo->participant_fee, 'charged_at' => now()]));
+            $this->moveFees($entry, round($new->count() * (float) $expo->participant_fee, 2), $by);
+
+            $entry->update(['status' => ExpoEntry::SUBMITTED, 'submitted_at' => now(), 'submitted_by' => $by->id, 'revision' => $entry->revision + 1,
+                'decided_at' => null, 'decided_by' => null, 'reject_reason' => null]);
+
+            return $entry->fresh(['items.member', 'branch']);
+        });
+
+        foreach ($entry->items->groupBy('member_id') as $items) {
+            Notifier::to($items->first()->member, 'wallet', 'Set aside for ' . $expo->name,
+                ($entry->branch?->name ?? 'Your branch') . ' has set aside for jewellery at the expo: '
+                    . $items->map(fn (Item $i) => Item::TYPES[$i->type] . ($i->reference ? ' ' . $i->reference : '') . ' ₹' . Money::group((float) $i->amount))->implode(', ')
+                    . '. It cannot be redeemed or withdrawn meanwhile. Tell Head Office if you did not agree to this.', route: '/inbox');
+        }
+        Notifier::admins('Expo application — ' . ($entry->branch?->name ?? ''), $expo->expo_no . ' ' . $expo->name . ': waiting for approval.',
+            url: '/admin/expos/' . $expo->id, category: 'order');
+
+        return $entry;
+    }
+
+    /** Before the approval the dealer may take it back; what is frozen stays frozen. */
+    public function correct(Expo $expo, ?User $by = null): ExpoEntry
+    {
+        $by = $this->dealer($by);
+
+        return DB::transaction(function () use ($expo, $by) {
+            $expo = Expo::whereKey($expo->id)->lockForUpdate()->firstOrFail();
+            $entry = ExpoEntry::where('expo_id', $expo->id)->where('branch_id', $by->branch_id)->lockForUpdate()->first();
+            abort_if($entry?->status === ExpoEntry::APPROVED, 422, 'Head Office has approved this application — it can no longer be changed.');
+            abort_unless(self::correctable($expo, $entry), 422, 'This application cannot be corrected.');
+            $entry->update(['status' => ExpoEntry::CORRECTING]);
+
+            return $entry;
+        });
+    }
+
+    // ───────────────────────────── Head Office ─────────────────────────────
+
+    /** $revision = the submission the admin was looking at; a corrected one must be reviewed again. */
+    public function approve(ExpoEntry $entry, ?int $revision = null, ?User $by = null): ExpoEntry
+    {
+        $by = $this->headOffice($by);
+        $entry = DB::transaction(function () use ($entry, $revision, $by) {
+            [$expo, $entry] = $this->lock($entry);
+            abort_if($expo->status === 'cancelled', 422, 'This expo is cancelled.');
+            abort_unless($entry->status === ExpoEntry::SUBMITTED, 422, 'This application is not waiting for approval.');
+            abort_if($revision !== null && $revision !== $entry->revision, 422, 'The dealer has corrected this application — open it again.');
+            $entry->update(['status' => ExpoEntry::APPROVED, 'decided_at' => now(), 'decided_by' => $by->id]);
+            app(ExpoPassService::class)->issue($entry);
+
+            return $entry;
+        });
+        foreach ($entry->people()->with('member')->get() as $person) {
+            if ($entry->expo->ends_at->copy()->endOfDay()->isFuture()) {
+                app(ExpoPassService::class)->share($person);
+            }
+        }
+        $this->tellDealer($entry, 'approved', 'Your application was approved.');
+
+        return $entry;
+    }
+
+    /** Everything is released and the fees go back; the dealer may correct it and submit again. */
+    public function reject(ExpoEntry $entry, string $reason, ?User $by = null): ExpoEntry
+    {
+        $by = $this->headOffice($by);
+        abort_if(blank($reason), 422, 'Enter the reason.');
+        $entry = DB::transaction(function () use ($entry, $reason, $by) {
+            [, $entry] = $this->lock($entry);
+            abort_unless(in_array($entry->status, [ExpoEntry::SUBMITTED, ExpoEntry::CORRECTING], true), 422, 'This application is not waiting for approval.');
+            $this->undo($entry, $by);
+            $entry->update(['status' => ExpoEntry::REJECTED, 'decided_at' => now(), 'decided_by' => $by->id, 'reject_reason' => mb_substr($reason, 0, 255)]);
+
+            return $entry;
+        });
+        $this->tellDealer($entry, 'rejected', 'Reason: ' . $reason);
+
+        return $entry;
+    }
+
+    /** Head Office cancels the expo: every application is released, approved ones too, and the fees go back. */
+    public function cancel(Expo $expo, string $reason, ?User $by = null): int
+    {
+        $by = $this->headOffice($by);
+
+        return DB::transaction(function () use ($expo, $reason, $by) {
+            $expo = Expo::whereKey($expo->id)->lockForUpdate()->firstOrFail();
+            abort_if($expo->status === 'cancelled', 422, 'This expo is already cancelled.');
+            abort_if(\App\Models\ExpoSale::where('expo_id', $expo->id)->whereNull('cancelled_at')->exists(), 422, 'Jewellery was already sold at this expo — it can no longer be cancelled.');
+            $entries = $expo->entries()->lockForUpdate()->get();
+            foreach ($entries as $entry) {
+                $this->undo($entry, $by);
+                $entry->update(['status' => ExpoEntry::CANCELLED]);
+            }
+            $expo->update(['status' => 'cancelled', 'cancel_reason' => mb_substr($reason, 0, 255)]);
+
+            return $entries->whereNotNull('submitted_at')->count();
+        });
+    }
+
+    /**
+     * The expo at a glance for Head Office — applications submitted and not rejected.
+     *
+     * @return array{branches: int, waiting: int, approved: int, people: int, fees: float, distributors: int, pieces: float, gold: float, silver: float, amount: float}
+     */
+    public function summary(Expo $expo): array
+    {
+        $entries = $expo->entries()->whereIn('status', ExpoEntry::COUNTED)->with('items', 'people')->get();
+        $people = $entries->flatMap->people;
+
+        return ['branches' => $entries->count(), 'waiting' => $entries->where('status', ExpoEntry::SUBMITTED)->count(),
+            'approved' => $entries->where('status', ExpoEntry::APPROVED)->count(),
+            'people' => $people->count(), 'fees' => (float) $people->sum('fee')] + self::totals($entries->flatMap->items);
+    }
+
+    // ───────────────────────────── inside ─────────────────────────────
+
+    protected function dealer(?User $by): User
+    {
+        $by ??= auth()->user();
+        abort_unless($by && $by->isDistributor() && $by->branch_id, 403, 'The branch files its own application.');
+
+        return $by;
+    }
+
+    protected function headOffice(?User $by): User
+    {
+        $by ??= auth()->user();
+        abort_if(! $by || $by->isDistributor() || $by->isSupport(), 403, 'Head Office only.');
+
+        return $by;
+    }
+
+    /** @return array{0: Expo, 1: ExpoEntry}  the expo row first, always: one order of locks */
+    protected function lock(ExpoEntry $entry): array
+    {
+        return [Expo::whereKey($entry->expo_id)->lockForUpdate()->firstOrFail(), ExpoEntry::whereKey($entry->id)->lockForUpdate()->firstOrFail()];
+    }
+
+    /** Run a change on the dealer's own application — created on its first use, refused once it is frozen. */
+    protected function edit(Expo $expo, ?User $by, \Closure $do): mixed
+    {
+        $by = $this->dealer($by);
+
+        return DB::transaction(function () use ($expo, $by, $do) {
+            $locked = Expo::whereKey($expo->id)->lockForUpdate()->firstOrFail();
+            $expo->setRawAttributes($locked->getAttributes(), true);   // today's fee and status, not the page's
+            $entry = ExpoEntry::where('expo_id', $expo->id)->where('branch_id', $by->branch_id)->lockForUpdate()->first();
+            abort_if($entry?->status === ExpoEntry::APPROVED, 422, 'Head Office has approved this application — it can no longer be changed.');
+            abort_if($entry?->status === ExpoEntry::SUBMITTED, 422, 'This application is submitted and frozen — press "Correct" first.');
+            abort_unless(self::editable($expo, $entry), 422, 'Bookings for this expo are closed.');
+            $entry ??= ExpoEntry::create(['expo_id' => $expo->id, 'branch_id' => $by->branch_id, 'created_by' => $by->id]);
+
+            return $do($entry->load('items', 'people'), $by);
+        });
+    }
+
+    /** One person comes with one branch. */
+    protected function assertNotElsewhere(ExpoEntry $entry, array $memberIds): void
+    {
+        $there = ExpoParticipant::with('member', 'entry.branch')->whereIn('member_id', $memberIds)
+            ->whereHas('entry', fn ($q) => $q->where('expo_id', $entry->expo_id)->whereKeyNot($entry->id)->whereIn('status', ExpoEntry::COUNTED))->first();
+        abort_if($there !== null, 422, $there?->member?->name . ' is already coming with ' . ($there?->entry?->branch?->name ?? 'another branch') . '.');
+    }
+
+    /** After the expo: something frozen and not spent goes back to the distributor (Head Office). */
+    public function releaseUnused(int $itemId, ?User $by = null): Item
+    {
+        $this->headOffice($by);
+
+        return DB::transaction(function () use ($itemId) {
+            $item = Item::with('entry.expo', 'member')->lockForUpdate()->findOrFail($itemId);
+            abort_unless($item->entry->status === ExpoEntry::APPROVED && $item->held_at !== null && $item->expo_sale_id === null, 422, 'This is not frozen any more.');
+            $this->release($item, $item->entry);
+
+            return $item;
+        });
+    }
+
+    protected function release(Item $item, ExpoEntry $entry): void
+    {
+        if ($item->held_at !== null) {
+            $this->moveWallet($item, $entry, 1);
+            $item->update(['held_at' => null]);
+        }
+    }
+
+    /** Wallet money out (−1) when frozen, the same grams / rupees back (+1) when released. */
+    protected function moveWallet(Item $item, ExpoEntry $entry, int $sign): void
+    {
+        if (! in_array($item->type, Item::WALLETS, true)) {
+            return;
+        }
+        $digi = $item->type === Item::DIGI_WALLET;
+        $column = $digi ? app(DigiMarketService::class)->gramsColumn((string) $item->metal) : 'cash_balance';
+        $quantity = $digi ? (float) $item->{$item->metal . '_grams'} : (float) $item->amount;
+        $wallet = MemberWallet::lockForUpdate()->find($item->member_id) ?? MemberWallet::create(['member_id' => $item->member_id]);
+        abort_if($sign < 0 && (float) $wallet->{$column} + 0.00001 < $quantity, 422, $item->member?->name . ': the wallet no longer holds that much.');
+        $sign < 0 ? $wallet->decrement($column, $quantity) : $wallet->increment($column, $quantity);
+        if ($digi) {
+            DigiGoldTxn::create(['member_id' => $item->member_id, 'metal' => $item->metal, 'type' => $sign < 0 ? 'debit' : 'credit', 'grams' => $quantity,
+                'rate' => round((float) $item->amount / $quantity, 2), 'value' => $item->amount, 'source' => $sign < 0 ? 'expo' : 'expo_return',
+                'reference' => $entry->expo?->expo_no, 'balance_after' => (float) $wallet->fresh()->{$column}]);
+        }
+    }
+
+    /** Release the cart and give the fees back. */
+    protected function undo(ExpoEntry $entry, User $by): void
+    {
+        $entry->items()->unused()->get()->each(fn (Item $i) => $this->release($i, $entry));
+        $charged = $entry->people()->whereNotNull('charged_at')->get();
+        $this->moveFees($entry, -(float) $charged->sum('fee'), $by);
+        $charged->each(fn (ExpoParticipant $p) => $p->update(['charged_at' => null]));
+    }
+
+    /** + takes participant fees from the branch cash stock (refused when it does not hold them), − gives them back. */
+    protected function moveFees(ExpoEntry $entry, float $amount, User $by): void
+    {
+        if (abs($amount) < 0.005) {
+            return;
+        }
+        $branchId = (int) $entry->branch_id;
+        if ($amount > 0) {
+            $stock = RdCollectionService::branchCashStock($branchId, false);
+            $held = $stock ? max(0.0, (float) Stock::whereKey($stock->id)->lockForUpdate()->value('quantity')) : 0.0;
+            abort_if($held + 0.005 < $amount, 422, 'Not enough cash stock at this branch: the participant fees are ₹' . Money::group($amount)
+                . ', available ₹' . Money::group($held) . '. Raise an order request for cash stock first.');
+        }
+        $moved = CashStockService::adjust($branchId, -$amount, self::MOVEMENT_REF, $entry->id,
+            $entry->expo->expo_no . ' ' . $entry->expo->name . ' — participant fees' . ($amount < 0 ? ' returned' : ''), $by->id);
+        abort_unless($moved, 422, 'No cash stock item is set up in the catalogue.');
+    }
+
+    protected function tellDealer(ExpoEntry $entry, string $what, string $body): void
+    {
+        Notifier::to($entry->branch?->distributorUser?->memberAccount, 'order', 'Expo application ' . $what . ' — ' . $entry->expo?->name, $body, route: '/inbox');
+    }
+}

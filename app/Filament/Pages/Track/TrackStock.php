@@ -41,6 +41,8 @@ class TrackStock extends TrackPage
         'branch_order_undo' => 'Order request undone', 'stock_return' => 'Stock return', 'sales_return' => 'Sales return',
         'purchase' => 'Purchase', 'opening' => 'Opening stock', 'area_opening' => 'Area Distributor stock', 'hq_adjustment' => 'Head Office adjustment',
         'force_close' => 'Force close', 'force_delete' => 'Force delete', 'branch_merge' => 'Branch merge',
+        'expo' => 'Expo Mela participation',
+        'expo_sale' => 'Expo checkout',
         'legacy_split' => 'Branch split', 'legacy_split_activity' => 'Branch split',
     ];
 

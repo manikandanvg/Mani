@@ -22,7 +22,7 @@ class SupportTicket extends Model
     protected $casts = [
         'closed_at' => 'datetime',
         'attachments' => 'array',
-        'merged_ticket_nos' => 'array',   // numbers of the tickets folded into this one ("Merge branch tickets")
+        'merged_ticket_nos' => 'array',   // numbers of the tickets folded into this one (2026-12-12 to 2026-12-16; tickets are no longer merged)
     ];
 
     /** False until migration 2026_12_12_000200 has run. */
@@ -49,22 +49,13 @@ class SupportTicket extends Model
     /** A request to cancel an invoice / contract — listed on its own on the admin To-do. */
     public const CATEGORY_CANCEL = 'cancel';
 
-    /**
-     * Board 2026-12-15: Head Office acts on each of these requests by itself, so they are NEVER
-     * merged with the branch's other tickets — own line, own popup, own close.
-     */
-    public const UNMERGED = [self::CATEGORY_CANCEL, 'settlement'];
+    /** The requests counted on their own lines of the admin To-do. */
+    public const REQUESTS = [self::CATEGORY_CANCEL, 'settlement'];
 
-    /** A settlement / cancel request — always a ticket of its own. */
-    public function standsAlone(): bool
+    /** Every other ticket. */
+    public function scopeNotRequests($query)
     {
-        return in_array($this->category, self::UNMERGED, true);
-    }
-
-    /** The tickets that may be read / closed / folded together with the others of their branch. */
-    public function scopeMergeable($query)
-    {
-        return $query->where(fn ($q) => $q->whereNull('category')->orWhereNotIn('category', self::UNMERGED));
+        return $query->where(fn ($q) => $q->whereNull('category')->orWhereNotIn('category', self::REQUESTS));
     }
 
     public const PRIORITIES = [
@@ -144,12 +135,6 @@ class SupportTicket extends Model
     public function replies(): HasMany
     {
         return $this->hasMany(SupportTicketReply::class, 'ticket_id');
-    }
-
-    /** The branch's tickets that share one line on the list (settlement / cancel requests never do). */
-    public function branchTickets(): HasMany
-    {
-        return $this->hasMany(self::class, 'branch_id', 'branch_id')->mergeable();
     }
 
     /** The newest reply —the list shows who spoke last, so the desk sees what waits for it. */

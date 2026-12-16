@@ -951,6 +951,11 @@ class SalesReturnService
             return ['ok' => false, 'message' => 'Bill ' . $billNo . ' is not a bill of this branch — the return is taken by the branch that billed it.'];
         }
 
+        // Expo Mela (board 2026-12-16): a bill on a submitted application is kept for jewellery
+        if (($held = \App\Models\ExpoEntryItem::holdOnBill($billNo)) !== null) {
+            return ['ok' => false, 'message' => $held];
+        }
+
         return ['ok' => true, 'message' => $bill['kind'] . ' ' . $billNo . ' — ' . Carbon::parse($bill['date'])->format('d M Y')
             . ' — ₹' . \App\Support\Money::group($bill['amount']),
             'bill' => ['no' => $billNo, 'kind' => $bill['kind'], 'date' => $bill['date'], 'amount' => $bill['amount']]];
@@ -1060,6 +1065,23 @@ class SalesReturnService
         }
 
         return $out;
+    }
+
+    /**
+     * Every number the coins of a bill go by: a sales bill and the redemption invoice(s) of its
+     * contract name the same coins. Two redemption invoices of one contract (Gold Saving) do not.
+     *
+     * @return array<int, string>
+     */
+    public static function sameCoins(string $billNo): array
+    {
+        $billNo = trim($billNo);
+        $sale = DB::table('redemption_invoices')->join('bonds', 'bonds.id', '=', 'redemption_invoices.bond_id')
+            ->where('redemption_invoices.invoice_no', $billNo)->pluck('bonds.invoice_no');
+        $redeemed = DB::table('redemption_invoices')->join('bonds', 'bonds.id', '=', 'redemption_invoices.bond_id')
+            ->where('bonds.invoice_no', $billNo)->whereNull('redemption_invoices.deleted_at')->pluck('redemption_invoices.invoice_no');
+
+        return collect([$billNo])->merge($sale)->merge($redeemed)->filter()->map(fn ($n) => (string) $n)->unique()->values()->all();
     }
 
     /**

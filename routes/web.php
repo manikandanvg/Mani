@@ -66,6 +66,21 @@ Route::get('/branches/{branch}/payment-qr.png', function (\App\Models\Branch $br
 Route::get('/admin/contracts/{bond}/pdf', fn (Bond $bond) => app(ContractService::class)->stream($bond))
     ->middleware(['web', 'auth'])->name('contract.pdf');
 
+// Admin: the Premium Pass of an expo participant / the receipt of an expo checkout (Head Office only).
+Route::get('/admin/expo-passes/{participant}/pdf', function (\App\Models\ExpoParticipant $participant) {
+    abort_unless(\App\Filament\Resources\ExpoResource::isHq(), 403);
+
+    return app(\App\Services\ExpoPassService::class)->stream($participant);
+})->middleware(['web', 'auth'])->name('expo.pass');
+// The same pass from a shared link (signed, until the expo ends): opens in any browser, no login.
+Route::get('/expo-pass/{participant}', fn (\App\Models\ExpoParticipant $participant) => app(\App\Services\ExpoPassService::class)->stream($participant))
+    ->middleware('signed')->name('expo.pass.open');
+Route::get('/admin/expo-sales/{sale}/pdf', function (\App\Models\ExpoSale $sale) {
+    abort_unless(\App\Filament\Resources\ExpoResource::isHq(), 403);
+
+    return app(\App\Services\ExpoCheckoutService::class)->receipt($sale);
+})->middleware(['web', 'auth'])->name('expo.sale');
+
 // Admin: stream a redemption TAX INVOICE as a PDF (auth-guarded).
 Route::get('/admin/redemptions/{invoice}/pdf', function (\App\Models\RedemptionInvoice $invoice) {
     // 2026-12-06: a dealer login opens only the invoices of its own branch, or its own as a distributor

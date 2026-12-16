@@ -1,0 +1,269 @@
+<?php
+
+namespace App\Filament\Pages;
+
+use App\Filament\Concerns\ExpoDesk;
+use App\Filament\Concerns\HqOnly;
+use App\Filament\Concerns\TranslatesNavigation;
+use App\Models\Branch;
+use App\Models\Expo;
+use App\Models\ExpoEntryItem as Item;
+use App\Models\ExpoSale;
+use App\Services\ExpoCheckoutService;
+use App\Services\ExpoPassService;
+use App\Services\ExpoService;
+use App\Support\Money;
+use Filament\Actions\Action;
+use Filament\Forms;
+use Filament\Forms\Concerns\InteractsWithForms;
+use Filament\Forms\Contracts\HasForms;
+use Filament\Forms\Form;
+use Filament\Forms\Get;
+use Filament\Forms\Set;
+use Filament\Notifications\Notification;
+use Filament\Pages\Page;
+use Filament\Tables;
+use Filament\Tables\Concerns\InteractsWithTable;
+use Filament\Tables\Contracts\HasTable;
+use Filament\Tables\Table;
+use Illuminate\Support\Collection;
+
+/** The jewellery counter of an expo: scan the pass, tick what is spent, collect the balance (Head Office). */
+class ExpoCheckout extends Page implements HasForms, HasTable
+{
+    use ExpoDesk, HqOnly, InteractsWithForms, InteractsWithTable;
+    use TranslatesNavigation;
+
+    protected static ?string $slug = 'expo-checkout';
+
+    protected static ?string $navigationIcon = 'heroicon-o-shopping-bag';
+
+    protected static ?string $navigationGroup = 'Expo';
+
+    protected static ?int $navigationSort = 10;
+
+    protected static ?string $navigationLabel = 'Checkout';
+
+    protected static ?string $title = 'Expo Checkout';
+
+    protected static string $view = 'filament.pages.expo-checkout';
+
+    public ?array $data = [];
+
+    public function mount(): void
+    {
+        $this->start($this->currentExpoId());
+    }
+
+    protected function start(?int $expoId, ?int $memberId = null): void
+    {
+        $this->form->fill(['expo_id' => $expoId, 'member_id' => $memberId, 'item_ids' => $this->items($expoId, $memberId)->pluck('id')->map(fn ($id) => (string) $id)->all(),
+            'lines' => [['metal' => 'gold', 'rate' => app(ExpoCheckoutService::class)->rate('gold') ?: null]], 'otp_code' => null, 'payments' => [['mode' => 'cash']]]);
+    }
+
+    protected function expo(): ?Expo
+    {
+        return Expo::find((int) ($this->data['expo_id'] ?? 0));
+    }
+
+    protected function items(?int $expoId, ?int $memberId): Collection
+    {
+        return $expoId && $memberId && ($expo = Expo::find($expoId)) ? app(ExpoCheckoutService::class)->available($expo, $memberId) : collect();
+    }
+
+    /** MC / WC % follow the weight (Charge Brackets); Head Office may change them after that. */
+    protected function setCharges(Get $get, Set $set): void
+    {
+        $c = app(ExpoCheckoutService::class)->charges((string) $get('metal'), (float) $get('net_weight'));
+        $set('making_pct', $c['making_pct']);
+        $set('wastage_pct', $c['wastage_pct']);
+    }
+
+    /** A pass scanned: its holder is the buyer. */
+    public function scan(string $code): void
+    {
+        $this->attempt(function () use ($code) {
+            abort_unless($expo = $this->expo(), 422, 'Pick the expo first.');
+            $this->start($expo->id, (int) app(ExpoPassService::class)->find($expo, $code)->member_id);
+        });
+    }
+
+    public function form(Form $form): Form
+    {
+        $service = app(ExpoCheckoutService::class);
+
+        return $form->statePath('data')->schema([
+            Forms\Components\Section::make()->columns(2)->schema([
+                Forms\Components\Select::make('expo_id')->label('Expo')->options(fn () => $this->expoOptions())->required()->live()
+                    ->afterStateUpdated(fn ($state) => $this->start((int) $state ?: null)),
+                Forms\Components\Select::make('member_id')->label('Buyer (distributor)')->required()->live()->searchable()
+                    ->options(fn (Get $get) => ($e = Expo::find((int) $get('expo_id'))) ? $service->buyers($e) : [])
+                    ->afterStateUpdated(fn ($state, Get $get, Set $set) => $set('item_ids',
+                        $this->items((int) $get('expo_id'), (int) $state)->pluck('id')->map(fn ($id) => (string) $id)->all())),
+            ]),
+            Forms\Components\Section::make('Pays with')->visible(fn (Get $get) => filled($get('member_id')))->schema([
+                Forms\Components\CheckboxList::make('item_ids')->hiddenLabel()->live()
+                    ->options(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => Item::TYPES[$i->type]
+                        . ($i->reference ? ' ' . $i->reference : ($i->metal ? ' ' . ucfirst($i->metal) : '')) . ' — ₹' . Money::group((float) $i->amount)])->all())
+                    ->descriptions(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => implode(' · ', array_filter([
+                        collect($i->lines)->map(fn ($l) => (empty($l['pieces']) ? '' : ExpoService::grams((float) $l['pieces']) . ' × ') . $l['name'])->implode(', '),
+                        ExpoService::weight((float) $i->gold_grams, (float) $i->silver_grams), $i->entry->branch?->name]))])->all())
+                    ->visible(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->isNotEmpty()),
+                Forms\Components\Placeholder::make('nothing')->hiddenLabel()->content('Nothing is frozen for this distributor — the full amount is collected.')
+                    ->visible(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->isEmpty()),
+            ]),
+            Forms\Components\Section::make('Jewellery selected')->visible(fn (Get $get) => filled($get('member_id')))->schema([
+                Forms\Components\Repeater::make('lines')->hiddenLabel()->minItems(1)->reorderable(false)->addActionLabel('Add jewellery')
+                    ->columns(['default' => 2, 'md' => 12])->live()
+                    ->schema([
+                        Forms\Components\Select::make('store')->options(fn () => collect($this->expo()?->stores)->mapWithKeys(fn ($s) => [$s => $s])->all())
+                            ->visible(fn () => ! empty($this->expo()?->stores))->columnSpan(['default' => 2, 'md' => 4]),
+                        Forms\Components\TextInput::make('description')->label('Item')->required()->maxLength(200)
+                            ->columnSpan(fn () => empty($this->expo()?->stores) ? 'full' : 8),
+                        Forms\Components\Select::make('metal')->options(ExpoCheckoutService::METALS)->required()->default('gold')->selectablePlaceholder(false)->live()->columnSpan(['md' => 2])
+                            ->afterStateUpdated(function ($state, Get $get, Set $set) use ($service) {
+                                $set('rate', $service->rate((string) $state) ?: null);
+                                $this->setCharges($get, $set);
+                            }),
+                        Forms\Components\TextInput::make('net_weight')->label('Net weight (g)')->numeric()->minValue(0.001)->required()->live(onBlur: true)->columnSpan(['md' => 2])
+                            ->afterStateUpdated(fn (Get $get, Set $set) => $this->setCharges($get, $set)),
+                        Forms\Components\TextInput::make('rate')->label('Rate per gram (₹)')->numeric()->minValue(0.01)->required()->live(onBlur: true)->columnSpan(['md' => 2])
+                            ->default(fn () => $service->rate('gold') ?: null),
+                        Forms\Components\TextInput::make('making_pct')->label('MC %')->numeric()->minValue(0)->maxValue(100)->required()->live(onBlur: true),
+                        Forms\Components\TextInput::make('wastage_pct')->label('WC %')->numeric()->minValue(0)->maxValue(100)->required()->live(onBlur: true),
+                        Forms\Components\Placeholder::make('line')->label('Line total')->columnSpan(['default' => 2, 'md' => 4])
+                            ->content(function (Get $get) {
+                                $p = ExpoCheckoutService::price(['net_weight' => $get('net_weight'), 'rate' => $get('rate'), 'making_pct' => $get('making_pct'), 'wastage_pct' => $get('wastage_pct')]);
+                                $m = fn (string $k) => '₹' . Money::group($p[$k]);
+
+                                return new \Illuminate\Support\HtmlString('<div style="font-size:1.15rem;font-weight:700">' . $m('amount') . '</div><div class="text-xs text-gray-500">'
+                                    . $m('value') . ' + MC ' . $m('making') . ' + WC ' . $m('wastage') . ' + GST ' . $m('gst') . '</div>');
+                            }),
+                    ]),
+            ]),
+            Forms\Components\Section::make('Payment')->visible(fn (Get $get) => filled($get('member_id')))->schema([
+                Forms\Components\View::make('filament.expo.checkout-summary'),
+                Forms\Components\Repeater::make('payments')->label('Balance collected')->visible(fn () => $this->totals()['balance'] > 0)
+                    ->reorderable(false)->addActionLabel('Add payment')->columns(3)->live()
+                    ->schema([
+                        Forms\Components\Select::make('mode')->options(ExpoSale::MODES)->required()->default('cash')->selectablePlaceholder(false),
+                        Forms\Components\TextInput::make('amount')->label('Amount (₹)')->numeric()->minValue(0.01)->required()->live(onBlur: true)
+                            ->placeholder(fn () => number_format(max(0, $this->totals()['balance'] - $this->totals()['collected']), 2, '.', '')),
+                        Forms\Components\TextInput::make('reference')->maxLength(100),
+                    ]),
+                Forms\Components\TextInput::make('otp_code')->label('Distributor\'s code')->required()->numeric()->length(6)->autocomplete(false)
+                    ->placeholder('Code from the distributor\'s app')->maxWidth('md')
+                    ->suffixAction(Forms\Components\Actions\Action::make('sendCode')->label('Send code')->icon('heroicon-o-paper-airplane')->button()
+                        ->action(fn () => $this->sendCode())),
+            ]),
+        ]);
+    }
+
+    /** @return array{total: float, credit: float, balance: float, collected: float, cash: float, wallet: float, idle: ?Item, ...} */
+    public function totals(): array
+    {
+        $d = $this->data ?? [];
+        $items = $this->items((int) ($d['expo_id'] ?? 0), (int) ($d['member_id'] ?? 0))->whereIn('id', array_map('intval', (array) ($d['item_ids'] ?? [])));
+        $cart = collect($d['lines'] ?? [])->map(fn ($l) => ExpoCheckoutService::price((array) $l));
+        $s = app(ExpoCheckoutService::class)->settle((float) $cart->sum('amount'), $items);
+        $left = fn (bool $digi) => round((float) $items->filter(fn (Item $i) => ($i->type === Item::DIGI_WALLET) === $digi)->sum(fn (Item $i) => $s['left'][$i->id]), 2);
+
+        return $s + ['value' => (float) $cart->sum('value'), 'charges' => (float) $cart->sum('making') + (float) $cart->sum('wastage'), 'gst' => (float) $cart->sum('gst'),
+            'available' => round((float) $items->sum('amount'), 2), 'cash' => $left(false), 'digi' => $left(true),
+            'collected' => $s['balance'] > 0 ? round((float) collect($d['payments'] ?? [])->sum(fn ($p) => (float) ($p['amount'] ?? 0)), 2) : 0.0];
+    }
+
+    public function sendCode(): void
+    {
+        $registered = $this->attempt(fn () => app(ExpoCheckoutService::class)->sendCode(Expo::findOrFail((int) ($this->data['expo_id'] ?? 0)), $this->data));
+        if ($registered === null) {
+            return;
+        }
+        $registered
+            ? Notification::make()->success()->title('Code sent to the distributor\'s app')->send()
+            : Notification::make()->warning()->title('No phone is registered — the code is in the app inbox')->body('Ask the distributor to log into the app and read it there.')->persistent()->send();
+    }
+
+    public function completeAction(): Action
+    {
+        return Action::make('complete')->label('Complete checkout')->icon('heroicon-o-check-circle')->size('lg')->requiresConfirmation()
+            ->modalDescription(function () {
+                $t = $this->totals();
+
+                return 'Jewellery ₹' . Money::group($t['total']) . ' — ₹' . Money::group($t['credit']) . ' by bill / QR / wallet, ₹' . Money::group($t['balance']) . ' collected now.';
+            })
+            ->action(function () {
+                $data = $this->form->getState();
+                if ($this->totals()['balance'] <= 0) {
+                    $data['payments'] = [];
+                }
+                $sale = $this->attempt(fn () => app(ExpoCheckoutService::class)->checkout(Expo::findOrFail($data['expo_id']), $data));
+                if ($sale) {
+                    Notification::make()->success()->title($sale->sale_no . ' — ' . $sale->member?->name . ' — ₹' . Money::group((float) $sale->total))->persistent()
+                        ->actions([\Filament\Notifications\Actions\Action::make('invoice')->label('Tax invoice')->button()->url(route('redemption.pdf', $sale->invoice), shouldOpenInNewTab: true),
+                            \Filament\Notifications\Actions\Action::make('receipt')->label('Receipt')->button()->url(route('expo.sale', $sale), shouldOpenInNewTab: true)])->send();
+                    $this->start((int) $data['expo_id']);
+                }
+            });
+    }
+
+    /** What the distributor does not want to spend goes back: QR and bill usable again, money in the wallet. */
+    public function releaseAction(): Action
+    {
+        return Action::make('release')->label('Release ticked')->icon('heroicon-o-lock-open')->color('gray')->requiresConfirmation()
+            ->modalDescription('The ticked bills and QRs can be used again and the wallet money goes back to the wallet. They can no longer be spent at this expo.')
+            ->action(function () {
+                $service = app(ExpoService::class);
+                $n = $this->attempt(fn () => \Illuminate\Support\Facades\DB::transaction(
+                    fn () => collect($this->data['item_ids'] ?? [])->each(fn ($id) => $service->releaseUnused((int) $id))->count()));
+                if ($n) {
+                    Notification::make()->success()->title($n . ' released')->send();
+                }
+                $this->start((int) $this->data['expo_id'], (int) $this->data['member_id']);
+            });
+    }
+
+    public function table(Table $table): Table
+    {
+        return $table
+            ->heading('Sales')
+            ->query(fn () => ExpoSale::query()->with('member', 'branch', 'lines', 'invoice')->where('expo_id', (int) ($this->data['expo_id'] ?? 0)))
+            ->defaultSort('id', 'desc')
+            ->columns([
+                Tables\Columns\TextColumn::make('sale_no')->label('Sale #')->searchable()->weight('bold')
+                    ->description(fn (ExpoSale $record) => $record->cancelled_at ? 'Cancelled — ' . $record->cancel_reason : null)
+                    ->color(fn (ExpoSale $record) => $record->cancelled_at ? 'danger' : null),
+                Tables\Columns\TextColumn::make('invoice.invoice_no')->label('Tax invoice')->placeholder('—'),
+                Tables\Columns\TextColumn::make('created_at')->label('Date')->dateTime('d M Y H:i')->sortable(),
+                Tables\Columns\TextColumn::make('member.name')->label('Buyer')->searchable()->description(fn (ExpoSale $record) => $record->member?->member_code),
+                Tables\Columns\TextColumn::make('branch.name')->label('Branch'),
+                Tables\Columns\TextColumn::make('jewellery')->wrap()->state(fn (ExpoSale $record) => $record->lines->map(fn ($l) => $l->description . ($l->store ? ' (' . $l->store . ')' : ''))->implode(', ')),
+                Tables\Columns\TextColumn::make('total')->baseMoney()->weight('bold'),
+                Tables\Columns\TextColumn::make('credit_used')->label('By bill / QR / wallet')->baseMoney(),
+                Tables\Columns\TextColumn::make('collected')->label('Collected')->baseMoney(),
+                Tables\Columns\TextColumn::make('paid_by')->label('Paid by')->state(fn (ExpoSale $record) => collect($record->payments)->pluck('mode')->unique()->map(fn ($m) => ExpoSale::MODES[$m] ?? $m)->implode(', '))->placeholder('—'),
+            ])
+            ->filters([
+                Tables\Filters\SelectFilter::make('branch_id')->label('Branch')->options(fn () => Branch::fullOptions())->searchable(),
+            ])
+            ->actions([
+                Tables\Actions\Action::make('invoice')->label('Tax invoice')->icon('heroicon-o-document-text')->visible(fn (ExpoSale $record) => $record->invoice !== null)
+                    ->url(fn (ExpoSale $record) => route('redemption.pdf', $record->invoice), shouldOpenInNewTab: true),
+                Tables\Actions\Action::make('receipt')->icon('heroicon-o-printer')->url(fn (ExpoSale $record) => route('expo.sale', $record), shouldOpenInNewTab: true),
+                Tables\Actions\Action::make('undo')->label('Undo')->icon('heroicon-o-arrow-uturn-left')->color('danger')
+                    ->visible(fn (ExpoSale $record) => $record->cancelled_at === null && (bool) auth()->user()?->isSuperAdmin())
+                    ->requiresConfirmation()->modalHeading(fn (ExpoSale $record) => 'Undo ' . $record->sale_no)
+                    ->modalDescription(fn (ExpoSale $record) => 'The tax invoice is cancelled and what it was paid with is frozen for this expo again.'
+                        . ((float) $record->collected > 0 ? ' Hand back ₹' . Money::group((float) $record->collected) . ' to the distributor.' : ''))
+                    ->form([Forms\Components\Textarea::make('reason')->required()->rows(2)->maxLength(255)])
+                    ->action(function (ExpoSale $record, array $data) {
+                        if ($this->attempt(fn () => app(ExpoCheckoutService::class)->cancel($record, $data['reason']))) {
+                            Notification::make()->success()->title($record->sale_no . ' undone')->send();
+                            $this->flushCachedTableRecords();
+                            $this->start((int) ($this->data['expo_id'] ?? 0) ?: null, (int) ($this->data['member_id'] ?? 0) ?: null);
+                        }
+                    }),
+            ])
+            ->bulkActions([]);
+    }
+}

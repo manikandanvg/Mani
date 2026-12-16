@@ -144,6 +144,7 @@ class TrackQr extends TrackPage
 
         $why = $svc->redeemedBefore($qr);
         $waiting = $why === null && $qr->status === 'pending' ? $svc->awaitingSalesReturn($qr) : null;
+        $expo = $why === null && $qr->status === 'pending' ? \App\Models\ExpoEntryItem::holdOnQr($qr) : null;
         if ($qr->status === 'cancelled') {
             $add('bad', __('Cancelled — this QR can no longer be redeemed'));
         } elseif ($why !== null) {
@@ -152,6 +153,8 @@ class TrackQr extends TrackPage
         } elseif ($waiting !== null) {
             $add('warn', __('On sales return :no — awaiting Head Office approval', ['no' => $waiting]),
                 __('It cannot be redeemed until Head Office approves or rejects that return.'));
+        } elseif ($expo !== null) {
+            $add('warn', $expo);
         } elseif ($qr->status === 'pending') {
             $add('ok', __('Not redeemed yet — it can be redeemed'));
         } else {
