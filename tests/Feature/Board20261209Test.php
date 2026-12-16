@@ -336,6 +336,14 @@ class Board20261209Test extends TestCase
         $this->assertStringContainsString('10/01/2026', $body);      // month 1 — the joining date
         $this->assertStringContainsString('12/02/2026', $body);      // month 2 — the day it was paid
         $this->assertStringContainsString('10/11/2026', $body);      // month 11 — still to come
-        $this->assertStringContainsString('Settlement will be scheduled 30 days after the contract closing date.', $body);
+        $this->assertStringNotContainsString('Settlement will be scheduled', $body);
+
+        // User 2026-12-17: the printed end date carries the month until the settlement; the stored one does not
+        $print = fn ($bond) => preg_replace('/\s+/', ' ', strip_tags(view('pdf.contract', ['bond' => $bond])->render()));
+        $this->assertStringContainsString('CONTRACT END DATE:10-01-2027', $print($contract->bond));
+        $this->assertSame('2026-12-10', $contract->fresh()->end_date->toDateString());
+        $this->assertSame('2027-01-10', ContractSettlementService::settlementDate($contract->fresh())->toDateString());
+        $other = Plan::create(['code' => 'P290', 'name' => ['en' => 'Other'], 'plan_type' => 1, 'type' => 'gold', 'min_value' => 1000, 'allocation_bv' => 0, 'validity_months' => 11, 'is_contract' => true, 'is_active' => true]);
+        $this->assertStringContainsString('CONTRACT END DATE:10-12-2026', $print($this->contract($other, '2026-01-10', '2026-12-10', 'LJC-OTH')->bond->load('plan')));
     }
 }

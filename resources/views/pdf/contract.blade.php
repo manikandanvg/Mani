@@ -13,7 +13,10 @@
     $amount   = round((float) ($bond->epin_value ?: $bond->value) / $fx, 2);   // branch currency
     $duration = (int) ($plan->validity_months ?: $plan->level_com_duration ?: 12);
     $start    = $bond->bond_date;
-    $end      = $start ? $start->copy()->addMonthsNoOverflow($duration) : null;
+    // User 2026-12-17: a Gold Saving (RD) contract PRINTS its end date one month later - the day it is
+    // settled. member_contracts.end_date stays as it is: the settlement date already adds that month.
+    $end      = $start ? $start->copy()->addMonthsNoOverflow($duration
+        + ($plan?->type === 'rd' ? \App\Services\ContractSettlementService::GOLD_SAVING_SETTLEMENT_GAP_MONTHS : 0)) : null;
     $fmt      = fn ($n) => $sym . ' ' . \App\Support\Money::group((float) $n, 2, strtoupper($branch?->currency_code ?: 'INR'));
 
     $contractBody = $contractBody ?? '';

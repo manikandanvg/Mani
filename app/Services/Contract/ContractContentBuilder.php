@@ -92,9 +92,7 @@ class ContractContentBuilder
             . $row('Date', fn (int $k, array $m) => '<td style="' . $cell . '">' . $m['date'] . '</td>')
             . $row('Amount', fn (int $k, array $m) => '<td style="' . $cell . ($m['paid'] ? 'color:#16a34a;font-weight:700' : '') . '">'
                 . ($m['paid'] ? $whole($m['amount']) : '-') . '</td>')
-            . '</table>'
-            . '<div style="text-align:center;font-size:10px;font-weight:700;color:' . self::C . ';margin-top:10px">'
-            . 'Settlement will be scheduled 30 days after the contract closing date.</div>';
+            . '</table>';
 
         return $h;
     }
