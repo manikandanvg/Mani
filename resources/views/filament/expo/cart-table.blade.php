@@ -54,7 +54,7 @@
         @if (count($items))
             <tfoot><tr class="border-t-2 border-gray-300 font-bold dark:border-white/20">
                 <td class="{{ $td }}" colspan="3">{{ __('Total distributors') }}: {{ $totals['distributors'] }}</td>
-                <td class="{{ $td }}">{{ __('Total items') }}: {{ $svc::grams($totals['pieces']) }}</td>
+                <td class="{{ $td }}">{{ __('Total items') }}: {{ $totals['pieces'] > 0 ? $svc::grams($totals['pieces']) : '—' }}</td>
                 <td class="{{ $td }}" style="{{ $num }}">{{ $svc::weight($totals['gold'], $totals['silver']) }}</td>
                 <td class="{{ $td }}" style="{{ $num }}">{{ $money($totals['amount']) }}</td>
                 @if ($remove)

@@ -157,7 +157,7 @@ class ExpoResource extends BaseResource
                 Tables\Actions\Action::make('cancel')->label('Cancel expo')->icon('heroicon-o-x-circle')->color('danger')
                     ->visible(fn (Expo $r) => static::isHq() && $r->status !== 'cancelled')
                     ->requiresConfirmation()
-                    ->modalDescription('Every application is cancelled: frozen bills, QRs and wallet money are released and the participant fees go back to each branch\'s cash stock.')
+                    ->modalDescription('Every application is cancelled: frozen invoices, QRs and wallet money are released; Spot Booker money and the participant fees go back to each branch\'s cash stock.')
                     ->form([Forms\Components\TextInput::make('reason')->required()->maxLength(200)])
                     ->action(function (Expo $r, array $data) {
                         try {

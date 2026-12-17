@@ -65,7 +65,10 @@
                 <div class="flex flex-wrap gap-6 text-sm">
                     <span>{{ __('Amount') }} <b>{{ $money($totals['amount']) }}</b></span>
                     <span>{{ __('Participant fees to pay') }} <b>{{ $money($feesDue) }}</b></span>
-                    <span>{{ __('Branch cash stock') }} <b style="{{ $feesDue > $cashStock + 0.005 ? 'color:#dc2626' : '' }}">{{ $money($cashStock) }}</b></span>
+                    @if ($spotDue > 0)
+                        <span>{{ __('Spot Booker from cash stock') }} <b>{{ $money($spotDue) }}</b></span>
+                    @endif
+                    <span>{{ __('Branch cash stock') }} <b style="{{ $feesDue + $spotDue > $cashStock + 0.005 ? 'color:#dc2626' : '' }}">{{ $money($cashStock) }}</b></span>
                 </div>
                 @if (count($items) && count($people))
                     {{ $this->submitAction }}

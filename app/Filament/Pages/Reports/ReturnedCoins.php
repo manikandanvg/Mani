@@ -18,7 +18,7 @@ use Illuminate\Database\Eloquent\Builder;
 
 /**
  * Report → Returned Coins (user 2026-11-28). Every coin a sales return has brought back and the
- * admin has confirmed ("Mark collected"): which coin, from whom, on which bill, what it was worth
+ * admin has confirmed ("Coin collected"): which coin, from whom, on which bill, what it was worth
  * and where it went — Head Office stock for a return against a bill, the branch's stock (then
  * the supplier) for one raised by the Customize Order Form. Returned coins join the normal stock
  * of their item, so this list is the only place they are told apart from new coins.

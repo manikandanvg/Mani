@@ -264,7 +264,7 @@ class ExpoMelaTest extends TestCase
         $m = $this->member('LJE01', $this->branch);
         $inv = $this->redeemed($m, 'RDM-1', 3);
         $qr = $this->qr($m, 'QRBILL');
-        $this->refused(fn () => $svc->submit($expo, $this->dealer), 'Add at least one bill');
+        $this->refused(fn () => $svc->submit($expo, $this->dealer), 'Add at least one invoice');
         $this->add($expo, $m, Item::BILL, 'RDM-1');
         $this->add($expo, $m, Item::BILL_QR, $qr->id);
         $this->add($expo, $m, Item::DIGI_WALLET, 'gold', 0.5);
@@ -691,5 +691,81 @@ class ExpoMelaTest extends TestCase
         $item = Item::where('member_id', $b->id)->first();
         $this->buy($expo, $b, [$item->id], $this->jewel(1000));
         $this->assertSame(round(5000 + (float) $item->amount - 1030, 2), (float) MemberWallet::find($b->id)->cash_balance);
+    }
+
+    /** User 2026-12-17: two Spot Bookers of 1,000 went into the cart on a cash stock of 1,003. */
+    public function test_spot_bookers_together_never_exceed_the_cash_stock(): void
+    {
+        $expo = $this->expo();
+        $svc = app(ExpoService::class);
+        [$a, $b] = [$this->member('LJE01', $this->branch), $this->member('LJE02', $this->branch)];
+        $this->stock($this->branch, 1003);
+        $first = $this->add($expo, $a, Item::SPOT_BOOKER, 'cash', 600);
+        $this->refused(fn () => $this->add($expo, $b, Item::SPOT_BOOKER, 'cash', 600), 'has only ₹403.00 left');
+
+        $this->actingAs($this->dealer);
+        $page = Livewire::test(ExpoCart::class, ['expoId' => $expo->id])
+            ->set('data.member_id', $b->id)->set('data.type', Item::SPOT_BOOKER)
+            ->assertSet('sources', ['cash' => 'Branch cash stock — ₹403.00 left'])
+            ->set('data.quantity', 403)->assertSet('problem', null)
+            // a participant's fee (200) comes out of the same cash stock
+            ->set('person.member_id', $a->id)->call('addPerson')
+            ->assertSet('sources', ['cash' => 'Branch cash stock — ₹203.00 left'])->assertSee('has only')
+            ->callAction('removeItem', arguments: ['id' => $first->id])
+            ->assertSet('sources', ['cash' => 'Branch cash stock — ₹803.00 left'])->assertSet('problem', null);
+        $page->set('data.quantity', 803)->call('add')->assertHasNoErrors()
+            ->set('data.type', Item::SPOT_BOOKER)->assertSet('sources', []);
+        $svc->submit($expo, $this->dealer);
+        $this->assertSame(0.0, $this->stock($this->branch));
+    }
+
+    /** Board 2026-12-17: the distributor keeps the coins; the dealer's cash stock pays for the jewellery. */
+    public function test_a_spot_booker_is_paid_from_the_branch_cash_stock(): void
+    {
+        $this->assertSame('Invoice', Item::TYPES[Item::BILL]);
+        $expo = $this->expo();
+        $svc = app(ExpoService::class);
+        $m = $this->member('LJE01', $this->branch);
+        $this->stock($this->branch, 10000);
+
+        // the screen: the branch cash stock is offered, the amount is typed
+        $this->actingAs($this->dealer);
+        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])->assertSee('Spot Booker')
+            ->set('data.member_id', $m->id)->set('data.type', Item::SPOT_BOOKER)
+            ->assertSet('data.source', 'cash')->assertSet('data.quantity', null)->assertSet('problem', null)
+            ->set('data.quantity', 10001)->assertSee('holds only')
+            ->set('data.quantity', 9900)->call('add')->assertHasNoErrors()->assertSee('Spot Booker from cash stock');
+        $this->assertSame(10000.0, $this->stock($this->branch));    // a draft takes nothing
+        $svc->addPerson($expo, $m->id, $this->dealer);
+        $this->refused(fn () => $svc->submit($expo, $this->dealer), 'Not enough cash stock');   // 200 of fees on top
+        $this->assertSame(10000.0, $this->stock($this->branch));
+        $svc->removeItem($expo, (int) Item::value('id'), $this->dealer);
+        $this->add($expo, $m, Item::SPOT_BOOKER, 'cash', 5000);
+        $entry = $svc->submit($expo, $this->dealer);
+        $this->assertSame([4800.0, 5000.0], [$this->stock($this->branch), (float) MemberWallet::find($m->id)->cash_balance]);
+
+        // rejected: back to the cash stock, then submitted again
+        $this->actingAs($this->admin);
+        $svc->reject($entry, 'Check', $this->admin);
+        $this->assertSame(10000.0, $this->stock($this->branch));
+        $entry = $svc->submit($expo, $this->dealer);
+        $svc->approve($entry, null, $this->admin);
+        $expo->update(['starts_at' => now()->subHour()]);
+
+        // 3,090 of jewellery: 1,910 returns to the cash stock, nothing to the distributor's wallet
+        $item = $entry->items()->first();
+        $hq = StockMovement::where('branch_id', 1)->count();
+        $sale = $this->buy($expo, $m, [$item->id], $this->jewel(3000));
+        $this->assertSame([3090.0, 0.0, 6710.0, 5000.0], [(float) $sale->credit_used, (float) $sale->cash_returned, $this->stock($this->branch), (float) MemberWallet::find($m->id)->cash_balance]);
+
+        // undone: refused while the cash stock has spent it, else the full amount is set aside again
+        $checkout = app(\App\Services\ExpoCheckoutService::class);
+        $this->stock($this->branch, 100);
+        $this->refused(fn () => $checkout->cancel($sale, 'mistake', $this->admin), 'Not enough cash stock');
+        $this->stock($this->branch, 6710);
+        $checkout->cancel($sale, 'mistake', $this->admin);
+        $this->assertSame([4800.0, $hq], [$this->stock($this->branch), StockMovement::where('branch_id', 1)->count()]);
+        $svc->releaseUnused($item->id, $this->admin);
+        $this->assertSame(9800.0, $this->stock($this->branch));
     }
 }

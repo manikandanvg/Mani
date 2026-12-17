@@ -24,7 +24,7 @@ use Illuminate\Support\HtmlString;
  * Trade — Sales Returns (board 2026-08-26). Coins / metal a customer hands back to a
  * distributor, valued at the live rate. Raised automatically when a customer's RD
  * 100 mg coins are applied on the Customize Order Form, or by hand here. The
- * distributor collects the coins at the agreed date & time ("Mark collected" → into
+ * distributor collects the coins at the agreed date & time ("Coin collected" → into
  * branch stock); approving the linked order relays them on to the supplier and takes
  * them out of the branch's inventory.
  */
@@ -96,6 +96,13 @@ class SalesReturnResource extends BaseResource
             . '<br><b>' . (SalesReturnService::qrGoesToCashStock((int) static::formBranchId($get), \App\Models\Member::find($get('member_id')))
                 ? 'Added to the branch cash stock ' : 'Added to the distributor\'s cash wallet ') . $money($q['credit']) . '</b>'
             . (auth()->user()?->isDistributor() ? ' — after Head Office approval' : '') . '<br>' . $price);
+    }
+
+    /** Paid before the coins came in: the return still waits for its coins. */
+    protected static function statusLabel(SalesReturn $r): string
+    {
+        return $r->status === SalesReturn::STATUS_PENDING && $r->disbursed_at !== null ? 'Paid — coins to be collected'
+            : (static::STATUS_LABELS[$r->status] ?? ucfirst((string) $r->status));
     }
 
     protected static function isHq(): bool
@@ -363,7 +370,7 @@ class SalesReturnResource extends BaseResource
                 Tables\Columns\TextColumn::make('cash_stock_credit')->label('Added to cash stock')->baseMoney()->placeholder('—')->toggleable(),
                 Tables\Columns\TextColumn::make('collect_on')->label('Collect on')->dateTime('d M Y H:i')->placeholder('—')->sortable(),
                 Tables\Columns\TextColumn::make('status')->badge()
-                    ->formatStateUsing(fn ($state) => static::STATUS_LABELS[$state] ?? ucfirst((string) $state))
+                    ->formatStateUsing(fn ($state, SalesReturn $r) => static::statusLabel($r))
                     ->color(fn ($state) => match ($state) {
                         SalesReturn::STATUS_COLLECTED => 'info',
                         SalesReturn::STATUS_RELAYED, SalesReturn::STATUS_CASH_STOCK => 'success',
@@ -386,8 +393,12 @@ class SalesReturnResource extends BaseResource
                 Tables\Filters\Filter::make('to_pay')->label('To be paid to the distributor')
                     ->query(fn ($query) => $query->whereNull('disbursed_at')->whereNotNull('member_id')
                         ->where(fn ($w) => $w
-                            ->where(fn ($b) => $b->whereNull('redeemable_qr_id')->whereNotNull('settled_at')->where('settled_amount', '>', 0))
+                            ->where(fn ($b) => $b->whereNull('redeemable_qr_id')->whereNotNull('settled_at')
+                                ->where(fn ($s) => $s->where('settled_amount', '>', 0)->orWhere('branch_id', SalesReturnService::HQ_BRANCH_ID)))
+                            ->orWhere(fn ($p) => $p->where('status', SalesReturn::STATUS_PENDING)->whereNotNull('bill_no')->where('bill_no', '<>', '')->whereDoesntHave('orderRequest'))
                             ->orWhere(fn ($q) => $q->whereNotNull('redeemable_qr_id')->where('status', SalesReturn::STATUS_CASH_STOCK)->where('cash_stock_credit', '>', 0)))),
+                Tables\Filters\Filter::make('paid_ahead')->label('Paid — coins to be collected')
+                    ->query(fn ($query) => $query->where('status', SalesReturn::STATUS_PENDING)->whereNotNull('disbursed_at')),
             ])
             ->actions([
                 Tables\Actions\ViewAction::make()->modalWidth('3xl'),
@@ -395,9 +406,12 @@ class SalesReturnResource extends BaseResource
                     ->label('Pay distributor')
                     ->icon('heroicon-o-banknotes')->color('success')->requiresConfirmation()
                     ->modalDescription(fn (SalesReturn $r) => '₹' . \App\Support\Money::group(SalesReturnService::payable($r))
-                        . ($r->branch?->level === 'hq' ? ' is' : ' leaves the Digi cash of ' . ($r->branch?->name ?? 'the branch') . ' and is')
-                        . ' added to the cash wallet of ' . ($r->member?->name ?? 'the distributor') . '.')
-                    ->visible(fn (SalesReturn $r) => SalesReturnService::awaitsDisbursal($r) && static::canAct($r))
+                        . ($r->branch?->level === 'hq' || SalesReturnService::paidAhead($r) ? ' is' : ' leaves the Digi cash of ' . ($r->branch?->name ?? 'the branch') . ' and is')
+                        . ' added to the cash wallet of ' . ($r->member?->name ?? 'the distributor') . '.'
+                        . (SalesReturnService::paidAhead($r) ? ' The coins are still to be collected; the branch is then credited nothing.' : ''))
+                    // before the coins are collected it is Head Office that pays
+                    ->visible(fn (SalesReturn $r) => SalesReturnService::awaitsDisbursal($r)
+                        && (SalesReturnService::paidAhead($r) ? static::isHq() : static::canAct($r)))
                     ->action(function (SalesReturn $r) {
                         try {
                             $amount = app(SalesReturnService::class)->disburse($r, auth()->id());
@@ -436,13 +450,16 @@ class SalesReturnResource extends BaseResource
                         Notification::make()->warning()->title($r->return_no . ' rejected — the QR stays pending')->send();
                     }),
                 Tables\Actions\Action::make('collect')
-                    ->label('Mark collected')
+                    ->label('Coin collected')
                     ->icon('heroicon-o-hand-thumb-up')->color('success')->requiresConfirmation()
                     ->modalDescription(fn (SalesReturn $r) => 'Confirm you have received ' . rtrim(rtrim(number_format((float) $r->quantity, 4), '0'), '.')
                         . ' coin(s) (' . number_format((float) $r->grams, 3) . ' g). '
                         . (SalesReturnService::settlesWithHq($r)
-                            ? 'They go into Head Office stock and ₹' . \App\Support\Money::group((float) ($r->total_value ?? $r->credit_value))
-                                . ' is credited to the Digi cash of ' . ($r->branch?->name ?? 'the branch') . '.'
+                            ? 'They go into Head Office stock' . ($r->disbursed_at !== null
+                                ? '. The distributor was already paid ₹' . \App\Support\Money::group((float) $r->disbursed_amount) . '.'
+                                : ((int) $r->branch_id === SalesReturnService::HQ_BRANCH_ID ? '.'
+                                    : ' and ₹' . \App\Support\Money::group((float) ($r->total_value ?? $r->credit_value))
+                                        . ' is credited to the Digi cash of ' . ($r->branch?->name ?? 'the branch') . '.'))
                             : 'They will be counted into the branch stock.'))
                     // User 2026-08-29: the confirmation is an ADMIN act — distributors only see the state.
                     ->visible(fn (SalesReturn $r) => $r->status === SalesReturn::STATUS_PENDING && static::isHq())
@@ -457,13 +474,14 @@ class SalesReturnResource extends BaseResource
                         $r->refresh();
                         Notification::make()->success()->title($r->return_no . ' collected')
                             ->body($r->settled_at
-                                ? 'Coins added to Head Office stock; ₹' . \App\Support\Money::group((float) $r->settled_amount) . ' credited to the branch Digi cash.'
+                                ? 'Coins added to Head Office stock' . ((float) $r->settled_amount > 0
+                                    ? '; ₹' . \App\Support\Money::group((float) $r->settled_amount) . ' credited to the branch Digi cash.' : '.')
                                 : 'Coins added to the branch stock; they move to the supplier when the order is approved.')->send();
                     }),
                 Tables\Actions\Action::make('cancel')
                     ->icon('heroicon-o-x-circle')->color('danger')->requiresConfirmation()
                     // returns tied to an order are cancelled by rejecting that order
-                    ->visible(fn (SalesReturn $r) => $r->status === SalesReturn::STATUS_PENDING && ! $r->orderRequest && static::canAct($r))
+                    ->visible(fn (SalesReturn $r) => $r->status === SalesReturn::STATUS_PENDING && $r->disbursed_at === null && ! $r->orderRequest && static::canAct($r))
                     ->action(function (SalesReturn $r) {
                         app(SalesReturnService::class)->cancel($r);
                         Notification::make()->warning()->title($r->return_no . ' cancelled')->send();
@@ -478,7 +496,7 @@ class SalesReturnResource extends BaseResource
             Infolists\Components\Section::make('Sales return')->columns(3)->schema([
                 Infolists\Components\TextEntry::make('return_no')->label('Return #'),
                 Infolists\Components\TextEntry::make('status')->badge()
-                    ->formatStateUsing(fn ($state) => static::STATUS_LABELS[$state] ?? ucfirst((string) $state)),
+                    ->formatStateUsing(fn ($state, SalesReturn $r) => static::statusLabel($r)),
                 Infolists\Components\TextEntry::make('created_at')->dateTime()->label('Raised'),
                 Infolists\Components\TextEntry::make('branch.name')->label('Branch'),
                 Infolists\Components\TextEntry::make('member.name')->label('Customer')

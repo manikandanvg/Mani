@@ -126,7 +126,7 @@ class ContractSettlementService
                 if ($d->gte($end)) {
                     break;
                 }
-                $dates[] = $d;
+                $dates[] = $start->copy()->addMonthsNoOverflow($cycle * $k + self::INTERIM_GAP_MONTHS);
             }
         }
         $dates[] = $end->copy();   // the last settlement is always the contract's end
@@ -135,6 +135,23 @@ class ContractSettlementService
         $gap = self::settlementGapMonths($contract);
 
         return $gap > 0 ? array_map(fn (Carbon $d) => $d->addMonthsNoOverflow($gap), $dates) : $dates;
+    }
+
+    /** User 2026-12-17: the interim settlement falls one month after the 12 months (start 17 Dec 2025 -> 17 Jan 2027). */
+    public const INTERIM_GAP_MONTHS = 1;
+
+    /**
+     * The interim settlement date of a 24-month gold-QR contract (Retailer, Wholesaler, Sub Dealer).
+     * Null for a contract that has no interim settlement date.
+     */
+    public static function interimDate(MemberContract $contract): ?Carbon
+    {
+        if (! self::settlesByQr($contract) || ! $contract->start_date || ! $contract->end_date) {
+            return null;
+        }
+        $dates = self::milestones($contract);
+
+        return count($dates) > 1 ? $dates[0] : null;
     }
 
     /** Board 2026-12-09: the scheme whose ended contracts were "renewed" by opening a new contract. */

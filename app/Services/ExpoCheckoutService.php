@@ -30,8 +30,9 @@ use Illuminate\Support\Facades\Hash;
  * Checkout at an expo (board 2026-12-16): the jewellery a distributor picked is paid with what was
  * frozen for it — at the value frozen on submission — and the balance is collected on the spot.
  *
- *   order     bills and QRs first (they are used whole), the wallets last
- *   too much  the unused part of a wallet returns to that wallet; what a bill / QR is worth over
+ *   order     bills and QRs first (they are used whole), then the wallets, the dealer's cash stock last
+ *   too much  the unused part of a wallet returns to that wallet, of a Spot Booker's money to the branch
+ *             cash stock; what a bill / QR is worth over
  *             the jewellery goes to the cash wallet, as a Sales Return pays it
  *   QR        marked redeemed          bill   its coins are taken in to Head Office stock
  *   code      the distributor confirms with the code sent to the app (user 2026-12-16)
@@ -109,7 +110,7 @@ class ExpoCheckoutService
         $remaining = round($total, 2);
         $used = $left = [];
         $idle = null;
-        foreach ($items->sortBy(fn (Item $i) => [in_array($i->type, Item::WALLETS, true) ? 1 : 0, $i->id]) as $item) {
+        foreach ($items->sortBy(fn (Item $i) => [$i->type === Item::SPOT_BOOKER ? 2 : (in_array($i->type, Item::WALLETS, true) ? 1 : 0), $i->id]) as $item) {
             $take = min((float) $item->amount, $remaining);
             $idle ??= $take < 0.005 ? $item : null;
             $used[$item->id] = round($take, 2);
@@ -253,9 +254,10 @@ class ExpoCheckoutService
                     Item::BILL => $this->takeCoins($item, $sale, $by),
                     Item::DIGI_WALLET => $this->returnMetal($item, $left, $sale),
                     Item::CASH_WALLET => null,
+                    Item::SPOT_BOOKER => app(ExpoService::class)->moveSpot($item, $item->entry, $left, 'not spent (' . $sale->sale_no . ')', $by->id),
                     default => $this->useQr($item, $sale, $by),
                 };
-                $cash += $item->type === Item::DIGI_WALLET ? 0.0 : $left;
+                $cash += in_array($item->type, [Item::DIGI_WALLET, Item::SPOT_BOOKER], true) ? 0.0 : $left;
                 $item->update(['expo_sale_id' => $sale->id, 'used_amount' => $s['used'][$item->id]]);
             }
             if (round($cash, 2) > 0) {
@@ -360,6 +362,9 @@ class ExpoCheckoutService
             foreach ($sale->items()->lockForUpdate()->get() as $item) {
                 if ($item->redeemable_qr_id) {
                     RedeemableQr::whereKey($item->redeemable_qr_id)->lockForUpdate()->first()?->update(['status' => 'pending', 'redeemed_at' => null, 'redeem_branch_id' => null]);
+                }
+                if ($item->type === Item::SPOT_BOOKER) {   // what went back to the branch cash stock is set aside again
+                    app(ExpoService::class)->moveSpot($item, $item->entry, round((float) $item->used_amount - (float) $item->amount, 2), 'set aside again (' . $sale->sale_no . ' undone)', $by->id);
                 }
                 $item->update(['expo_sale_id' => null, 'used_amount' => null]);
             }

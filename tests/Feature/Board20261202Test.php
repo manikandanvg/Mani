@@ -339,7 +339,7 @@ class Board20261202Test extends TestCase
         $return = SalesReturn::sole();
         \Livewire\Livewire::test(\App\Filament\Resources\SalesReturnResource\Pages\ListSalesReturns::class)
             ->assertTableActionVisible('collect', $return)
-            ->assertTableActionHidden('pay_distributor', $return);
+            ->assertTableActionVisible('pay_distributor', $return);   // user 2026-12-17: paid first, coins later
 
         $booking = app(AdvanceBookingService::class)->create(['branch_id' => $this->branch->id, 'kind' => 'cash', 'purpose' => 'Dealership',
             'target_amount' => 500000, 'amount' => 150000, 'urn_no' => 'UTR 040']);
@@ -441,5 +441,49 @@ class Board20261202Test extends TestCase
         \Livewire\Livewire::test(\App\Filament\Pages\Track\TrackUtr::class)
             ->set('data.query', 'UTR 030')->call('lookup')
             ->assertSee('ADV-000001');
+    }
+
+    /** User 2026-12-17: the distributor is settled at once, Head Office collects the coins later. */
+    public function test_a_return_is_paid_before_its_coins_are_collected(): void
+    {
+        $svc = app(SalesReturnService::class);
+        $return = $this->billedReturn();
+        $digi = (float) $this->branch->fresh()->digi_cash_balance;
+        $page = \Livewire\Livewire::test(\App\Filament\Resources\SalesReturnResource\Pages\ListSalesReturns::class)
+            ->assertTableActionVisible('pay_distributor', $return)->assertTableActionVisible('collect', $return)
+            ->filterTable('to_pay')->assertCanSeeTableRecords([$return])->removeTableFilter('to_pay')
+            ->callTableAction('pay_distributor', $return)->assertHasNoTableActionErrors();
+        $return->refresh();
+        $this->assertSame(['pending', 40200.0, 40200.0], [$return->status, (float) $return->disbursed_amount, (float) MemberWallet::find($this->member->id)->cash_balance]);
+        $page->assertSee('Paid — coins to be collected')->assertTableActionHidden('pay_distributor', $return)
+            ->assertTableActionHidden('cancel', $return)->assertTableActionVisible('collect', $return)
+            ->filterTable('paid_ahead')->assertCanSeeTableRecords([$return]);
+        foreach ([fn () => $svc->disburse($return), fn () => $svc->cancel($return)] as $do) {
+            try {
+                $do();
+                $this->fail('allowed twice');
+            } catch (HttpException $e) {
+                $this->assertSame(422, $e->getStatusCode());
+            }
+        }
+
+        // the coins come in later: Head Office stock, and nobody is credited a second time
+        $page->callTableAction('collect', $return)->assertHasNoTableActionErrors();
+        $return->refresh();
+        $this->assertSame(['collected', 0.0, 0.0], [$return->status, (float) $return->settled_amount, SalesReturnService::payable($return)]);
+        $this->assertSame($digi, (float) $this->branch->fresh()->digi_cash_balance);
+        $this->assertEquals(40200.0, (float) MemberWallet::find($this->member->id)->cash_balance);
+        $this->assertEquals(1.0, (float) Stock::where('branch_id', 1)->where('catalog_product_id', $this->coin->id)->value('quantity'));
+    }
+
+    public function test_a_dealer_cannot_pay_a_return_before_the_coins_are_collected(): void
+    {
+        $return = $this->billedReturn();
+        \Spatie\Permission\Models\Role::firstOrCreate(['name' => 'distributor']);
+        $dealer = User::forceCreate(['name' => 'D', 'email' => 'd@example.test', 'password' => bcrypt('x'), 'status' => 'active', 'branch_id' => $this->branch->id]);
+        $dealer->assignRole('distributor');
+        $this->actingAs($dealer);
+        $this->expectExceptionMessage('Head Office pays');
+        app(SalesReturnService::class)->disburse($return);
     }
 }

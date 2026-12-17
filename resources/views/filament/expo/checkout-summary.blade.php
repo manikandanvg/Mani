@@ -2,12 +2,15 @@
     $t = $this->totals();
     $money = fn ($v) => '₹' . \App\Support\Money::group((float) $v);
     $cart = [[__('Value'), $t['value']], [__('MC + WC'), $t['charges']], [__('GST'), $t['gst']]];
-    $boxes = [[__('Jewellery total'), $t['total'], ''], [__('Paid by bill / QR / wallet'), $t['credit'], ''], [__('Balance to collect'), $t['balance'], $t['balance'] > 0 ? '#ab222f' : '']];
+    $boxes = [[__('Jewellery total'), $t['total'], ''], [__('Paid by invoice / QR / wallet / Spot Booker'), $t['credit'], ''], [__('Balance to collect'), $t['balance'], $t['balance'] > 0 ? '#ab222f' : '']];
     if ($t['cash'] > 0 && $t['total'] > 0) {
         $boxes[] = [__('Unused value → cash wallet'), $t['cash'], '#16a34a'];
     }
     if ($t['digi'] > 0 && $t['total'] > 0) {
         $boxes[] = [__('Unused value → Digi wallet'), $t['digi'], '#16a34a'];
+    }
+    if ($t['spot'] > 0 && $t['total'] > 0) {
+        $boxes[] = [__('Unused value → branch cash stock'), $t['spot'], '#16a34a'];
     }
 @endphp
 <div class="flex flex-wrap text-sm" style="gap:2.5rem;margin-bottom:1rem">

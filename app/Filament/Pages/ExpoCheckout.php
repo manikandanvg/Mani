@@ -159,17 +159,17 @@ class ExpoCheckout extends Page implements HasForms, HasTable
         ]);
     }
 
-    /** @return array{total: float, credit: float, balance: float, collected: float, cash: float, wallet: float, idle: ?Item, ...} */
+    /** @return array{total: float, credit: float, balance: float, collected: float, cash: float, digi: float, spot: float, idle: ?Item, ...} */
     public function totals(): array
     {
         $d = $this->data ?? [];
         $items = $this->items((int) ($d['expo_id'] ?? 0), (int) ($d['member_id'] ?? 0))->whereIn('id', array_map('intval', (array) ($d['item_ids'] ?? [])));
         $cart = collect($d['lines'] ?? [])->map(fn ($l) => ExpoCheckoutService::price((array) $l));
         $s = app(ExpoCheckoutService::class)->settle((float) $cart->sum('amount'), $items);
-        $left = fn (bool $digi) => round((float) $items->filter(fn (Item $i) => ($i->type === Item::DIGI_WALLET) === $digi)->sum(fn (Item $i) => $s['left'][$i->id]), 2);
+        $left = fn (string $to) => round((float) $items->filter(fn (Item $i) => (in_array($i->type, [Item::DIGI_WALLET, Item::SPOT_BOOKER], true) ? $i->type : Item::CASH_WALLET) === $to)->sum(fn (Item $i) => $s['left'][$i->id]), 2);
 
         return $s + ['value' => (float) $cart->sum('value'), 'charges' => (float) $cart->sum('making') + (float) $cart->sum('wastage'), 'gst' => (float) $cart->sum('gst'),
-            'available' => round((float) $items->sum('amount'), 2), 'cash' => $left(false), 'digi' => $left(true),
+            'available' => round((float) $items->sum('amount'), 2), 'cash' => $left(Item::CASH_WALLET), 'digi' => $left(Item::DIGI_WALLET), 'spot' => $left(Item::SPOT_BOOKER),
             'collected' => $s['balance'] > 0 ? round((float) collect($d['payments'] ?? [])->sum(fn ($p) => (float) ($p['amount'] ?? 0)), 2) : 0.0];
     }
 
@@ -190,7 +190,7 @@ class ExpoCheckout extends Page implements HasForms, HasTable
             ->modalDescription(function () {
                 $t = $this->totals();
 
-                return 'Jewellery ₹' . Money::group($t['total']) . ' — ₹' . Money::group($t['credit']) . ' by bill / QR / wallet, ₹' . Money::group($t['balance']) . ' collected now.';
+                return 'Jewellery ₹' . Money::group($t['total']) . ' — ₹' . Money::group($t['credit']) . ' by invoice / QR / wallet / Spot Booker, ₹' . Money::group($t['balance']) . ' collected now.';
             })
             ->action(function () {
                 $data = $this->form->getState();
@@ -211,7 +211,7 @@ class ExpoCheckout extends Page implements HasForms, HasTable
     public function releaseAction(): Action
     {
         return Action::make('release')->label('Release ticked')->icon('heroicon-o-lock-open')->color('gray')->requiresConfirmation()
-            ->modalDescription('The ticked bills and QRs can be used again and the wallet money goes back to the wallet. They can no longer be spent at this expo.')
+            ->modalDescription('The ticked invoices and QRs can be used again, wallet money goes back to the wallet and a Spot Booker\'s money to the branch cash stock. They can no longer be spent at this expo.')
             ->action(function () {
                 $service = app(ExpoService::class);
                 $n = $this->attempt(fn () => \Illuminate\Support\Facades\DB::transaction(

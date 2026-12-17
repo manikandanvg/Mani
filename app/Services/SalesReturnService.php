@@ -820,8 +820,8 @@ class SalesReturnService
 
     /**
      * What the distributor is still to be paid on this return — 0 when nothing, or already paid.
-     * A bill return: what Head Office paid the branch on collection. A QR taken back for cash
-     * stock (user 2026-12-05): the value that went to the branch cash stock.
+     * A bill return: its value, before or after the coins are collected (user 2026-12-17). A QR
+     * taken back for cash stock (user 2026-12-05): the value that went to the branch cash stock.
      */
     public static function payable(SalesReturn $return): float
     {
@@ -835,10 +835,28 @@ class SalesReturnService
                 ? round((float) $return->cash_stock_credit, 2) : 0.0;
         }
 
-        return $return->settled_at !== null ? round((float) $return->settled_amount, 2) : 0.0;
+        if (self::paidAhead($return)) {
+            return round((float) ($return->total_value ?? $return->credit_value), 2);
+        }
+        if ($return->settled_at === null) {
+            return 0.0;
+        }
+
+        // Head Office does not credit itself on the collection: its own returns carry no settled amount
+        return round((float) ((int) $return->branch_id === self::HQ_BRANCH_ID
+            ? ($return->total_value ?? $return->credit_value) : $return->settled_amount), 2);
     }
 
-    /** Collected and paid to the branch by Head Office, not yet passed on to the distributor. */
+    /**
+     * A return on a bill whose coins are still to be collected: Head Office may pay the distributor
+     * now and collect the coins later (user 2026-12-17).
+     */
+    public static function paidAhead(SalesReturn $return): bool
+    {
+        return $return->status === SalesReturn::STATUS_PENDING && self::settlesWithHq($return);
+    }
+
+    /** Not yet paid to the distributor. */
     public static function awaitsDisbursal(SalesReturn $return): bool
     {
         return self::payable($return) > 0;
@@ -846,7 +864,8 @@ class SalesReturnService
 
     /**
      * The branch passes the amount Head Office paid it on to the distributor (board 2026-12-02):
-     * out of the branch Digi cash, into the distributor's cash wallet.
+     * out of the branch Digi cash, into the distributor's cash wallet. Before the coins are
+     * collected Head Office pays it itself; the collection then credits the branch nothing.
      */
     public function disburse(SalesReturn $return, ?int $userId = null): float
     {
@@ -855,10 +874,12 @@ class SalesReturnService
             $return = SalesReturn::whereKey($return->id)->lockForUpdate()->firstOrFail();
             abort_unless(self::awaitsDisbursal($return), 422, 'Nothing to pay on this return.');
             $amount = self::payable($return);
+            $ahead = self::paidAhead($return);
+            abort_if($ahead && auth()->user()?->isDistributor(), 403, 'Head Office pays a return whose coins are not collected yet.');
 
             // Head Office does not pay itself: a return taken at Head Office goes straight to the wallet
             $branch = Branch::whereKey($return->branch_id)->lockForUpdate()->firstOrFail();
-            if ($branch->level !== 'hq') {
+            if (! $ahead && $branch->level !== 'hq') {
                 abort_if((float) $branch->digi_cash_balance + 0.005 < $amount, 422,
                     'The branch Digi cash holds ₹' . \App\Support\Money::group((float) $branch->digi_cash_balance)
                     . ' — ₹' . \App\Support\Money::group($amount) . ' is needed to pay this return.');
@@ -1224,8 +1245,8 @@ class SalesReturnService
                         'created_by' => $userId ?? auth()->id(),
                     ]);
                 }
-                // Head Office does not pay itself
-                if ((int) $return->branch_id !== self::HQ_BRANCH_ID) {
+                // Head Office does not pay itself, nor a branch for what it has already paid the distributor
+                if ((int) $return->branch_id !== self::HQ_BRANCH_ID && $return->disbursed_at === null) {
                     $settled = round((float) ($return->total_value ?? $return->credit_value), 2);
                     Branch::where('id', $return->branch_id)->increment('digi_cash_balance', $settled);
                 }
@@ -1340,6 +1361,7 @@ class SalesReturnService
     public function cancel(SalesReturn $return): void
     {
         abort_unless($return->status === SalesReturn::STATUS_PENDING, 422, 'Only pending returns can be cancelled.');
+        abort_if($return->disbursed_at !== null, 422, 'The distributor was already paid for this return — it can no longer be cancelled.');
         $return->update(['status' => SalesReturn::STATUS_CANCELLED]);
     }
 

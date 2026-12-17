@@ -73,6 +73,10 @@ class PurchaseAdvanceResource extends BaseResource
                         Forms\Components\TextInput::make('name')->required()->maxLength(200),
                         Forms\Components\TextInput::make('phone')->tel()->maxLength(20),
                         Forms\Components\TextInput::make('gst_no')->label('GSTIN')->maxLength(25),
+                        Forms\Components\TextInput::make('pan')->label('PAN')->maxLength(10),
+                        Forms\Components\TextInput::make('address')->maxLength(255),
+                        Forms\Components\TextInput::make('city')->maxLength(80),
+                        Forms\Components\TextInput::make('state')->maxLength(80),
                     ])
                     ->createOptionUsing(fn (array $data) => Vendor::create($data + ['country' => 'IN', 'is_active' => true])->id),
                 Forms\Components\DatePicker::make('voucher_date')->label('Voucher date')->default(now())->maxDate(now()->endOfDay())->required()->native(false),
@@ -107,7 +111,7 @@ class PurchaseAdvanceResource extends BaseResource
                     Forms\Components\Select::make('unit')->options(PurchaseAdvance::UNITS)->default('g')->required()->selectablePlaceholder(false),
                 ]),
                 Forms\Components\TextInput::make('net_total')->label('Net total (₹)')->numeric()->required()->minValue(0.01)->prefix('₹')->live(onBlur: true),
-                Forms\Components\Textarea::make('notes')->rows(1)->columnSpan(2),
+                Forms\Components\Textarea::make('notes')->label('Remarks')->rows(1)->maxLength(400)->columnSpan(2),
             ]),
             Forms\Components\FileUpload::make('attachments')->label('Item booked — photo, design or quotation')
                 ->multiple()->maxFiles(10)
@@ -222,7 +226,7 @@ class PurchaseAdvanceResource extends BaseResource
                     ->action(fn (PurchaseAdvance $r, array $data) => static::attempt(
                         fn () => app(PurchaseAdvanceService::class)->cancel($r, (string) $data['reason'], (float) $data['refunded']),
                         $r->voucher_no . ' cancelled')),
-                Tables\Actions\Action::make('print')->label('Print')->icon('heroicon-o-printer')->color('gray')
+                Tables\Actions\Action::make('print')->label('Issue voucher')->icon('heroicon-o-printer')->color('gray')
                     ->url(fn (PurchaseAdvance $r) => route('purchase-advance.pdf', $r))->openUrlInNewTab(),
             ])
             ->bulkActions([]);
@@ -276,7 +280,7 @@ class PurchaseAdvanceResource extends BaseResource
                 $E::make('balance')->state(fn (PurchaseAdvance $r) => '₹' . Money::group($r->balance())),
                 $E::make('expected_on')->label('Expected delivery')->date('d M Y')->placeholder('—'),
                 $E::make('files')->label('Attachments')->state(fn (PurchaseAdvance $r) => static::fileLinks($r))->html()->placeholder('—'),
-                $E::make('notes')->placeholder('—')->columnSpanFull(),
+                $E::make('notes')->label('Remarks')->placeholder('—')->columnSpanFull(),
             ]),
             Infolists\Components\Section::make('Payments')->schema([
                 Infolists\Components\RepeatableEntry::make('payments')->label('')->columns(5)->schema([

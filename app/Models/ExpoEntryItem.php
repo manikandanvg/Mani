@@ -7,7 +7,8 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 
 /**
- * One row of a branch's expo cart: a distributor's bill, pending QR or wallet money. From the
+ * One row of a branch's expo cart: a distributor's bill, pending QR or wallet money — or, for a Spot
+ * Booker (a distributor who keeps the coins and comes to buy), money of the branch cash stock. From the
  * submission on (`held_at`) it is FROZEN: the QR cannot be redeemed, the bill cannot be returned
  * and the wallet money has left the wallet, so nobody uses it a second time by mistake.
  */
@@ -27,15 +28,20 @@ class ExpoEntryItem extends Model
 
     public const CASH_WALLET = 'cash_wallet';
 
+    /** Paid from the dealer's cash stock (board 2026-12-17). */
+    public const SPOT_BOOKER = 'spot_booker';
+
     public const TYPES = [
-        self::BILL => 'BILL',
+        self::BILL => 'Invoice',
         self::BILL_QR => 'Bill QR',
         self::SETTLEMENT_QR => 'Settlement QR',
         self::DIGI_WALLET => 'Digi Wallet',
         self::CASH_WALLET => 'Cash Wallet',
+        self::SPOT_BOOKER => 'Spot Booker',
     ];
 
-    public const WALLETS = [self::DIGI_WALLET, self::CASH_WALLET];
+    /** Any part may be taken: the dealer types how much. */
+    public const WALLETS = [self::DIGI_WALLET, self::CASH_WALLET, self::SPOT_BOOKER];
 
     protected $guarded = [];
 

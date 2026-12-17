@@ -101,7 +101,7 @@ class ExpoCart extends Component implements HasActions, HasForms
             $this->memberSelect('Distributor')->live()->afterStateUpdated(fn (Set $set, Get $get) => $this->loadSources($set, $get)),
             Forms\Components\Select::make('type')->options(Item::TYPES)->required()->live()->native(false)
                 ->afterStateUpdated(fn (Set $set, Get $get) => $this->loadSources($set, $get)),
-            Forms\Components\Select::make('source')->label(fn (Get $get) => Item::TYPES[$get('type')] ?? 'Bill / QR / Wallet')
+            Forms\Components\Select::make('source')->label(fn (Get $get) => Item::TYPES[$get('type')] ?? 'Invoice / QR / Wallet')
                 ->options(fn () => $this->sources)->required()->live()->native(false)->searchable()
                 ->disabled(fn (Get $get) => blank($get('member_id')) || blank($get('type')))
                 ->placeholder(fn (Get $get) => match (true) {
@@ -112,9 +112,9 @@ class ExpoCart extends Component implements HasActions, HasForms
                 })
                 ->afterStateUpdated(fn (Set $set, Get $get) => $this->pickSource($set, $get)),
             Forms\Components\TextInput::make('quantity')->numeric()->minValue(0)->required()->live(onBlur: true)
-                ->label(fn (Get $get) => $get('type') === Item::CASH_WALLET ? 'Amount (₹)' : 'Weight (g)')
+                ->label(fn (Get $get) => $get('type') === Item::DIGI_WALLET ? 'Weight (g)' : 'Amount (₹)')
                 ->visible(fn (Get $get) => in_array($get('type'), Item::WALLETS, true) && filled($get('source')))
-                ->afterStateUpdated(fn (Get $get) => $this->look($get)),
+                ->afterStateUpdated(fn () => $this->look()),
         ]);
     }
 
@@ -128,29 +128,45 @@ class ExpoCart extends Component implements HasActions, HasForms
         $memberId = (int) $get('member_id');
         $service = app(ExpoService::class);
         $this->sources = $memberId && $get('type') && $service->membersFor($this->branchId())->whereKey($memberId)->exists()
-            ? $service->sources($this->branchId(), $memberId, $get('type')) : [];
+            ? $service->sources($this->branchId(), $memberId, $get('type'), $this->spotLeft()) : [];
         $set('source', count($this->sources) === 1 ? (string) array_key_first($this->sources) : null);
         $this->pickSource($set, $get);
     }
 
-    /** A wallet is offered in full; the dealer lowers the amount. */
+    /** A wallet is offered in full and the dealer lowers the amount; a Spot Booker's amount is typed. */
     protected function pickSource(Set $set, Get $get): void
     {
-        $set('quantity', in_array($get('type'), Item::WALLETS, true) && isset($this->sources[$get('source') ?? ''])
+        $set('quantity', in_array($get('type'), [Item::DIGI_WALLET, Item::CASH_WALLET], true) && isset($this->sources[$get('source') ?? ''])
             ? (app(ExpoService::class)->balance((int) $get('member_id'), $get('type'), $get('source')) ?: null) : null);
-        $this->look($get);
+        $this->look();
     }
 
-    protected function look(Get $get): void
+    protected function spotLeft(): ?float
     {
+        return app(ExpoService::class)->spotLeft($this->branchId(), $this->entry(), $this->expo());
+    }
+
+    /** The cart or the people changed: the cash stock left for a Spot Booker being typed changed with them. */
+    protected function refreshSpot(): void
+    {
+        if (($this->data['type'] ?? null) === Item::SPOT_BOOKER && filled($this->data['member_id'] ?? null)) {
+            $this->sources = app(ExpoService::class)->sources($this->branchId(), (int) $this->data['member_id'], Item::SPOT_BOOKER, $this->spotLeft());
+            $this->data['source'] = $this->sources === [] ? null : 'cash';
+            $this->look();
+        }
+    }
+
+    protected function look(): void
+    {
+        $get = fn (string $key) => $this->data[$key] ?? null;
         $this->preview = $this->problem = null;
         // only what the drop-down offered is looked up
-        if (blank($get('source')) || ! isset($this->sources[$get('source')])) {
+        if (blank($get('source')) || ! isset($this->sources[$get('source')]) || ($get('type') === Item::SPOT_BOOKER && blank($get('quantity')))) {
             return;
         }
         try {
             $this->preview = app(ExpoService::class)->line($this->branchId(), (int) $get('member_id'), (string) $get('type'), (string) $get('source'),
-                filled($get('quantity')) ? (float) $get('quantity') : null);
+                filled($get('quantity')) ? (float) $get('quantity') : null, $this->spotLeft());
         } catch (HttpException $e) {
             $this->problem = $e->getMessage();
         }
@@ -174,6 +190,7 @@ class ExpoCart extends Component implements HasActions, HasForms
         $data = $this->personForm->getState();
         if ($this->attempt(fn () => app(ExpoService::class)->addPerson($this->expo(), (int) $data['member_id']))) {
             $this->personForm->fill();
+            $this->refreshSpot();
         }
     }
 
@@ -193,21 +210,22 @@ class ExpoCart extends Component implements HasActions, HasForms
     public function removeItemAction(): Action
     {
         return Action::make('removeItem')->label('Remove')->icon('heroicon-m-trash')->color('danger')->link()->size('sm')->requiresConfirmation()
-            ->action(fn (array $arguments) => $this->attempt(fn () => app(ExpoService::class)->removeItem($this->expo(), (int) ($arguments['id'] ?? 0))));
+            ->action(fn (array $arguments) => $this->attempt(fn () => app(ExpoService::class)->removeItem($this->expo(), (int) ($arguments['id'] ?? 0))) && $this->refreshSpot());
     }
 
     public function removePersonAction(): Action
     {
         return Action::make('removePerson')->label('Remove')->icon('heroicon-m-trash')->color('danger')->link()->size('sm')->requiresConfirmation()
-            ->action(fn (array $arguments) => $this->attempt(fn () => app(ExpoService::class)->removePerson($this->expo(), (int) ($arguments['id'] ?? 0))));
+            ->action(fn (array $arguments) => $this->attempt(fn () => app(ExpoService::class)->removePerson($this->expo(), (int) ($arguments['id'] ?? 0))) && $this->refreshSpot());
     }
 
     public function submitAction(): Action
     {
         return Action::make('submit')->label('Submit')->icon('heroicon-o-paper-airplane')->size('lg')->requiresConfirmation()
             ->modalHeading('Submit to Head Office')
-            ->modalDescription(fn () => 'The bills, QRs and wallet amounts in the cart are frozen. ₹' . Money::group($this->feesDue($this->entry(), $this->expo()))
-                . ' participant fees are taken from the branch cash stock.')
+            ->modalDescription(fn () => 'The invoices, QRs and amounts in the cart are frozen. Taken from the branch cash stock: ₹'
+                . Money::group($this->feesDue($entry = $this->entry(), $this->expo())) . ' participant fees'
+                . (($spot = $this->spotDue($entry)) > 0 ? ' and ₹' . Money::group($spot) . ' for Spot Bookers' : '') . '.')
             ->action(function () {
                 if ($this->attempt(fn () => app(ExpoService::class)->submit($this->expo()))) {
                     Notification::make()->success()->title('Submitted — waiting for Head Office approval')->send();
@@ -229,6 +247,12 @@ class ExpoCart extends Component implements HasActions, HasForms
         return round(($entry?->people->whereNull('charged_at')->count() ?? 0) * (float) $expo->participant_fee, 2);
     }
 
+    /** Spot Booker money the next submission takes: rows not frozen yet. */
+    protected function spotDue(?ExpoEntry $entry): float
+    {
+        return round((float) $entry?->items->where('type', Item::SPOT_BOOKER)->whereNull('held_at')->sum(fn (Item $i) => (float) $i->amount), 2);
+    }
+
     public function render()
     {
         $expo = $this->expo();
@@ -239,7 +263,7 @@ class ExpoCart extends Component implements HasActions, HasForms
             'expo' => $expo, 'entry' => $entry, 'items' => $items, 'people' => $entry?->people ?? collect(),
             'totals' => ExpoService::totals($items),
             'editable' => ExpoService::editable($expo, $entry), 'correctable' => ExpoService::correctable($expo, $entry),
-            'feesDue' => $this->feesDue($entry, $expo),
+            'feesDue' => $this->feesDue($entry, $expo), 'spotDue' => $this->spotDue($entry),
             'cashStock' => (float) (RdCollectionService::branchCashStock($this->branchId(), false)?->quantity ?? 0),
         ]);
     }

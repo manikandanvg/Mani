@@ -124,40 +124,14 @@ class PurchaseAdvanceService
         });
     }
 
-    /** The voucher on paper: what was booked, with whom, and every payment. */
+    /** The ISSUE VOUCHER on paper (board 2026-12-17): from Lord Jeweller to the vendor, laid out like the vendors' own vouchers. */
     public function pdf(PurchaseAdvance $advance): \Barryvdh\DomPDF\PDF
     {
-        $money = fn ($v) => '₹' . Money::group((float) $v);
-        $sections = [
-            ['heading' => 'Voucher ' . $advance->voucher_no, 'kv' => array_filter([
-                'Date' => $advance->voucher_date?->format('d M Y'),
-                'Status' => PurchaseAdvance::STATUSES[$advance->status] ?? $advance->status,
-                'Vendor' => $advance->vendor?->name,
-                'Vendor phone' => $advance->vendor?->phone,
-                'Vendor GSTIN' => $advance->vendor?->gst_no,
-                'Booking' => PurchaseAdvance::ITEM_TYPES[$advance->item_type] ?? $advance->item_type,
-                'Job work title' => $advance->job_title,
-                'Product' => $advance->productLabel(),
-                'Material' => PurchaseAdvance::MATERIALS[$advance->material] ?? $advance->material,
-                'Purity' => $advance->purity,
-                'Rate' => $money($advance->rate),
-                'Quantity' => $advance->quantityLabel(),
-                'Net total' => $money($advance->net_total),
-                'Paid' => $money($advance->paid_amount),
-                'Balance' => $money($advance->balance()),
-                'Returned by the vendor' => $advance->refunded_amount !== null ? $money($advance->refunded_amount) : null,
-                'Expected delivery' => $advance->expected_on?->format('d M Y'),
-                'Purchase #' => $advance->purchase?->ref_no,
-                'Notes' => $advance->notes,
-            ], fn ($v) => filled($v))],
-            ['heading' => 'Payments', 'columns' => ['#', 'Paid on', 'Paid by', 'UTR / cheque number', 'Amount'],
-                'rows' => $advance->payments->values()->map(fn ($p, $i) => [(string) ($i + 1), $p->paid_on?->format('d M Y'),
-                    PurchaseAdvancePayment::MODES[$p->mode] ?? $p->mode, $p->reference_no, $money($p->amount)])->all()],
-        ];
+        $advance->loadMissing('vendor', 'catalogProduct', 'payments');
 
         return \Barryvdh\DomPDF\Facade\Pdf::setOptions(['isRemoteEnabled' => false, 'defaultFont' => 'DejaVu Sans'], true)
-            ->loadView('pdf.sections', ['title' => 'Advance Payment Voucher', 'sections' => $sections, 'generatedAt' => now()->toDayDateTimeString()])
-            ->setPaper('a4');
+            ->loadView('pdf.issue-voucher', ['v' => $advance, 'from' => \App\Models\Branch::findOrFail(SalesReturnService::HQ_BRANCH_ID)])
+            ->setPaper('a5', 'landscape');
     }
 
     protected function lockOpen(PurchaseAdvance $advance): PurchaseAdvance

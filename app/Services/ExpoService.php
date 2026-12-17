@@ -64,9 +64,10 @@ class ExpoService
     /**
      * What the distributor has of one type, for the drop-down after "Type".
      *
+     * @param  float|null  $cashLeft  Spot Booker: what the cart leaves of the cash stock (spotLeft)
      * @return array<int|string, string>  bill number / QR id / metal / "cash" => label
      */
-    public function sources(int $branchId, ?int $memberId, ?string $type): array
+    public function sources(int $branchId, ?int $memberId, ?string $type, ?float $cashLeft = null): array
     {
         if (! $memberId) {
             return [];
@@ -78,6 +79,8 @@ class ExpoService
             Item::DIGI_WALLET => collect(DigiMarketService::METALS)->filter(fn ($m) => $this->balance($memberId, $type, $m) > 0)
                 ->mapWithKeys(fn ($m) => [$m => 'Digi ' . ucfirst($m) . ' — ' . self::grams($this->balance($memberId, $type, $m)) . ' g'])->all(),
             Item::CASH_WALLET => ($held = $this->balance($memberId, $type)) > 0 ? ['cash' => 'Cash Wallet — ₹' . Money::group($held)] : [],
+            Item::SPOT_BOOKER => ($held = $cashLeft ?? $this->cashStock($branchId)) > 0
+                ? ['cash' => 'Branch cash stock — ₹' . Money::group($held) . ($cashLeft === null ? '' : ' left')] : [],
             default => [],
         };
     }
@@ -88,6 +91,29 @@ class ExpoService
         $column = $type === Item::CASH_WALLET ? 'cash_balance' : ($metal === 'silver' ? 'digi_silver_grams' : 'digi_gold_grams');
 
         return $memberId ? max(0.0, (float) (MemberWallet::where('member_id', $memberId)->value($column) ?? 0)) : 0.0;
+    }
+
+    /** What the branch cash stock holds — never below 0. */
+    public function cashStock(int $branchId, bool $lock = false): float
+    {
+        $stock = RdCollectionService::branchCashStock($branchId, false);
+
+        return $stock ? max(0.0, (float) ($lock ? Stock::whereKey($stock->id)->lockForUpdate()->value('quantity') : $stock->quantity)) : 0.0;
+    }
+
+    /** What a cart not submitted yet takes from the branch cash stock: Spot Bookers and participant fees not paid so far. */
+    public static function cashDue(?ExpoEntry $entry, Expo $expo): float
+    {
+        return $entry ? round((float) $entry->items->where('type', Item::SPOT_BOOKER)->whereNull('held_at')->sum(fn (Item $i) => (float) $i->amount)
+            + $entry->people->whereNull('charged_at')->count() * (float) $expo->participant_fee, 2) : 0.0;
+    }
+
+    /** The cash stock still free for one more Spot Booker. Null = the cart takes nothing of it yet. */
+    public function spotLeft(int $branchId, ?ExpoEntry $entry, Expo $expo): ?float
+    {
+        $due = self::cashDue($entry, $expo);
+
+        return $due > 0 ? max(0.0, round($this->cashStock($branchId) - $due, 2)) : null;
     }
 
     /** Bills whose coins are in the distributor's hands; one whose QR is still pending is offered as a Bill QR. */
@@ -131,9 +157,10 @@ class ExpoService
      *
      * @param  string  $source  bill number / QR id / metal / "cash"
      * @param  float|null  $quantity  wallets only: grams (Digi) or rupees (cash)
+     * @param  float|null  $cashLeft  Spot Booker: what the cart leaves of the cash stock (spotLeft)
      * @return array  ExpoEntryItem attributes
      */
-    public function line(int $branchId, int $memberId, string $type, string $source, ?float $quantity = null): array
+    public function line(int $branchId, int $memberId, string $type, string $source, ?float $quantity = null, ?float $cashLeft = null): array
     {
         abort_unless(isset(Item::TYPES[$type]), 422, 'Pick the type.');
         abort_if($source === '', 422, 'Pick the ' . Item::TYPES[$type] . '.');
@@ -147,12 +174,15 @@ class ExpoService
             return $this->qrLine((int) $source, $memberId, $branchId, $type) + $row;
         }
 
-        $cash = $type === Item::CASH_WALLET;
+        $spot = $type === Item::SPOT_BOOKER;
+        $cash = $spot || $type === Item::CASH_WALLET;
         abort_unless($cash ? $source === 'cash' : in_array($source, DigiMarketService::METALS, true), 422, 'Pick the wallet.');
         $quantity = round((float) $quantity, $cash ? 2 : 4);
-        $held = $this->balance($memberId, $type, $source);
-        $name = $cash ? 'Cash Wallet' : 'Digi ' . ucfirst($source);
-        abort_if($quantity <= 0, 422, $cash ? 'Enter the amount to take from the cash wallet.' : 'Enter the weight to take from ' . $name . '.');
+        $held = $spot ? $this->cashStock($branchId) : $this->balance($memberId, $type, $source);
+        $name = $spot ? 'Branch cash stock' : ($cash ? 'Cash Wallet' : 'Digi ' . ucfirst($source));
+        abort_if($quantity <= 0, 422, $cash ? 'Enter the amount to take from the ' . lcfirst($name) . '.' : 'Enter the weight to take from ' . $name . '.');
+        abort_if($spot && $cashLeft !== null && $quantity > $cashLeft + 0.00001, 422, $name . ' has only ₹' . Money::group((float) $cashLeft)
+            . ' left: it holds ₹' . Money::group($held) . ', and this application already takes the rest (Spot Bookers and participant fees).');
         abort_if($quantity > $held + 0.00001, 422, $name . ' holds only ' . ($cash ? '₹' . Money::group($held) : self::grams($held) . ' g') . '.');
         if ($cash) {
             return ['lines' => [['name' => $name]], 'amount' => $quantity] + $row;
@@ -256,11 +286,11 @@ class ExpoService
     /** @param  array  $data  member_id, type, source, quantity? */
     public function addItem(Expo $expo, array $data, ?User $by = null): Item
     {
-        return $this->edit($expo, $by, function (ExpoEntry $entry) use ($data) {
+        return $this->edit($expo, $by, function (ExpoEntry $entry) use ($data, $expo) {
             $memberId = (int) ($data['member_id'] ?? 0);
             abort_unless($memberId && $this->membersFor((int) $entry->branch_id)->whereKey($memberId)->exists(), 422, 'Pick a distributor of this branch.');
             $row = $this->line((int) $entry->branch_id, $memberId, (string) ($data['type'] ?? ''), (string) ($data['source'] ?? ''),
-                isset($data['quantity']) ? (float) $data['quantity'] : null);
+                isset($data['quantity']) ? (float) $data['quantity'] : null, $this->spotLeft((int) $entry->branch_id, $entry, $expo));
             $twice = $entry->items->first(fn (Item $i) => match (true) {
                 $row['redeemable_qr_id'] !== null => (int) $i->redeemable_qr_id === (int) $row['redeemable_qr_id'],
                 $row['type'] === Item::BILL => $i->type === Item::BILL && in_array($i->invoice_no, SalesReturnService::sameCoins($row['invoice_no']), true),
@@ -311,7 +341,7 @@ class ExpoService
     public function submit(Expo $expo, ?User $by = null): ExpoEntry
     {
         $entry = $this->edit($expo, $by, function (ExpoEntry $entry, User $by) use ($expo) {
-            abort_if($entry->items->isEmpty(), 422, 'Add at least one bill, QR or wallet amount to the cart.');
+            abort_if($entry->items->isEmpty(), 422, 'Add at least one invoice, QR or amount to the cart.');
             abort_if($entry->people->isEmpty(), 422, 'Add the participants you are bringing.');
             // one submission at a time for a distributor: the same QR may lie in another branch's cart
             Member::whereIn('id', $entry->items->pluck('member_id')->merge($entry->people->pluck('member_id'))->unique()->values())
@@ -323,9 +353,9 @@ class ExpoService
                 $item->fill($this->line((int) $entry->branch_id, (int) $item->member_id, $item->type, match ($item->type) {
                     Item::BILL => (string) $item->invoice_no,
                     Item::DIGI_WALLET => (string) $item->metal,
-                    Item::CASH_WALLET => 'cash',
+                    Item::CASH_WALLET, Item::SPOT_BOOKER => 'cash',
                     default => (string) $item->redeemable_qr_id,
-                }, $item->type === Item::CASH_WALLET ? (float) $item->amount : (float) $item->gold_grams + (float) $item->silver_grams));
+                }, in_array($item->type, [Item::CASH_WALLET, Item::SPOT_BOOKER], true) ? (float) $item->amount : (float) $item->gold_grams + (float) $item->silver_grams));
                 $this->moveWallet($item, $entry, -1);
                 $item->held_at = now();
                 $item->save();
@@ -526,6 +556,11 @@ class ExpoService
         if (! in_array($item->type, Item::WALLETS, true)) {
             return;
         }
+        if ($item->type === Item::SPOT_BOOKER) {
+            $this->moveSpot($item, $entry, $sign * (float) $item->amount, $sign < 0 ? 'set aside' : 'released');
+
+            return;
+        }
         $digi = $item->type === Item::DIGI_WALLET;
         $column = $digi ? app(DigiMarketService::class)->gramsColumn((string) $item->metal) : 'cash_balance';
         $quantity = $digi ? (float) $item->{$item->metal . '_grams'} : (float) $item->amount;
@@ -537,6 +572,22 @@ class ExpoService
                 'rate' => round((float) $item->amount / $quantity, 2), 'value' => $item->amount, 'source' => $sign < 0 ? 'expo' : 'expo_return',
                 'reference' => $entry->expo?->expo_no, 'balance_after' => (float) $wallet->fresh()->{$column}]);
         }
+    }
+
+    /** Spot Booker: the branch cash stock gives the money (−, refused when it does not hold it) or gets it back (+). */
+    public function moveSpot(Item $item, ExpoEntry $entry, float $amount, string $what, ?int $userId = null): void
+    {
+        if (abs($amount) < 0.005) {
+            return;
+        }
+        if ($amount < 0) {
+            $held = $this->cashStock((int) $entry->branch_id, true);
+            abort_if($held + 0.005 < -$amount, 422, 'Not enough cash stock at this branch: Spot Booker ' . $item->member?->name . ' needs ₹' . Money::group(-$amount)
+                . ', available ₹' . Money::group($held) . '.');
+        }
+        $moved = CashStockService::adjust((int) $entry->branch_id, $amount, self::MOVEMENT_REF, $entry->id,
+            $entry->expo->expo_no . ' ' . $entry->expo->name . ' — Spot Booker ' . $item->member?->name . ' (' . $item->member?->member_code . ') ' . $what, $userId);
+        abort_unless($moved, 422, 'No cash stock item is set up in the catalogue.');
     }
 
     /** Release the cart and give the fees back. */
@@ -556,8 +607,7 @@ class ExpoService
         }
         $branchId = (int) $entry->branch_id;
         if ($amount > 0) {
-            $stock = RdCollectionService::branchCashStock($branchId, false);
-            $held = $stock ? max(0.0, (float) Stock::whereKey($stock->id)->lockForUpdate()->value('quantity')) : 0.0;
+            $held = $this->cashStock($branchId, true);
             abort_if($held + 0.005 < $amount, 422, 'Not enough cash stock at this branch: the participant fees are ₹' . Money::group($amount)
                 . ', available ₹' . Money::group($held) . '. Raise an order request for cash stock first.');
         }

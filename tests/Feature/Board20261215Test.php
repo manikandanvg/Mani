@@ -486,6 +486,11 @@ class Board20261215Test extends TestCase
 
         $page->mountTableAction('view', $advance)->assertSee('Bullion House')->assertSee('100 g bar')->unmountTableAction();
         $this->get(route('purchase-advance.pdf', $advance))->assertOk()->assertHeader('content-type', 'application/pdf');
+        $advance->update(['notes' => 'BAR NOS G701035']);
+        $paper = view('pdf.issue-voucher', ['v' => $advance->fresh(), 'from' => Branch::find(1)])->render();
+        foreach (['ISSUE VOUCHER', 'Bullion House', 'Remarks: BAR NOS G701035', 'PADV-000001'] as $text) {
+            $this->assertStringContainsString($text, $paper);
+        }
 
         $page->callTableAction('receive', $advance, [])->assertHasNoTableActionErrors();
         $this->assertSame('received', $advance->fresh()->status);

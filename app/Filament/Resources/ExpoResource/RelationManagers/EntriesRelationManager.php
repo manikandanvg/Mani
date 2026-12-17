@@ -97,7 +97,7 @@ class EntriesRelationManager extends RelationManager
         return Tables\Actions\Action::make('reject')->label('Reject')->icon('heroicon-o-x-circle')->color('danger')
             ->visible(fn (ExpoEntry $record) => in_array($record->status, [ExpoEntry::SUBMITTED, ExpoEntry::CORRECTING], true))
             ->requiresConfirmation()
-            ->modalDescription('The frozen bills, QRs and wallet money are released and the participant fees go back to the branch cash stock. The dealer can correct and submit again.')
+            ->modalDescription('The frozen invoices, QRs and wallet money are released; Spot Booker money and the participant fees go back to the branch cash stock. The dealer can correct and submit again.')
             ->form([Forms\Components\TextInput::make('reason')->required()->maxLength(200)])
             ->action(fn (ExpoEntry $record, array $data, Tables\Actions\Action $action) => $this->decide(
                 fn () => app(ExpoService::class)->reject($record, $data['reason']), 'Application rejected', $action));

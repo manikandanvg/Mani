@@ -314,4 +314,69 @@ class SettlementsPage20261119Test extends TestCase
         $this->assertSame(0, RedeemableQr::where('bond_id', $c->bond_id)->count());
         $this->assertSame('closed', $c->fresh()->status);
     }
+
+    public function test_a_24_month_contract_shows_its_interim_date_a_month_after_12_months(): void
+    {
+        $long = $this->contract($this->qrPlan() + ['validity_months' => 24], 'INTERIM24', '9000000031', '2027-01-01');
+        $year = $this->contract($this->qrPlan() + ['validity_months' => 12], 'INTERIM12', '9000000032', '2026-01-01');
+        $rd = $this->contract(['type' => 'rd', 'settlement_cycle_months' => 12, 'validity_months' => 11], 'INTERIMRD', '9000000033', '2025-12-01');
+
+        Livewire::test(ListMemberContracts::class)
+            ->assertTableColumnFormattedStateSet('interim_date', 'Feb 1, 2026', $long)
+            ->assertTableColumnStateSet('interim_date', null, $year)
+            ->assertTableColumnStateSet('interim_date', null, $rd)
+            ->sortTable('interim_date', 'desc')->assertCanSeeTableRecords([$long, $year, $rd]);
+
+        // it falls due on that day, not the day before; the final date is still the end date
+        foreach (['2026-01-31' => false, '2026-02-01' => true] as $day => $due) {
+            \Illuminate\Support\Carbon::setTestNow($day . ' 10:00:00');
+            $this->assertSame($due, \App\Services\ContractSettlementService::settleableNow($long->fresh()));
+            $page = Livewire::test(ListMemberContracts::class)->filterTable('stage', 'due');
+            $due ? $page->assertCanSeeTableRecords([$long]) : $page->assertCanNotSeeTableRecords([$long]);
+        }
+        $this->assertSame('2027-01-01', $long->settlementDate()->toDateString());
+        \Illuminate\Support\Carbon::setTestNow();
+    }
+
+    public function test_the_upcoming_filter_includes_interim_dates_not_yet_settled(): void
+    {
+        \Illuminate\Support\Carbon::setTestNow('2026-01-10 10:00:00');   // 30 days on: 9 Feb 2026
+        $plan = $this->qrPlan() + ['validity_months' => 24];
+        $make = fn (string $code, string $start, array $p = []) => $this->contract($p + $plan, $code, '90000' . random_int(10000, 99999),
+            \Illuminate\Support\Carbon::parse($start)->addMonths(24)->toDateString(), ['start_date' => $start]);
+        $first = $make('INTFIRST', '2024-12-10');      // interim 10 Jan 2026
+        $last = $make('INTLAST', '2025-01-09');        // interim 9 Feb 2026
+        $past = $make('INTPAST', '2024-12-09');
+        $far = $make('INTFAR', '2025-01-10');
+        $done = $make('INTDONE', '2024-12-20');
+        app(\App\Services\ContractSettlementService::class)->generateQr($done, null, null, null, stage: 'interim');
+
+        Livewire::test(ListMemberContracts::class)->filterTable('stage', 'upcoming')
+            ->assertCanSeeTableRecords([$first, $last])->assertCanNotSeeTableRecords([$past, $far, $done]);
+        \Illuminate\Support\Carbon::setTestNow();
+    }
+
+    public function test_the_upcoming_filter_shows_settlement_dates_of_the_next_30_days(): void
+    {
+        \Illuminate\Support\Carbon::setTestNow('2027-01-30 10:00:00');   // 30 days on: 1 Mar 2027
+        $rd = ['type' => 'rd'];
+        $in = [
+            $this->contract([], 'UPTODAY', '9000000021', '2027-01-30'),
+            $this->contract([], 'UPLAST', '9000000022', '2027-03-01'),
+            $this->contract($rd, 'UPRD1', '9000000023', '2026-12-31'),      // settles 31 Jan
+            $this->contract($rd, 'UPRD2', '9000000024', '2027-01-31'),      // settles 28 Feb
+        ];
+        $out = [
+            $this->contract([], 'UPPAST', '9000000025', '2027-01-29'),
+            $this->contract([], 'UPFAR', '9000000026', '2027-03-02'),
+            $this->contract([], 'UPCANC', '9000000027', '2027-02-10', ['status' => 'cancelled']),
+            $this->contract($rd, 'UPRD3', '9000000028', '2026-12-29'),      // settled 29 Jan
+            $this->contract($rd, 'UPRD4', '9000000029', '2027-02-10'),      // settles 10 Mar
+        ];
+        $done = $this->contract([], 'UPDONE', '9000000030', '2027-02-10');
+        ContractSettlement::create(['member_contract_id' => $done->id, 'member_id' => $done->member_id, 'bond_id' => $done->bond_id, 'amount' => 1, 'paid_on' => '2027-01-20']);
+
+        Livewire::test(ListMemberContracts::class)->filterTable('stage', 'upcoming')
+            ->assertCanSeeTableRecords($in)->assertCanNotSeeTableRecords([...$out, $done]);
+    }
 }

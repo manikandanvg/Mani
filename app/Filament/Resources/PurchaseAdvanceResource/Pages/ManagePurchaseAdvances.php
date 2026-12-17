@@ -26,7 +26,10 @@ class ManagePurchaseAdvances extends ManageRecords
                         Notification::make()->danger()->title('Voucher not saved')->body($e->getMessage())->persistent()->send();
                         $action->halt();
                     }
-                    Notification::make()->success()->title($advance->voucher_no . ' saved')->send();
+                    Notification::make()->success()->title($advance->voucher_no . ' saved')
+                        ->actions([\Filament\Notifications\Actions\Action::make('pdf')->label('Open issue voucher')->button()
+                            ->url(route('purchase-advance.pdf', $advance), shouldOpenInNewTab: true)])
+                        ->send();
                 }),
         ];
     }

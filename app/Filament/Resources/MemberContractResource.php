@@ -128,6 +128,16 @@ class MemberContractResource extends BaseResource
                 Tables\Columns\TextColumn::make('amount')->baseMoney()->sortable(),
                 Tables\Columns\TextColumn::make('start_date')->label('Start')->date()->sortable(),
                 Tables\Columns\TextColumn::make('end_date')->label('End')->date()->sortable(),
+                // User 2026-12-17: the interim settlement of a 24-month contract (12 months + 1 month).
+                Tables\Columns\TextColumn::make('interim_date')->label('Interim date')->date()->placeholder('—')
+                    ->state(fn (MemberContract $r) => \App\Services\ContractSettlementService::interimDate($r))
+                    ->sortable(query: function (Builder $query, string $direction) {
+                        // contracts without an interim date stay at the bottom either way
+                        $ids = static::interimPlans()->keys()->map(fn ($id) => (int) $id)->implode(',') ?: '0';
+
+                        return $query->orderByRaw('CASE WHEN plan_id IN (' . $ids . ') THEN 0 ELSE 1 END')
+                            ->orderBy('start_date', $direction === 'desc' ? 'desc' : 'asc');
+                    }),
                 // Board 2026-12-09: the end date — G11 Gold Saving one month after it.
                 Tables\Columns\TextColumn::make('settlement_date')->label('Settlement date')->date()
                     ->state(fn (MemberContract $r) => $r->settlementDate())
@@ -225,6 +235,7 @@ class MemberContractResource extends BaseResource
                         'all' => 'All contracts',
                         'unsettled' => 'Expired — not settled here',
                         'closed' => 'Closed / expired contracts',
+                        'upcoming' => 'Upcoming 30 days',
                         'due' => 'Settlement due (12th month / end)',
                         'matured' => 'Matured (needs decision)',
                         'active' => 'Running contracts',
@@ -244,6 +255,7 @@ class MemberContractResource extends BaseResource
                         'force_unsettled' => $query->where('status', 'force_closed')->whereHas('closure', fn ($c) => $c->where('status', 'payable')),
                         'closed' => $query->where(fn ($w) => $w->whereIn('status', ['closed', 'matured', 'force_closed'])
                             ->orWhereDate('end_date', '<', now()->toDateString())),
+                        'upcoming' => static::settlementUpcoming($query),
                         'due' => static::settlementDue($query),
                         'matured' => $query->where('status', 'matured'),
                         'active' => $query->where('status', 'active')->whereDate('end_date', '>=', now()->toDateString()),
@@ -614,6 +626,49 @@ class MemberContractResource extends BaseResource
                 . 'Off: settled manually by Head Office (paid outside the system) — the settlement is recorded and no QR is issued.');
     }
 
+    /** The schemes with an interim settlement date: plan id => months to it (24-month gold-QR schemes: 12 + 1). */
+    protected static function interimPlans(): \Illuminate\Support\Collection
+    {
+        return \App\Models\Plan::whereNotNull('settlement_qr_pct')->whereNotNull('settlement_alloc_pct')->where('type', '!=', 'rd')
+            ->where('settlement_cycle_months', '>', 0)->whereColumn('validity_months', '>', 'settlement_cycle_months')
+            ->pluck('settlement_cycle_months', 'id')
+            ->map(fn ($cycle) => (int) $cycle + \App\Services\ContractSettlementService::INTERIM_GAP_MONTHS);
+    }
+
+    /**
+     * Not settled yet, and the "Settlement date" of the list falls within the next $days days (today
+     * included) — or the "Interim date" does and no interim settlement was made (user 2026-12-17).
+     */
+    protected static function settlementUpcoming(Builder $query, int $days = 30): Builder
+    {
+        // the last end date whose settlement date is not after $on: a month less for Gold Saving, where
+        // an end on the 31st settles on the last day of a shorter month (and the last start date, for the interim)
+        $lastEnd = function (\Illuminate\Support\Carbon $on, int $gap) {
+            $end = $on->copy()->subMonthsNoOverflow($gap);
+
+            return ($gap > 0 && $on->isLastOfMonth() ? $end->endOfMonth() : $end)->toDateString();
+        };
+        $between = fn (Builder $q, int $gap) => $q->whereDate('end_date', '>', $lastEnd(today()->subDay(), $gap))
+            ->whereDate('end_date', '<=', $lastEnd(today()->addDays($days), $gap));
+        $goldSaving = \App\Models\Plan::where('type', 'rd')->pluck('id')->all();
+        $interim = function (Builder $q) use ($lastEnd, $days) {
+            $q->whereRaw('1 = 0');
+            foreach (static::interimPlans() as $planId => $months) {
+                $q->orWhere(fn (Builder $p) => $p->where('plan_id', $planId)->where('status', 'active')->doesntHave('settlements')
+                    ->whereDate('start_date', '>', $lastEnd(today()->subDay(), $months))
+                    ->whereDate('start_date', '<=', $lastEnd(today()->addDays($days), $months)));
+            }
+        };
+
+        return $query->whereNotIn('status', ['cancelled', 'force_closed'])->whereNull('carried_into_id')
+            ->whereDoesntHave('rdSettlement')
+            ->whereDoesntHave('settlements', fn (Builder $s) => $s->where(fn ($w) => $w->whereNull('stage')->orWhere('stage', 'final')))
+            ->where(fn (Builder $w) => $w
+                ->where(fn (Builder $q) => $between($q->whereIn('plan_id', $goldSaving), \App\Services\ContractSettlementService::GOLD_SAVING_SETTLEMENT_GAP_MONTHS))
+                ->orWhere(fn (Builder $q) => $between($q->where(fn ($p) => $p->whereNull('plan_id')->orWhereNotIn('plan_id', $goldSaving)), 0))
+                ->orWhere($interim));
+    }
+
     /**
      * Gold-QR contracts with a settlement waiting (user 2026-11-15): the interim one once the
      * scheme's cycle (12th month) has passed and nothing was settled, or the final one once the
@@ -635,7 +690,8 @@ class MemberContractResource extends BaseResource
                             ->whereDoesntHave('settlements', fn (Builder $s) => $s->where('stage', 'final')));
                         if ($cycle > 0) {
                             // interim: the cycle has passed, nothing settled yet
-                            $d->orWhere(fn (Builder $i) => $i->whereDate('start_date', '<=', $today->copy()->subMonthsNoOverflow($cycle)->toDateString())
+                            $d->orWhere(fn (Builder $i) => $i->whereDate('start_date', '<=', $today->copy()
+                                ->subMonthsNoOverflow($cycle + \App\Services\ContractSettlementService::INTERIM_GAP_MONTHS)->toDateString())
                                 ->doesntHave('settlements'));
                         }
                     });
