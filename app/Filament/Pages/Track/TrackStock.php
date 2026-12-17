@@ -33,6 +33,9 @@ class TrackStock extends TrackPage
     /** The newest movements shown. */
     public const LIMIT = 500;
 
+    /** How the note of a posted correction starts (stock:fix-piece-counts, legacy:audit-approved-orders). */
+    public const CORRECTION = 'Correction — ';
+
     /** stock_movements.ref_type => what happened, in words. */
     protected const WHAT = [
         'rd_entry' => 'Gold Saving renewal', 'rd_settlement' => 'Gold Saving settlement', 'sale' => 'Sales bill',
@@ -150,12 +153,15 @@ class TrackStock extends TrackPage
             if ($after < 0) {
                 $marks[$i] = true;
             }
+            // a correction stands against the same bill / order as the wrong entry: say so, with the reason
+            // (user 2026-12-17 — it read as a second "Sales bill cancelled")
+            $correction = str_starts_with((string) $m->note, self::CORRECTION) ? mb_substr($m->note, mb_strlen(self::CORRECTION)) : null;
             $rows[] = [
                 $m->created_at?->format('d M Y H:i') ?? '—',
                 $this->dmy($m->moved_on),
                 $name($m->catalogProduct),
-                __(self::WHAT[$m->ref_type] ?? ucfirst(str_replace('_', ' ', (string) ($m->ref_type ?: $m->type)))),
-                $refs[$m->ref_type . '|' . $m->ref_id] ?? ($m->note ?: ($m->ref_id ? '#' . $m->ref_id : '—')),
+                $correction !== null ? __('Correction') : __(self::WHAT[$m->ref_type] ?? ucfirst(str_replace('_', ' ', (string) ($m->ref_type ?: $m->type)))),
+                $correction ?? $refs[$m->ref_type . '|' . $m->ref_id] ?? ($m->note ?: ($m->ref_id ? '#' . $m->ref_id : '—')),
                 $change > 0 ? $num($m, $change) : '',
                 $change < 0 ? $num($m, -$change) : '',
                 $num($m, $before),

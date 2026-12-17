@@ -141,6 +141,15 @@ class StockFixPieceCountsTest extends TestCase
         $this->assertEquals(21630, (float) $pending->fresh()->grand_total);              // 2 g × 10,000 + 5 % + 3 % GST
         $this->assertEquals(1, (float) $odd->lines()->first()->weight);                  // other item: by hand
 
+        // Track Stock names the correction and its reason
+        $this->actingAs(\App\Models\User::whereHas('roles', fn ($q) => $q->where('name', 'super_admin'))->firstOrFail());
+        $page = \Livewire\Livewire::test(\App\Filament\Pages\Track\TrackStock::class)
+            ->fillForm(['branch_id' => $this->branch->id])->call('lookup');
+        $rows = collect($page->get('sections'))->last()['rows'];
+        $row = collect($rows)->first(fn ($r) => $r[3] === 'Correction' && str_contains($r[4], '23178'));
+        $this->assertSame('Bill 23178 is due 1 piece(s), 10 were entered', $row[4]);
+        $this->assertTrue(collect($rows)->contains(fn ($r) => $r[3] === 'Sales bill cancelled' && str_contains($r[4], 'Old Cust')));
+
         $count = StockMovement::count();
         $this->artisan('stock:fix-piece-counts', ['--apply' => true])->assertSuccessful();
         $this->assertSame($count, StockMovement::count());
