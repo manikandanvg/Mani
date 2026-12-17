@@ -98,7 +98,10 @@ class BranchOrderService
     /** Build + price the restock lines from a redemption invoice. @return array{0: array, 1: float, 2: float} */
     protected function priceRedemptionLines(RedemptionInvoice $invoice): array
     {
-        $invoice->loadMissing('lines');
+        $invoice->loadMissing('lines', 'bond', 'qr');
+        // a cart copied from an OLD-system bill counts pieces, not grams (2026-12-17)
+        $billNo = $invoice->bond?->invoice_no ?? $invoice->qr?->invoice_no;
+        $cartInPieces = $billNo !== null && ! \App\Models\SalesInvoice::holdsGrams($billNo);
         $rate = LiveRate::latestFor('IN') ?? LiveRate::query()->latest('id')->first();
 
         $priced = [];
@@ -115,7 +118,8 @@ class BranchOrderService
             $qtyWeight = (float) $line->quantity * (float) $line->unit_weight;
             $weight = $cp->material === 'vessel'
                 ? (float) $line->quantity
-                : ($qtyWeight > 0 ? $qtyWeight : (float) $line->quantity);
+                : ($qtyWeight > 0 ? $qtyWeight
+                    : ($cartInPieces ? $cp->gramsFromPieces((float) $line->quantity) : (float) $line->quantity));
             if ($weight <= 0) {
                 continue;
             }

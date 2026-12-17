@@ -1023,7 +1023,7 @@ class SalesReturnService
             ->whereIn('material', ['gold', 'silver'])->get()->keyBy('id');
         // A bill made in this system ("INV-…") holds the WEIGHT in grams on its lines; a bill
         // carried over from the old system (its own number) holds the number of PIECES.
-        $inGrams = str_starts_with(strtoupper($billNo), 'INV-');
+        $inGrams = \App\Models\SalesInvoice::holdsGrams($billNo);
         foreach ($sale as $l) {
             if ($cp = $products[$l->catalog_product_id] ?? null) {
                 $billed[$cp->id] = ($billed[$cp->id] ?? 0) + ($inGrams ? $cp->piecesFromWeight((float) $l->qty) : (float) $l->qty);

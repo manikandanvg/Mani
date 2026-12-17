@@ -10,6 +10,12 @@ class SalesInvoice extends Model
 
     public const ACTIVITY_CATEGORY = 'sales';
 
+    /** Do the lines of this bill hold grams (made here, "INV-…") or pieces (old-system number)? */
+    public static function holdsGrams(?string $billNo): bool
+    {
+        return str_starts_with(strtoupper(trim((string) $billNo)), 'INV-');
+    }
+
     protected $casts = [
         'date' => 'date',
         'cross_total' => 'decimal:2',

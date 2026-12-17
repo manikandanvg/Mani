@@ -335,8 +335,8 @@ class SalesCancelService
     /**
      * What the bill took out of the branch stock: catalog_product_id => pieces (cash: rupees).
      * Bills written after 2026-11 carry their stock movements with ref_id = invoice id, so the
-     * exact quantity is known; older bills fall back to the sale lines (weight → pieces via the
-     * catalog unit weight). What a cash wallet paid never came out of the cash stock (user
+     * exact quantity is known; older bills fall back to the sale lines (SaleLine::pieces — an
+     * old-system bill already counts pieces there). What a cash wallet paid never came out of the cash stock (user
      * 2026-12-06), so it is not in the list; of a PARTIAL payment only the branch-cash balance is.
      *
      * @return array<int, float>
@@ -354,9 +354,7 @@ class SalesCancelService
                 if (! $line->catalog_product_id || ((float) $invoice->wallet_paid > 0 && $line->material === 'cash')) {
                     continue;
                 }
-                $cp = CatalogProduct::withTrashed()->find($line->catalog_product_id);
-                $pieces = $cp ? $cp->piecesFromWeight((float) $line->qty) : (float) $line->qty;
-                $out[$line->catalog_product_id] = ($out[$line->catalog_product_id] ?? 0) + $pieces;
+                $out[$line->catalog_product_id] = ($out[$line->catalog_product_id] ?? 0) + $line->pieces();
             }
         }
 

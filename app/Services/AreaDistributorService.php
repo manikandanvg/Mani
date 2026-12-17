@@ -3,7 +3,6 @@
 namespace App\Services;
 
 use App\Models\Branch;
-use App\Models\CatalogProduct;
 use App\Models\Member;
 use App\Models\Plan;
 use App\Models\SalesInvoice;
@@ -153,9 +152,7 @@ class AreaDistributorService
             if (! $line->catalog_product_id) {
                 continue;
             }
-            $cp = CatalogProduct::withTrashed()->find($line->catalog_product_id);
-            $out[$line->catalog_product_id] = ($out[$line->catalog_product_id] ?? 0)
-                + ($cp ? $cp->piecesFromWeight((float) $line->qty) : (float) $line->qty);
+            $out[$line->catalog_product_id] = ($out[$line->catalog_product_id] ?? 0) + $line->pieces();
         }
 
         return $out;
