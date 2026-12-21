@@ -187,7 +187,25 @@ class RedemptionInvoiceResource extends BaseResource
             && $record->expo_sale_id === null
             && $record->restockOrder === null
             && ! static::restockedInLegacy($record)
-            && ! static::isCustomized($record);
+            && ! static::isCustomized($record)
+            && static::copyOf($record) === null;
+    }
+
+    /** @var array<int, ?RedemptionInvoice> per-request memo of copyOf() */
+    protected static array $copies = [];
+
+    /** Board 2026-12-21: the old system saved this redemption more than once — the original it is a copy of. */
+    public static function copyOf(RedemptionInvoice $record): ?RedemptionInvoice
+    {
+        if ($record->legacy_restock === null) {
+            return null;
+        }
+
+        if (! array_key_exists($record->id, static::$copies)) {
+            static::$copies[$record->id] = BranchOrderService::duplicateOf($record);
+        }
+
+        return static::$copies[$record->id];
     }
 
     /** Legacy tbl_qrsalesinvoice.paymenttype ORDERED / APPROVED = the dealer already bought the stock back. */
@@ -296,6 +314,12 @@ class RedemptionInvoiceResource extends BaseResource
         }
         if ($record->restockOrder === null && static::restockedInLegacy($record)) {
             return 'Re-Stocked';   // bought back from HQ in legacy (ORDERED / APPROVED there)
+        }
+        if ($record->restockOrder === null && ($original = static::copyOf($record)) !== null) {
+            return 'Copy of ' . $original->invoice_no . ' — no restock';
+        }
+        if ($record->restockOrder?->status === 'approved' && $record->restockOrder->stock_given_manually) {
+            return 'Given manually';
         }
 
         return match ($record->restockOrder?->status) {

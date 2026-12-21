@@ -234,6 +234,7 @@ class StockFixPieceCounts extends Command
     {
         return BranchOrderRequest::with(['lines', 'redemptionInvoice.lines', 'redemptionInvoice.bond', 'redemptionInvoice.qr'])
             ->where('source', BranchOrderService::SOURCE_REDEMPTION)->where('status', $status)->whereNotNull('redemption_invoice_id')
+            ->where('stock_given_manually', false)   // closed as given manually: it added nothing, by design
             ->when($this->option('branch'), fn ($q, $id) => $q->where('branch_id', (int) $id))->orderBy('id')->get()
             ->filter(fn ($o) => $o->redemptionInvoice !== null)->keyBy('id');
     }

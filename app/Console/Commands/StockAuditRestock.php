@@ -79,7 +79,7 @@ class StockAuditRestock extends Command
 
         // ── order requests + their stock movements ──
         $orders = DB::table('branch_order_requests')->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
-            ->get(['id', 'request_no', 'source', 'status', 'branch_id', 'redemption_invoice_id', 'created_at', 'approved_at', 'grand_total'])->keyBy('id');
+            ->get(['id', 'request_no', 'source', 'status', 'branch_id', 'redemption_invoice_id', 'created_at', 'approved_at', 'grand_total', 'stock_given_manually'])->keyBy('id');
         $lineCount = DB::table('branch_order_lines')->whereNotNull('catalog_product_id')->selectRaw('order_request_id, count(*) n')
             ->groupBy('order_request_id')->pluck('n', 'order_request_id');
         // per order + product: pieces the buyer got (purchase + undo adjustments at the buyer's branch)
@@ -95,7 +95,7 @@ class StockAuditRestock extends Command
 
         // ── 2. approved orders that never moved stock ──
         $noMove = $orders->filter(fn ($o) => in_array($o->status, ['approved', 'delivered', 'billed'], true) && $o->source !== 'customize'
-            && ($lineCount[$o->id] ?? 0) > 0 && ! isset($in[$o->id]))
+            && ! $o->stock_given_manually && ($lineCount[$o->id] ?? 0) > 0 && ! isset($in[$o->id]))
             ->map(fn ($o) => [$o->request_no, $o->source, $bName($o->branch_id), $o->approved_at, (float) $o->grand_total])->values()->all();
         $problems += $this->check('2. Approved orders that added NO stock to the branch', count($noMove),
             ['Order', 'Type', 'Branch', 'Approved at', 'Order value'], $noMove, 'approved-without-stock');
@@ -130,8 +130,8 @@ class StockAuditRestock extends Command
         $approvedNew = 0;
         $oldRestock = [];
         foreach ($orders as $o) {
-            if (! $o->redemption_invoice_id || $o->status !== 'approved') {
-                continue;
+            if (! $o->redemption_invoice_id || $o->status !== 'approved' || $o->stock_given_manually) {
+                continue;   // closed as "given manually" (board 2026-12-21): no stock was added, by design
             }
             $got = $in[$o->id] ?? [];
             if (! isset($out[$o->redemption_invoice_id])) {

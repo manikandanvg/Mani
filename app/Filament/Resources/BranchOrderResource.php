@@ -170,7 +170,7 @@ class BranchOrderResource extends BaseResource
                     ->color(fn (BranchOrderRequest $r) => str_contains((string) $r->urnNote(), 'SHARED') ? 'warning' : null),
                 Tables\Columns\TextColumn::make('status')->badge()
                     ->formatStateUsing(fn ($state, BranchOrderRequest $r) => match ($state) {
-                        'approved' => $r->isCustomize() ? 'Accepted' : 'Approved',
+                        'approved' => $r->isCustomize() ? 'Accepted' : ($r->stock_given_manually ? 'Given manually' : 'Approved'),
                         'in_transit' => 'In transit', default => ucfirst((string) $state),
                     })
                     ->color(fn ($state) => match ($state) {
@@ -261,17 +261,43 @@ class BranchOrderResource extends BaseResource
                     // The payment proof (receipt / bank slip) is shown right in the
                     // confirmation so the approver checks it before approving.
                     ->modalContent(fn (BranchOrderRequest $r) => view('filament.modals.order-attachments', ['record' => $r]))
+                    // Board 2026-12-21: the branch had this stock by hand already — close the order, add nothing.
+                    ->form(fn (BranchOrderRequest $r) => $r->isRestock() && static::hqApprover() ? [
+                        Forms\Components\Checkbox::make('given_manually')->label('Stock already given manually — do not add stock'),
+                    ] : [])
                     ->visible(fn (BranchOrderRequest $r) => $r->status === 'pending' && ! $r->isCustomize() && static::canDecide($r))
-                    ->action(function (BranchOrderRequest $r) {
+                    ->action(function (BranchOrderRequest $r, array $data) {
+                        $manual = ! empty($data['given_manually']);
                         try {
-                            app(BranchOrderService::class)->approve($r);
+                            app(BranchOrderService::class)->approve($r, null, $manual);
                         } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
                             Notification::make()->danger()->title('Cannot approve')->body($e->getMessage())->persistent()->send();
 
                             return;
                         }
-                        Notification::make()->success()->title($r->request_no . ' approved')->send();
+                        Notification::make()->success()->title($r->request_no . ($manual ? ' closed — given manually, no stock added' : ' approved'))->send();
                     }),
+                // Board 2026-12-21: an approved restock given twice / wrongly is taken back by Head Office.
+                Tables\Actions\Action::make('undo_restock')
+                    ->label('Undo restock')
+                    ->icon('heroicon-m-arrow-uturn-left')->color('danger')
+                    ->modalHeading(fn (BranchOrderRequest $r) => 'Undo restock ' . $r->request_no)
+                    ->modalDescription(fn (BranchOrderRequest $r) => $r->stock_given_manually
+                        ? 'This order was closed as given manually — it added no stock. It is cancelled.'
+                        : 'The stock this order added is taken back from ' . ($r->branch?->name ?? 'the branch') . ' and the order is cancelled.')
+                    ->form([
+                        Forms\Components\Textarea::make('reason')->label('Reason')->rows(2)->required()->maxLength(400),
+                        Forms\Components\Checkbox::make('allow_negative')->label('Take it back even below zero'),
+                        Forms\Components\Checkbox::make('reopen')->label('Let the branch raise this restock again')
+                            ->visible(fn (BranchOrderRequest $r) => $r->redemption_invoice_id !== null),
+                    ])
+                    ->modalSubmitActionLabel('Undo restock')
+                    ->visible(fn (BranchOrderRequest $r) => $r->status === 'approved' && $r->isRestock() && ! $r->isCustomize()
+                        && static::hqApprover() && ! auth()->user()?->isSupport())
+                    ->action(fn (BranchOrderRequest $r, array $data) => static::notify(
+                        fn () => app(BranchOrderService::class)->undoRestock($r, auth()->user(), $data['reason'] ?? null,
+                            ! empty($data['allow_negative']), ! empty($data['reopen'])),
+                        $r->request_no . ' undone — stock taken back')),
                 // Board 2026-11-15: a rejection must say WHY — the reason is kept on the order,
                 // written to the activity log and pushed to the dealer (app + inbox).
                 Tables\Actions\Action::make('reject')

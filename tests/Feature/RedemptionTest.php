@@ -233,6 +233,153 @@ class RedemptionTest extends TestCase
         $this->assertEquals('passed', $invoice->fresh()->payment_mode);
     }
 
+    /** A redeemed invoice of 20 × 1 g at a branch that held 100 (now 80). @return array{0: Branch, 1: CatalogProduct, 2: \App\Models\RedemptionInvoice} */
+    protected function redeemedTwenty(string $tag): array
+    {
+        $branch = Branch::create(['name' => 'Branch ' . $tag, 'country' => 'IN', 'level' => 'reseller', 'is_active' => true]);
+        $member = $this->member('M' . $tag);
+        $bond = Bond::create(['member_id' => $member->id, 'plan_id' => $this->plan('5' . $tag, 'digital')->id, 'branch_id' => $branch->id, 'bond_date' => now(), 'value' => 50000, 'invoice_no' => 'INV-' . $tag, 'status' => 'active']);
+        $cp = $this->gold('G' . $tag);
+        Stock::create(['branch_id' => $branch->id, 'catalog_product_id' => $cp->id, 'quantity' => 100]);
+        $qr = RedeemableQr::create(['bond_id' => $bond->id, 'member_id' => $member->id, 'branch_id' => $branch->id, 'invoice_no' => 'INV-' . $tag, 'qr_code' => 'QR' . $tag, 'qr_mode' => 'cash', 'cash_worth' => 50000, 'status' => 'pending']);
+        $svc = app(RedemptionService::class);
+        $svc->generateOtp($qr);
+        $invoice = $svc->redeem([
+            'qr_code' => 'QR' . $tag, 'branch_id' => $branch->id, 'otp' => $qr->fresh()->otp,
+            'lines' => [['catalog_product_id' => $cp->id, 'unit_weight' => 1, 'quantity' => 20]],
+        ]);
+
+        return [$branch, $cp, $invoice];
+    }
+
+    protected function held(Branch $branch, CatalogProduct $cp): float
+    {
+        return (float) Stock::where('branch_id', $branch->id)->where('catalog_product_id', $cp->id)->value('quantity');
+    }
+
+    /** Board 2026-12-21: Head Office ticks "Stock already given manually" — approved, nothing added. */
+    public function test_restock_approved_as_given_manually_adds_no_stock(): void
+    {
+        [$branch, $cp, $invoice] = $this->redeemedTwenty('71');
+        $orders = app(BranchOrderService::class);
+        $request = $orders->createFromRedemption($invoice, null);
+
+        $orders->approve($request, null, true);
+
+        $this->assertEquals('approved', $request->fresh()->status);
+        $this->assertTrue((bool) $request->fresh()->stock_given_manually);
+        $this->assertEquals(80, $this->held($branch, $cp));
+        $this->assertEquals('passed', $invoice->fresh()->payment_mode);
+        $this->assertEquals(0, \App\Models\StockMovement::where('ref_type', 'branch_order')->where('ref_id', $request->id)->count());
+    }
+
+    /** Board 2026-12-21: an approved restock is taken back — stock reversed, order cancelled, no second raise. */
+    public function test_an_approved_restock_is_undone_and_cannot_be_raised_again(): void
+    {
+        [$branch, $cp, $invoice] = $this->redeemedTwenty('72');
+        $orders = app(BranchOrderService::class);
+        $request = $orders->createFromRedemption($invoice, null);
+        $orders->approve($request);
+        $this->assertEquals(100, $this->held($branch, $cp));
+
+        // the branch already used most of it: refused, unless Head Office lets it go below zero
+        Stock::where('branch_id', $branch->id)->where('catalog_product_id', $cp->id)->update(['quantity' => 5]);
+        try {
+            $orders->undoRestock($request, null, 'given twice');
+            $this->fail('expected the undo to be refused');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            $this->assertEquals(422, $e->getStatusCode());
+        }
+        $this->assertEquals('approved', $request->fresh()->status);
+        $this->assertEquals(5, $this->held($branch, $cp));
+
+        Stock::where('branch_id', $branch->id)->where('catalog_product_id', $cp->id)->update(['quantity' => 100]);
+        $orders->undoRestock($request, null, 'given twice');
+        $this->assertEquals(80, $this->held($branch, $cp));
+        $this->assertEquals('cancelled', $request->fresh()->status);
+        $this->assertEquals('pending', $invoice->fresh()->payment_mode);
+        $this->assertStringContainsString('given twice', (string) $request->fresh()->decision_note);
+
+        // undone twice = nothing more happens; and the invoice stays closed for a new restock
+        foreach ([fn () => $orders->undoRestock($request, null, 'again'), fn () => $orders->createFromRedemption($invoice->fresh(), null)] as $attempt) {
+            try {
+                $attempt();
+                $this->fail('expected a refusal');
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                $this->assertEquals(422, $e->getStatusCode());
+            }
+        }
+        $this->assertEquals(80, $this->held($branch, $cp));
+    }
+
+    public function test_an_undone_restock_can_be_reopened_and_taken_below_zero(): void
+    {
+        [$branch, $cp, $invoice] = $this->redeemedTwenty('73');
+        $orders = app(BranchOrderService::class);
+        $request = $orders->createFromRedemption($invoice, null);
+        $orders->approve($request);
+        Stock::where('branch_id', $branch->id)->where('catalog_product_id', $cp->id)->update(['quantity' => 5]);
+
+        $orders->undoRestock($request, null, 'wrong order', allowNegative: true, reopen: true);
+
+        $this->assertEquals(-15, $this->held($branch, $cp));
+        $this->assertNull($request->fresh()->redemption_invoice_id);
+        $again = $orders->createFromRedemption($invoice->fresh(), null);
+        $this->assertEquals('pending', $again->status);
+    }
+
+    /** Board 2026-12-21: the old system saved a redemption three times — only the first copy is restocked. */
+    public function test_a_copy_of_an_old_system_redemption_is_never_restocked(): void
+    {
+        [$branch, $cp, $invoice] = $this->redeemedTwenty('74');
+        $invoice->forceFill(['legacy_restock' => 'pending', 'payment_reference' => 'OLDQR74', 'redeemable_qr_id' => null])->save();
+        $copies = [];
+        foreach (['9001', '9002'] as $no) {
+            $copy = $invoice->replicate()->fill(['invoice_no' => $no]);
+            $copy->save();
+            foreach ($invoice->lines as $line) {
+                $line->replicate()->fill(['redemption_invoice_id' => $copy->id])->save();
+            }
+            $copies[] = $copy;
+        }
+        $orders = app(BranchOrderService::class);
+
+        $this->assertNull(BranchOrderService::duplicateOf($invoice->fresh()));
+        $this->assertEquals($invoice->id, BranchOrderService::duplicateOf($copies[1])->id);
+        try {
+            $orders->createFromRedemption($copies[0], null);
+            $this->fail('expected the copy to be refused');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            $this->assertStringContainsString('copy of invoice', $e->getMessage());
+        }
+
+        // an order raised for a copy before the rule: it cannot be approved, and the command clears it
+        $first = $orders->createFromRedemption($invoice->fresh(), null);
+        $stale = BranchOrderRequest::create(['request_no' => 'ORD-STALE', 'source' => 'redemption', 'source_ref' => $copies[0]->id,
+            'redemption_invoice_id' => $copies[0]->id, 'branch_id' => $branch->id, 'status' => 'pending', 'payment_type' => 'cash']);
+        $given = BranchOrderRequest::create(['request_no' => 'ORD-GIVEN', 'source' => 'redemption', 'source_ref' => $copies[1]->id,
+            'redemption_invoice_id' => $copies[1]->id, 'branch_id' => $branch->id, 'status' => 'approved', 'payment_type' => 'cash']);
+        Stock::where('branch_id', $branch->id)->where('catalog_product_id', $cp->id)->increment('quantity', 20);
+        \App\Models\StockMovement::create(['branch_id' => $branch->id, 'catalog_product_id' => $cp->id, 'type' => 'purchase', 'qty_change' => 20,
+            'balance_after' => 100, 'ref_type' => 'branch_order', 'ref_id' => $given->id, 'moved_on' => now()->toDateString()]);
+        try {
+            $orders->approve($stale);
+            $this->fail('expected the approval of a copy to be refused');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            $this->assertEquals(422, $e->getStatusCode());
+        }
+
+        $this->artisan('restock:fix-duplicates')->assertSuccessful();
+        $this->assertEquals('pending', $stale->fresh()->status);
+        $this->assertEquals(100, $this->held($branch, $cp));
+
+        $this->artisan('restock:fix-duplicates', ['--apply' => true])->assertSuccessful();
+        $this->assertEquals('cancelled', $stale->fresh()->status);
+        $this->assertEquals('cancelled', $given->fresh()->status);
+        $this->assertEquals(80, $this->held($branch, $cp));
+        $this->assertEquals('pending', $first->fresh()->status);   // the original keeps its order
+    }
+
     /** Mode A (metal-purchase): redeem moves no stock, but a re-order CAN still be raised,
      *  using the redemption line quantity as-is (unit_weight is not recorded for Mode A). */
     public function test_mode_a_redemption_can_raise_restock_using_line_quantity(): void

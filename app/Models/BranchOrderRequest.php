@@ -27,7 +27,15 @@ class BranchOrderRequest extends Model
         'delivered_at' => 'datetime',
         'no_of_items' => 'integer',
         'approved_at' => 'datetime',
+        'stock_given_manually' => 'boolean',
     ];
+
+    /** A restock of stock a branch gave out on a redemption — raised here (ORD-) or carried over from the old system (LEG-). */
+    public function isRestock(): bool
+    {
+        return $this->redemption_invoice_id !== null
+            || in_array($this->source, [\App\Services\BranchOrderService::SOURCE_REDEMPTION, \App\Services\BranchOrderService::SOURCE_LEGACY], true);
+    }
 
     public function attachments()
     {

@@ -820,22 +820,37 @@ class BranchOrderService
      * carry no goods transfer. When no seller is configured (buyer sources direct from HQ)
      * the stock is simply added, as before.
      */
-    public function approve(BranchOrderRequest $request, ?int $approverId = null): void
+    /**
+     * $givenManually (board 2026-12-21): Head Office already handed this stock to the branch outside
+     * the system (old-system days, never reported). The order is closed as approved and NOTHING is
+     * added to the branch — nor taken from a supplier. Head Office only, restock orders only.
+     */
+    public function approve(BranchOrderRequest $request, ?int $approverId = null, bool $givenManually = false): void
     {
-        DB::transaction(function () use ($request, $approverId) {
+        DB::transaction(function () use ($request, $approverId, $givenManually) {
+            // two approvers on the same order: the second waits here and finds it decided
+            $request = $request->setRawAttributes(
+                BranchOrderRequest::whereKey($request->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
             abort_unless($request->status === 'pending', 422, 'Only pending requests can be approved.');
             // Customized orders travel the ladder and are ACCEPTED by HQ (CustomizeOrderService).
             abort_if($request->source === self::SOURCE_CUSTOMIZE, 422,
                 'Customized orders are forwarded up the chain and accepted by Head Office — use Forward / Accept.');
             $approverId = $approverId ?? auth()->id();
             $this->assertMayDecide($request, $approverId);
+            if ($givenManually) {
+                abort_unless($request->isRestock(), 422, '"Stock already given manually" is for restock orders only.');
+                abort_if(($approver = $approverId ? User::find($approverId) : null) && $approver->isDistributor(), 403,
+                    'Only Head Office can close an order as given manually.');
+            }
             // Restock of a redemption: the QR data is verified before the approval (user 2026-11-20).
-            if ($request->source === self::SOURCE_REDEMPTION && ($redemption = $request->redemptionInvoice)) {
+            // An old-system (LEG-) restock is checked too: a copy of a redemption gets no stock.
+            if ($request->isRestock() && ($redemption = $request->redemptionInvoice)) {
                 $this->assertNotRedeemedBefore($redemption);
                 // 2026-12-06: the 20 % rule is checked AGAIN here — a bill made to open the lock and
                 // cancelled after the order was raised no longer counts. Orders raised before the
                 // rule (2026-12-05) are approved as before.
-                if ($request->created_at && $request->created_at->gte(Carbon::parse(self::RESTOCK_RULE_FROM))) {
+                if ($request->source === self::SOURCE_REDEMPTION && ! $givenManually
+                    && $request->created_at && $request->created_at->gte(Carbon::parse(self::RESTOCK_RULE_FROM))) {
                     self::forgetRestockHolds();
                     abort_if(($hold = self::restockHold($request->branch_id)) !== null, 422, (string) ($hold['message'] ?? ''));
                 }
@@ -848,7 +863,7 @@ class BranchOrderService
             $seller = $request->source === self::SOURCE_BRANCH_SALES ? null : $request->branch?->orderSupplier();
             $today = Carbon::now()->toDateString();
 
-            foreach ($request->lines as $line) {
+            foreach ($givenManually ? [] : $request->lines as $line) {
                 if (! $line->catalog_product_id) {
                     continue;
                 }
@@ -897,6 +912,7 @@ class BranchOrderService
 
             $request->update([
                 'status' => 'approved',
+                'stock_given_manually' => $givenManually,
                 'approved_by' => $approverId,
                 'approved_at' => Carbon::now(),
             ]);
@@ -906,6 +922,15 @@ class BranchOrderService
             if ($request->source === self::SOURCE_REDEMPTION && $request->source_ref) {
                 RedemptionInvoice::whereKey($request->source_ref)->update(['payment_mode' => 'passed']);
             }
+
+            if ($givenManually) {
+                \App\Services\Activity\ActivityLogger::log('orders', 'approved_given_manually',
+                    'Order ' . $request->request_no . ' closed as GIVEN MANUALLY — approved, no stock added', [
+                        'subject' => $request,
+                        'details' => ['order' => $request->request_no, 'branch_id' => $request->branch_id,
+                            'grand_total' => (float) $request->grand_total, 'by' => $approverId],
+                    ]);
+            }
         });
 
         // Order-approved acknowledgement to the ordering dealer (board 2026-08-11).
@@ -914,13 +939,137 @@ class BranchOrderService
         \App\Services\Push\Notifier::to(
             Branch::find($request->branch_id)?->distributorUser?->memberAccount,
             'order',
-            ($customize ? 'Customize order accepted — ' : ($allocated ? 'Stock allocated by Head Office — ' : 'Stock order approved — ')) . $request->request_no,
+            ($customize ? 'Customize order accepted — ' : ($allocated ? 'Stock allocated by Head Office — ' : ($givenManually ? 'Stock order closed — ' : 'Stock order approved — '))) . $request->request_no,
             $customize
                 ? 'Your supplier accepted your customised order of ₹' . \App\Support\Money::group((float) $request->grand_total) . '.'
-                : ($allocated ? 'Head Office allocated stock worth ₹' : 'Head Office approved your order of ₹') . \App\Support\Money::group((float) $request->grand_total)
-                    . '. The stock has been added to your branch.',
+                : ($givenManually
+                    ? 'Head Office closed your order of ₹' . \App\Support\Money::group((float) $request->grand_total)
+                        . ': this stock was already handed to your branch, so nothing was added.'
+                    : ($allocated ? 'Head Office allocated stock worth ₹' : 'Head Office approved your order of ₹') . \App\Support\Money::group((float) $request->grand_total)
+                        . '. The stock has been added to your branch.'),
             route: '/stock-orders/' . $request->id,
         );
+    }
+
+    /**
+     * Board 2026-12-21: Head Office takes an APPROVED restock back — it was given twice, given for
+     * a copy of a redemption, or the branch had the stock by hand already. Every stock entry the
+     * order made (its corrections included) is reversed: the branch gives the pieces back, a
+     * supplier that shipped them gets them back. The order ends "cancelled" with the reason, and
+     * the redemption invoice can NOT be restocked again — unless $reopen, which frees the invoice
+     * so the branch may raise a fresh order.
+     *
+     * A branch that already sold the pieces would go below zero: refused, unless $allowNegative
+     * (the branch then owes that stock and tops it up through an order).
+     *
+     * @return array<int, array{branch_id:int, catalog_product_id:int, change:float, balance:float}>
+     */
+    public function undoRestock(BranchOrderRequest $request, ?User $by = null, ?string $reason = null, bool $allowNegative = false, bool $reopen = false, bool $notify = true): array
+    {
+        $by ??= auth()->user();
+        abort_if($by && ($by->isDistributor() || $by->isSupport()), 403, 'Only Head Office can undo a restock.');
+        $reason = mb_substr(trim((string) $reason), 0, 400);
+        abort_if($reason === '', 422, 'Give the reason for undoing this restock.');
+
+        $changes = DB::transaction(function () use ($request, $by, $reason, $allowNegative, $reopen) {
+            $order = BranchOrderRequest::whereKey($request->id)->lockForUpdate()->firstOrFail();
+            abort_unless($order->status === 'approved', 422, 'Only an approved order can be undone — this one is ' . $order->status . '.');
+            abort_unless($order->isRestock(), 422, 'Only a restock order can be undone here.');
+            $invoice = $order->redemption_invoice_id ? RedemptionInvoice::withTrashed()->find($order->redemption_invoice_id) : null;
+
+            $changes = [];
+            $net = StockMovement::whereIn('ref_type', ['branch_order', 'branch_order_undo'])->where('ref_id', $order->id)
+                ->selectRaw('branch_id, catalog_product_id, SUM(qty_change) AS q')->groupBy('branch_id', 'catalog_product_id')->get();
+            foreach ($net as $m) {
+                $back = round((float) $m->q, 4);   // what the order left in (+) or took out of (−) this branch
+                if (abs($back) < 0.0001) {
+                    continue;
+                }
+                $stock = Stock::where('branch_id', $m->branch_id)->where('catalog_product_id', $m->catalog_product_id)
+                    ->where('order_line_id', 0)->lockForUpdate()->first()
+                    ?? Stock::create(['branch_id' => $m->branch_id, 'catalog_product_id' => $m->catalog_product_id, 'order_line_id' => 0, 'quantity' => 0]);
+                $held = (float) $stock->quantity;
+                abort_if(! $allowNegative && $back > 0 && $held + 1e-6 < $back, 422, sprintf(
+                    '%s holds %s of %s, but %s must be taken back — the stock of this order is already used. Tick "Take it back even below zero" to go ahead.',
+                    Branch::find($m->branch_id)?->name ?? 'The branch', self::plain($held),
+                    \App\Support\Translatable::pick(CatalogProduct::withTrashed()->find($m->catalog_product_id)?->name) ?? 'an item', self::plain($back)));
+                $stock->decrement('quantity', $back);
+                $balance = (float) $stock->fresh()->quantity;
+                StockMovement::create([
+                    'branch_id' => $m->branch_id,
+                    'catalog_product_id' => $m->catalog_product_id,
+                    'type' => 'adjustment',
+                    'qty_change' => -$back,
+                    'balance_after' => $balance,
+                    'ref_type' => 'branch_order_undo',
+                    'ref_id' => $order->id,
+                    'note' => mb_substr('Restock ' . $order->request_no . ' undone — ' . $reason, 0, 250),
+                    'moved_on' => Carbon::now()->toDateString(),
+                    'created_by' => $by?->id,
+                ]);
+                $changes[] = ['branch_id' => (int) $m->branch_id, 'catalog_product_id' => (int) $m->catalog_product_id, 'change' => -$back, 'balance' => $balance];
+            }
+
+            $order->update(array_merge([
+                'status' => 'cancelled',
+                'cancelled_at' => Carbon::now(),
+                'undone_by' => $by?->id,
+                'decision_note' => mb_substr('Restock undone — ' . $reason, 0, 500),
+            ], $reopen ? [
+                // frees the invoice: "Raise restock order" is offered on it again
+                'redemption_invoice_id' => null,
+                'source_ref' => $order->source === self::SOURCE_REDEMPTION ? null : $order->source_ref,
+                'payment_remarks' => trim((string) $order->payment_remarks . ' · was the restock of invoice ' . ($invoice?->invoice_no ?? '#' . $order->redemption_invoice_id)),
+            ] : []));
+
+            // a new-system redemption waits for its stock again
+            if ($invoice && $invoice->legacy_restock === null && $order->source === self::SOURCE_REDEMPTION) {
+                $invoice->forceFill(['payment_mode' => 'pending'])->save();
+            }
+
+            \App\Services\Activity\ActivityLogger::log('orders', 'restock_undone',
+                'Restock ' . $order->request_no . ' UNDONE — ' . $reason . ($reopen ? ' (the invoice may be restocked again)' : ''), [
+                    'subject' => $order,
+                    'details' => ['order' => $order->request_no, 'branch_id' => $order->branch_id, 'invoice' => $invoice?->invoice_no,
+                        'given_manually' => (bool) $order->stock_given_manually, 'reopened' => $reopen, 'stock' => $changes],
+                ]);
+
+            return $changes;
+        });
+
+        // $notify = false: the bulk command (and its dry run, which rolls everything back) tells nobody
+        if ($notify && ! app()->runningUnitTests()) {
+            \App\Services\Push\Notifier::to(
+                Branch::find($request->branch_id)?->distributorUser?->memberAccount,
+                'order',
+                'Restock taken back — ' . $request->request_no,
+                'Head Office undid restock order ' . $request->request_no . ' and took its stock back. Reason: ' . $reason,
+                route: '/stock-orders/' . $request->id,
+            );
+        }
+
+        return $changes;
+    }
+
+    protected static function plain(float $n): string
+    {
+        return rtrim(rtrim(number_format($n, 4, '.', ''), '0'), '.') ?: '0';
+    }
+
+    /**
+     * The old system saved some redemptions two to six times (the same bill and the same QR code,
+     * one click each) and every copy was imported as its own invoice. The EARLIEST is the
+     * redemption; a later copy gave out nothing more and is never restocked (board 2026-12-21).
+     * Returns the original this invoice is a copy of, or null.
+     */
+    public static function duplicateOf(RedemptionInvoice $invoice): ?RedemptionInvoice
+    {
+        if ($invoice->legacy_restock === null || ! $invoice->bond_id || blank($invoice->payment_reference)) {
+            return null;
+        }
+
+        return RedemptionInvoice::whereNotNull('legacy_restock')->where('bond_id', $invoice->bond_id)
+            ->where('payment_reference', $invoice->payment_reference)->where('id', '<', $invoice->id)->orderBy('id')->first();
     }
 
     /**
@@ -933,6 +1082,10 @@ class BranchOrderService
         $qr = $invoice->legacy_restock === null ? $invoice->qr : null;   // an old-system redemption is the original
         $why = $qr ? app(\App\Services\Redeem\RedemptionService::class)->redeemedBefore($qr, $invoice) : null;
         abort_if($why !== null, 422, 'Redemption ' . $invoice->invoice_no . ' is a duplicate — no stock can be claimed for it. ' . $why);
+        // … unless the old system saved it more than once: only the first copy is the redemption
+        $original = self::duplicateOf($invoice);
+        abort_if($original !== null, 422, 'Redemption ' . $invoice->invoice_no . ' is a copy of invoice ' . $original?->invoice_no
+            . ' (the same QR, saved more than once in the old system) — no stock can be claimed for it.');
     }
 
     /** Hard gate behind the Approve / Reject buttons (complaint 2026-11-11). */
