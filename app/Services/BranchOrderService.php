@@ -262,17 +262,46 @@ class BranchOrderService
         return $urn === '' ? null : mb_substr($urn, 0, 60);
     }
 
+    /**
+     * What two URNs are COMPARED by (user 2026-12-21): letters and numbers only, upper case,
+     * leading zeros dropped — "633564917808", "0633564917808" and "6335-6491 7808" are one payment.
+     * Stored beside the URN as typed (urn_key).
+     */
+    public static function urnKey(?string $urn): ?string
+    {
+        $key = ltrim((string) preg_replace('/[^A-Z0-9]/', '', strtoupper((string) $urn)), '0');
+
+        return $key === '' ? null : mb_substr($key, 0, 60);
+    }
+
+    /** Why this text is no bank reference, or null: letters and numbers only (spaces / hyphens are ignored), with a number in it. */
+    public static function urnFormatProblem(?string $urn): ?string
+    {
+        $urn = static::normalizeUrn($urn);
+        if ($urn === null) {
+            return null;
+        }
+        if (! preg_match('/^[A-Z0-9 \-]+$/', $urn)) {
+            return 'URN number: use only letters and numbers.';
+        }
+        if (static::urnKey($urn) === null || ! preg_match('/\d/', $urn)) {
+            return 'URN number ' . $urn . ' is not a bank reference number — enter the number of the payment.';
+        }
+
+        return null;
+    }
+
     /** Rounding slack (₹) when orders are measured against the amount paid on a URN. */
     public const URN_TOLERANCE = 1.0;
 
     /** Standing (not rejected / cancelled) orders that carry this URN. A rejected order frees its share. */
     public static function urnOrders(?string $urn, bool $lock = false)
     {
-        $urn = static::normalizeUrn($urn);
-        if ($urn === null) {
+        $key = static::urnKey($urn);
+        if ($key === null) {
             return collect();
         }
-        $q = BranchOrderRequest::where('urn_no', $urn)->whereNotIn('status', ['rejected', 'cancelled'])->orderBy('id');
+        $q = BranchOrderRequest::where('urn_key', $key)->whereNotIn('status', ['rejected', 'cancelled'])->orderBy('id');
 
         return $lock ? $q->lockForUpdate()->get() : $q->get();
     }
@@ -289,6 +318,9 @@ class BranchOrderService
         $urn = static::normalizeUrn($urn);
         if ($urn === null) {
             return null;
+        }
+        if ($why = static::urnFormatProblem($urn)) {
+            return $why;
         }
         $orders = static::urnOrders($urn, $lock);
         $first = $orders->first();
@@ -1143,19 +1175,25 @@ class BranchOrderService
      */
     public function reject(BranchOrderRequest $request, ?int $approverId = null, ?string $reason = null): void
     {
-        abort_unless($request->status === 'pending', 422, 'Only pending requests can be rejected.');
-        if (! $request->isCustomize()) {
-            $this->assertMayDecide($request, $approverId ?? auth()->id());
-        }
         $reason = filled($reason) ? mb_substr(trim((string) $reason), 0, 500) : null;
-        $request->update([
-            'status' => 'rejected',
-            'approved_by' => $approverId ?? auth()->id(),
-            'approved_at' => Carbon::now(),
-            'decision_note' => $reason,
-        ]);
+        // 2026-12-21: decided under a row lock, refund in the same transaction — two rejects (or a
+        // reject racing an approve) on one order can no longer refund twice / refund an approved order
+        $refunded = DB::transaction(function () use ($request, $approverId, $reason) {
+            $request->setRawAttributes(
+                BranchOrderRequest::whereKey($request->id)->lockForUpdate()->firstOrFail()->getAttributes(), true);
+            abort_unless($request->status === 'pending', 422, 'Only pending requests can be rejected.');
+            if (! $request->isCustomize()) {
+                $this->assertMayDecide($request, $approverId ?? auth()->id());
+            }
+            $request->update([
+                'status' => 'rejected',
+                'approved_by' => $approverId ?? auth()->id(),
+                'approved_at' => Carbon::now(),
+                'decision_note' => $reason,
+            ]);
 
-        $refunded = $this->refundPayment($request, $approverId ?? auth()->id());
+            return $this->refundPayment($request, $approverId ?? auth()->id());
+        });
 
         \App\Services\Activity\ActivityLogger::log('orders', 'rejected',
             'Order ' . $request->request_no . ' rejected' . ($reason ? ': ' . $reason : ''), [

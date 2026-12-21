@@ -270,7 +270,11 @@ class RdCollection extends Page implements HasForms
         return Bond::query()
             ->with(['member', 'plan'])
             ->whereHas('plan', fn ($q) => $q->where('type', 'rd'))
-            ->where('status', 'active')
+            // closed = term ended; kept in the list for the late dues (collect() checks the date)
+            ->where(fn ($q) => $q->where('status', 'active')->orWhere(fn ($c) => $c->where('status', 'closed')
+                ->whereHas('plan', fn ($p) => $p->where('rd_qr_grams', '>', 0))
+                ->whereIn('id', \App\Models\MemberContract::query()->whereNull('settled_on')->whereNotIn('status', ['cancelled', 'force_closed'])
+                    ->whereDate('end_date', '>=', now()->subMonths(2)->toDateString())->select('bond_id'))))
             ->when($search, fn ($q) => $q->whereHas('member', fn ($m) => $m
                 ->where('name', 'like', "%{$search}%")
                 ->orWhere('member_code', 'like', "%{$search}%")

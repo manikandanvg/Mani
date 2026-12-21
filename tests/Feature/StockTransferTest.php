@@ -188,7 +188,7 @@ class StockTransferTest extends TestCase
         $this->assertNotContains($area->id, $areaIds);
         $subIds = $sub->sourceCandidates()->pluck('id')->all();
         sort($subIds);
-        $exp = [$hq->id, $taluk->id, $retailer->id];
+        $exp = [$hq->id, $zonal->id, $district->id, $district2->id, $taluk->id];   // user 2026-12-21: Taluka and above, like a Retailer
         sort($exp);
         $this->assertEquals($exp, $subIds);
     }

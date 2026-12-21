@@ -44,7 +44,7 @@ class RdCollectionService
             $amount = round((float) $data['amount'], 2);
 
             abort_unless($plan && $plan->type === 'rd', 422, 'Not a Gold Saving bond.');
-            abort_unless($bond->status === 'active', 422, 'This bond is not active.');
+            abort_unless($bond->status === 'active' || self::lateDueOpen($bond, Carbon::parse($paidOn)), 422, 'This bond is not active.');
 
             // G11 gold-QR plans (rd_qr_grams): the renewal amount is FIXED server-side the
             // legacy fetchrdsalesdetails way (see renewalQuote) — the branch cannot edit it.
@@ -143,6 +143,27 @@ class RdCollectionService
         }
 
         return $entry;
+    }
+
+    /**
+     * User 2026-12-21: a Gold Saving bond whose term has ended (the nightly job closed it) still
+     * takes its late dues until the settlement date — one month after the end date — as long as
+     * it is not settled, cancelled or force closed.
+     */
+    public static function lateDueOpen(Bond $bond, ?Carbon $on = null): bool
+    {
+        if ($bond->status !== 'closed') {
+            return false;
+        }
+        $contract = \App\Models\MemberContract::with('plan')->where('bond_id', $bond->id)->orderByDesc('id')->first();
+        if (! $contract || ! \App\Services\Rd\GoldSavingSettlementService::isGoldSaving($contract)
+            || in_array($contract->status, ['cancelled', 'force_closed'], true) || $contract->settled_on !== null
+            || \App\Models\RdSettlement::where('bond_id', $bond->id)->exists() || $contract->settlements()->exists()) {
+            return false;
+        }
+        $until = ContractSettlementService::settlementDate($contract);
+
+        return $until !== null && ($on ?? Carbon::today())->startOfDay()->lte($until);
     }
 
     /**

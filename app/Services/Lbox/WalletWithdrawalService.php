@@ -208,24 +208,30 @@ class WalletWithdrawalService
      */
     public function disburse(WalletWithdrawal $withdrawal, string $mode, ?int $userId = null, ?string $note = null, bool $byHq = false): WalletWithdrawal
     {
-        if ($withdrawal->status === 'admin_paid' || ($byHq && $withdrawal->status === 'pending')) {
-            // allowed
-        } elseif (in_array($withdrawal->status, ['pending', 'requested'], true)) {
-            throw new \RuntimeException('Head Office has not paid this withdrawal to the branch yet — request the payout and wait for "Admin paid".');
-        } else {
-            throw new \RuntimeException('Only withdrawals paid by Head Office can be disbursed.');
-        }
         if (! in_array($mode, ['cash', 'gold'], true)) {
             throw new \InvalidArgumentException("Disbursal mode must be cash or gold, [{$mode}] given.");
         }
 
-        $withdrawal->update([
-            'status' => 'disbursed',
-            'disbursal_mode' => $mode,
-            'disbursed_by' => $userId,
-            'disbursed_at' => Carbon::now(),
-            'note' => filled($note) ? $note : $withdrawal->note,   // never wipes a note already there
-        ]);
+        // 2026-12-21: the status is read under a row lock — a Disburse racing a Cancel & refund
+        // (or a second Disburse) decides on what the row is NOW, not on the screen's copy.
+        DB::transaction(function () use ($withdrawal, $mode, $userId, $note, $byHq) {
+            $this->relock($withdrawal);
+            if ($withdrawal->status === 'admin_paid' || ($byHq && $withdrawal->status === 'pending')) {
+                // allowed
+            } elseif (in_array($withdrawal->status, ['pending', 'requested'], true)) {
+                throw new \RuntimeException('Head Office has not paid this withdrawal to the branch yet — request the payout and wait for "Admin paid".');
+            } else {
+                throw new \RuntimeException('Only withdrawals paid by Head Office can be disbursed.');
+            }
+
+            $withdrawal->update([
+                'status' => 'disbursed',
+                'disbursal_mode' => $mode,
+                'disbursed_by' => $userId,
+                'disbursed_at' => Carbon::now(),
+                'note' => filled($note) ? $note : $withdrawal->note,   // never wipes a note already there
+            ]);
+        });
 
         \App\Services\Push\Notifier::to($withdrawal->member, 'wallet',
             'Withdrawal disbursed',
@@ -242,13 +248,21 @@ class WalletWithdrawalService
      * money back. Head Office only (board 2026-11-03); a branch can only request + disburse.
      * A row inside a payout bundle leaves it and the bundle's count/amount shrink.
      */
+    /** Refresh $row from the database under a row lock (call inside a transaction). */
+    protected function relock(\Illuminate\Database\Eloquent\Model $row): void
+    {
+        $row->setRawAttributes($row->newQuery()->whereKey($row->getKey())->lockForUpdate()->firstOrFail()->getAttributes(), true);
+    }
+
     public function cancel(WalletWithdrawal $withdrawal, ?int $userId = null, ?string $note = null): WalletWithdrawal
     {
-        if (! in_array($withdrawal->status, WalletWithdrawal::OPEN, true)) {
-            throw new \RuntimeException('Only open withdrawals (pending, requested or admin paid) can be cancelled.');
-        }
-
         DB::transaction(function () use ($withdrawal, $userId, $note) {
+            // 2026-12-21: checked under a row lock — two "Cancel & refund" on one row refund once
+            $this->relock($withdrawal);
+            if (! in_array($withdrawal->status, WalletWithdrawal::OPEN, true)) {
+                throw new \RuntimeException('Only open withdrawals (pending, requested or admin paid) can be cancelled.');
+            }
+
             // Refund whichever pot the request debited (wallet column, 2026-08-09).
             if ($withdrawal->wallet === 'branch_digi') {
                 \App\Models\Branch::where('id', $withdrawal->branch_id)
@@ -342,11 +356,11 @@ class WalletWithdrawalService
      */
     public function payRequest(BranchPayoutRequest $request, ?int $userId = null, ?string $paymentRef = null, ?string $note = null): BranchPayoutRequest
     {
-        if ($request->status !== 'requested') {
-            throw new \RuntimeException('Only a requested bundle can be paid.');
-        }
-
         DB::transaction(function () use ($request, $userId, $paymentRef, $note) {
+            $this->relock($request);   // 2026-12-21: two admins on one bundle — the second finds it decided
+            if ($request->status !== 'requested') {
+                throw new \RuntimeException('Only a requested bundle can be paid.');
+            }
             $request->recount();
             if ($request->rows_count === 0) {
                 throw new \RuntimeException('This bundle has no open withdrawals left to pay.');
@@ -378,11 +392,11 @@ class WalletWithdrawalService
     /** HQ declines a bundle before paying it — its rows go back to pending (no money moves). */
     public function cancelRequest(BranchPayoutRequest $request, ?int $userId = null, ?string $note = null): BranchPayoutRequest
     {
-        if ($request->status !== 'requested') {
-            throw new \RuntimeException('Only a requested (unpaid) bundle can be cancelled.');
-        }
-
         DB::transaction(function () use ($request, $userId, $note) {
+            $this->relock($request);
+            if ($request->status !== 'requested') {
+                throw new \RuntimeException('Only a requested (unpaid) bundle can be cancelled.');
+            }
             $request->withdrawals()->where('status', 'requested')->update(['status' => 'pending', 'payout_request_id' => null]);
             $request->update(['status' => 'cancelled', 'cancelled_by' => $userId, 'cancelled_at' => Carbon::now(), 'note' => $note]);
         });

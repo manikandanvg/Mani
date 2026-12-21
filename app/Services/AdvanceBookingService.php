@@ -91,12 +91,13 @@ class AdvanceBookingService
         $urn = BranchOrderService::normalizeUrn($urn);
         abort_if($amount <= 0, 422, 'Enter the amount paid.');
         abort_if($urn === null, 422, 'Enter the UTR / URN number of the payment.');
+        abort_if(($why = BranchOrderService::urnFormatProblem($urn)) !== null, 422, (string) $why);
 
         return DB::transaction(function () use ($booking, $amount, $urn, $paidOn, $note, $userId, $attachment) {
             $booking = AdvanceBooking::whereKey($booking->id)->lockForUpdate()->firstOrFail();
             abort_unless($booking->status === AdvanceBooking::STATUS_OPEN, 422, 'This booking is closed.');
             abort_if($amount > $booking->balance() + 0.004, 422, 'Only ₹' . Money::group($booking->balance()) . ' is left to collect on ' . $booking->booking_no . '.');
-            abort_if(AdvanceBookingPayment::where('urn_no', $urn)->exists(), 422, 'UTR / URN number ' . $urn . ' was already used on an advance booking.');
+            abort_if(AdvanceBookingPayment::where('urn_key', BranchOrderService::urnKey($urn))->exists(), 422, 'UTR / URN number ' . $urn . ' was already used on an advance booking.');
             abort_if(BranchOrderService::urnOrders($urn)->isNotEmpty(), 422, 'UTR / URN number ' . $urn . ' was already used on an order request.');
 
             $payment = AdvanceBookingPayment::create([

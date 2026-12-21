@@ -178,7 +178,7 @@ class SettlementsPage20261119Test extends TestCase
         $this->assertTrue(\App\Filament\Resources\MemberContractResource::canAccess());
 
         // Head Office switches the Reseller scheme ON: its branches settle what they billed
-        $this->settlementSwitch([5], true);
+        $this->settlementSwitch([6], true);
         $this->assertNotContains('reseller', Branch::noSettlementLevels());
         $this->assertSame($reseller->id, Branch::settlementBranchId($reseller->id));
         $this->assertSame($row->qr->id, $svc->lookup($row->qr->qr_code, $reseller->id)['qr']->id);

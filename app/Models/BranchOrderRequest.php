@@ -30,6 +30,12 @@ class BranchOrderRequest extends Model
         'stock_given_manually' => 'boolean',
     ];
 
+    protected static function booted(): void
+    {
+        // urn_key = what URNs are compared by (letters + numbers, no leading zeros)
+        static::saving(fn (self $r) => $r->urn_key = \App\Services\BranchOrderService::urnKey($r->urn_no));
+    }
+
     /** A restock of stock a branch gave out on a redemption — raised here (ORD-) or carried over from the old system (LEG-). */
     public function isRestock(): bool
     {
@@ -157,7 +163,7 @@ class BranchOrderRequest extends Model
     /** Other standing orders paid by the same URN (a payment split over several orders). */
     public function urnSiblings()
     {
-        return $this->hasMany(self::class, 'urn_no', 'urn_no')
+        return $this->hasMany(self::class, 'urn_key', 'urn_key')
             ->whereNotIn('status', ['rejected', 'cancelled']);
     }
 

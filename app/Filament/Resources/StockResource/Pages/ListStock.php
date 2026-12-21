@@ -19,6 +19,14 @@ class ListStock extends ListRecords
      * "Download template" gives the wide sheet (one row per branch, one column per product,
      * current stock pre-filled); "Import opening stock" loads the filled sheet back.
      */
+    /** Opening stock is loaded by Head Office only — never by a dealer or a support login. */
+    public static function mayImportOpening(): bool
+    {
+        $user = auth()->user();
+
+        return $user !== null && ! $user->isDistributor() && ! $user->isSupport();
+    }
+
     protected function getHeaderActions(): array
     {
         $dealer = (bool) auth()->user()?->isDistributor();
@@ -39,6 +47,7 @@ class ListStock extends ListRecords
                 ->label('Import opening stock')
                 ->icon('heroicon-o-arrow-up-tray')
                 ->color('primary')
+                ->visible(fn () => static::mayImportOpening())   // user 2026-12-21: Head Office only
                 ->modalHeading('Import opening stock from Excel')
                 ->modalDescription('Upload the filled template (or a sheet with Branch / Product / Qty columns). Each listed cell SETS the branch stock to that number of pieces and records an opening movement; blank cells are left alone. Tick "Check only" first to see what would change.')
                 ->form([
@@ -50,6 +59,7 @@ class ListStock extends ListRecords
                     \Filament\Forms\Components\Toggle::make('dry_run')->label('Check only (do not write)')->default(true),
                 ])
                 ->action(function (array $data) use ($branchId) {
+                    abort_unless(static::mayImportOpening(), 403);
                     $rel = $data['file'];
                     $path = \Illuminate\Support\Facades\Storage::disk('local')->path($rel);
                     if (! is_file($path)) {

@@ -34,8 +34,8 @@ class DealershipLadderTest extends TestCase
         $this->assertSame(['hq', 'regional', 'zonal', 'district', 'taluk', 'reseller', 'sub_dealer', 'wholesaler', 'area_dealer'], Branch::LEVELS);
         $this->assertSame('regional', Branch::levelForHid(1));
         $this->assertSame('taluk', Branch::levelForHid(4));
-        $this->assertSame('reseller', Branch::levelForHid(5));
-        $this->assertSame('sub_dealer', Branch::levelForHid(6));
+        $this->assertSame('sub_dealer', Branch::levelForHid(5));
+        $this->assertSame('reseller', Branch::levelForHid(6));
         $this->assertSame('wholesaler', Branch::levelForHid(7));
         $this->assertSame('area_dealer', Branch::levelForHid(8));
         $this->assertNull(Branch::levelForHid(null));
@@ -63,7 +63,8 @@ class DealershipLadderTest extends TestCase
         $this->assertSame($of($hq, $regional, $zonal, $district), $ids($taluk));
         $this->assertSame($of($hq, $regional, $zonal, $district, $taluk), $ids($retailer));
         $this->assertSame($of($hq, $taluk, $retailer), $ids($wholesaler));
-        $this->assertSame($of($hq, $taluk, $retailer, $wholesaler), $ids($sub));
+        // user 2026-12-21: a Sub Dealer orders from Taluka and above, like a G5 Retailer
+        $this->assertSame($of($hq, $regional, $zonal, $district, $taluk), $ids($sub));
         $this->assertSame($of($hq, $regional, $zonal, $district, $taluk, $retailer, $wholesaler), $ids($area));
         // nobody ever buys from a Sub Dealer or an Area Distributor
         foreach ([$regional, $zonal, $district, $taluk, $retailer, $wholesaler, $sub, $area] as $b) {
@@ -103,7 +104,7 @@ class DealershipLadderTest extends TestCase
         ]);
         User::create(['name' => 'Dealer', 'email' => 'ljd001@lordicl', 'password' => bcrypt('x'), 'status' => 'active', 'branch_id' => $branch->id, 'member_code' => 'LJD001']);
         $taluka = Plan::create(['code' => 'P203X', 'hid' => 4, 'name' => ['en' => 'Taluka Dealership'], 'plan_type' => 2, 'type' => 'digital', 'min_value' => 500000, 'is_active' => true]);
-        $retailer = Plan::create(['code' => 'P201X', 'hid' => 5, 'name' => ['en' => 'G5 Retailer'], 'plan_type' => 2, 'type' => 'digital', 'min_value' => 100000, 'is_active' => true]);
+        $retailer = Plan::create(['code' => 'P201X', 'hid' => 6, 'name' => ['en' => 'G5 Retailer'], 'plan_type' => 2, 'type' => 'digital', 'min_value' => 100000, 'is_active' => true]);
         $rd = Plan::create(['code' => 'P200X', 'hid' => null, 'name' => ['en' => 'RD'], 'plan_type' => 1, 'type' => 'rd', 'min_value' => 1000, 'is_active' => true]);
 
         $svc = app(DealershipService::class);

@@ -17,8 +17,8 @@ class Branch extends Model
 
     /**
      * Dealership ladder (board 2026-08-26) — the Plans `hid` order, top → bottom:
-     *   0 hq · 1 regional · 2 zonal · 3 district · 4 taluk · 5 reseller (G5 Retailer) ·
-     *   6 sub_dealer · 7 wholesaler (G24) · 8 area_dealer.
+     *   0 hq · 1 regional · 2 zonal · 3 district · 4 taluk · 5 sub_dealer · 6 reseller (G5 Retailer) ·
+     *   7 wholesaler (G24) · 8 area_dealer. (LEVELS keeps the Retailer above the Sub Dealer.)
      * HQ → … → Taluka is the distributor chain; Taluka is its last node — the offline
      * showroom branch that runs the L-BOX. Below it sits the retail tier.
      */
@@ -199,8 +199,8 @@ class Branch extends Model
         return $this->isLordBranch() ? self::KIND_BRANCH : self::KIND_DEALER;
     }
 
-    /** Plans.hid → branch level (0 = HQ itself, never assigned to a dealer). */
-    public const HID_LEVELS = [1 => 'regional', 2 => 'zonal', 3 => 'district', 4 => 'taluk', 5 => 'reseller', 6 => 'sub_dealer', 7 => 'wholesaler', 8 => 'area_dealer'];
+    /** Plans.hid → branch level (0 = HQ itself, never assigned to a dealer). User 2026-12-21: hid 5 is the Sub Dealer plan (P213) and hid 6 the G5 Retailer plan (P201) — the two were crossed. */
+    public const HID_LEVELS = [1 => 'regional', 2 => 'zonal', 3 => 'district', 4 => 'taluk', 5 => 'sub_dealer', 6 => 'reseller', 7 => 'wholesaler', 8 => 'area_dealer'];
 
     /**
      * Who each level may order stock FROM — the board's FINAL matrix (2026-08-26):
@@ -211,9 +211,12 @@ class Branch extends Model
      *   3 District        ✓    ✓       ✓
      *   4 Taluka          ✓    ✓       ✓      ✓
      *   5 G5 Retailer     ✓    ✓       ✓      ✓        ✓
-     *   6 Sub Dealer      ✓                            ✓       ✓        ✓
+     *   6 Sub Dealer      ✓    ✓       ✓      ✓        ✓
      *   7 G24 Wholesaler  ✓                            ✓       ✓
      *   8 Area Distrib.   ✓    ✓       ✓      ✓        ✓       ✓        ✓
+     *
+     * User 2026-12-21: G5 Retailer and Sub Dealer both order from Taluka and above — a Sub
+     * Dealer no longer orders from a Retailer or a Wholesaler.
      */
     public const ALLOWED_SOURCES = [
         'regional' => ['hq'],
@@ -221,7 +224,7 @@ class Branch extends Model
         'district' => ['hq', 'regional', 'zonal'],
         'taluk' => ['hq', 'regional', 'zonal', 'district'],
         'reseller' => ['hq', 'regional', 'zonal', 'district', 'taluk'],
-        'sub_dealer' => ['hq', 'taluk', 'reseller', 'wholesaler'],
+        'sub_dealer' => ['hq', 'regional', 'zonal', 'district', 'taluk'],
         'wholesaler' => ['hq', 'taluk', 'reseller'],
         'area_dealer' => ['hq', 'regional', 'zonal', 'district', 'taluk', 'reseller', 'wholesaler'],
     ];

@@ -714,7 +714,8 @@ class MemberContractResource extends BaseResource
             ['Dues paid', $q['dues_paid'] . ' of ' . $q['dues_total']],
             ['Paid in total', $m($q['paid_total'])],
             ['Bonus', $q['bonus'] > 0 ? $q['bonus_months'] . ' × first month ' . $m($q['first_due']) . ' = ' . $m($q['bonus']) : 'none (' . ($q['dues_paid'] < $q['dues_total'] ? 'not all dues paid' : 'scheme has no bonus') . ')'],
-            ['100 mg coins given', $q['coins_given'] . ' (' . $q['coins_cancelled'] . ' never redeemed — QR will be cancelled; ' . $q['coins_redeemed'] . ' to hand back)'],
+            ['100 mg coins given', $q['coins_given'] . ' (' . $q['coins_cancelled'] . ' never redeemed — QR will be cancelled; ' . $q['coins_redeemed'] . ' to hand back'
+                . (($q['coins_old_system'] ?? 0) > 0 ? ', ' . $q['coins_old_system'] . ' of them redeemed in the old system' : '') . ')'],
             ['Coins not returned', $q['coins_missing'] . ($q['coins_missing'] ? ' × ' . $m($q['coin_price']) . ' = − ' . $m($q['deduction']) : '')],
             ['Settlement', strtoupper($q['metal']) . ' QR worth ' . $m($q['worth'])],
         ];

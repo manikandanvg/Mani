@@ -59,7 +59,8 @@ class TrackUtr extends TrackPage
             return;
         }
 
-        $orders = BranchOrderRequest::where('urn_no', $utr)
+        $key = BranchOrderService::urnKey($utr);
+        $orders = BranchOrderRequest::where('urn_key', $key)
             ->with(['branch', 'requester', 'approver', 'lines', 'events.branch', 'events.toBranch', 'events.user'])
             ->orderBy('id')->get();
 
@@ -131,7 +132,7 @@ class TrackUtr extends TrackPage
         }
 
         // Advance booking top-ups paid with this UTR.
-        $payments = AdvanceBookingPayment::where('urn_no', $utr)->with('booking.branch')->get();
+        $payments = AdvanceBookingPayment::where('urn_key', $key)->with('booking.branch')->get();
         if ($payments->isNotEmpty()) {
             $this->sections[] = ['heading' => __('Advance booking payments'),
                 'columns' => [__('Booking #'), __('Branch'), __('For'), __('Paid on'), __('Amount'), __('Booking status')],

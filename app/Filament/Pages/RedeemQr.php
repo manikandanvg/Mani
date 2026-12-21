@@ -306,6 +306,11 @@ class RedeemQr extends Page implements HasForms
 
             return;
         }
+        if (($why = app(RedemptionService::class)->otpLock($qr)) !== null) {
+            Notification::make()->danger()->title($why)->send();
+
+            return;
+        }
         $otp = app(RedemptionService::class)->generateOtp($qr);
 
         // Board 2026-10-31 (common 4): the redemption OTP goes out as an app push

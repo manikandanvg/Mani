@@ -290,8 +290,8 @@ class OrderForm extends Page implements HasForms
                             ->label('URN number')
                             ->required(fn () => $this->urnRequired())
                             ->minLength(4)->maxLength(60)
-                            ->regex('/^[A-Za-z0-9][A-Za-z0-9\\-\\/ ]*$/')
-                            ->validationMessages(['regex' => 'Use only letters, numbers, hyphen or slash.'])
+                            ->regex('/^[A-Za-z0-9][A-Za-z0-9\\- ]*$/')
+                            ->validationMessages(['regex' => 'Use only letters and numbers.'])
                             ->dehydrateStateUsing(fn ($state) => BranchOrderService::normalizeUrn($state))
                             ->rule(fn (Get $get) => function (string $attribute, $value, \Closure $fail) use ($get) {
                                 $paid = is_numeric($get('urn_amount')) ? round((float) $get('urn_amount'), 2) : null;

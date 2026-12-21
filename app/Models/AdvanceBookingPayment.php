@@ -14,6 +14,11 @@ class AdvanceBookingPayment extends Model
         'paid_on' => 'date',
     ];
 
+    protected static function booted(): void
+    {
+        static::saving(fn (self $p) => $p->urn_key = \App\Services\BranchOrderService::urnKey($p->urn_no));
+    }
+
     public function booking() { return $this->belongsTo(AdvanceBooking::class, 'advance_booking_id'); }
 
     public function creator() { return $this->belongsTo(User::class, 'created_by'); }

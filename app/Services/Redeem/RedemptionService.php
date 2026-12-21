@@ -281,15 +281,66 @@ class RedemptionService
     /** Store + return a fresh OTP for the QR (the caller sends it over WhatsApp). */
     public function generateOtp(RedeemableQr $qr): string
     {
+        abort_if(($why = $this->otpLock($qr)) !== null, 422, (string) $why);
         $otp = (string) random_int(10000, 99999);
-        $qr->update(['otp' => $otp, 'otp_sent_at' => Carbon::now()]);
+        $qr->forceFill(['otp' => $otp, 'otp_sent_at' => Carbon::now(), 'otp_attempts' => 0, 'otp_locked_until' => null])->save();
 
         return $otp;
     }
 
+    /** User 2026-12-21: the code lasts 15 minutes; five wrong attempts lock the QR until the next day. */
+    public const OTP_MINUTES = 15;
+
+    public const OTP_MAX_ATTEMPTS = 5;
+
+    /** Why this QR takes no code now (locked after five wrong attempts), or null. */
+    public function otpLock(RedeemableQr $qr): ?string
+    {
+        $until = $qr->otp_locked_until ? Carbon::parse($qr->otp_locked_until) : null;
+
+        return $until && $until->isFuture()
+            ? 'Too many wrong OTP attempts — this QR cannot be redeemed until ' . $until->format('d M Y') . '.'
+            : null;
+    }
+
     public function verifyOtp(RedeemableQr $qr, ?string $otp): bool
     {
-        return filled($otp) && hash_equals((string) $qr->otp, (string) $otp);
+        return $this->otpProblem($qr, $otp) === null;
+    }
+
+    /**
+     * Check the code typed at the counter. Returns why it is refused, or null when it is right.
+     * A wrong code is COUNTED — call this outside the redemption's transaction, or the count
+     * rolls back with the failed redemption.
+     */
+    public function otpProblem(RedeemableQr $qr, ?string $otp): ?string
+    {
+        if (($why = $this->otpLock($qr)) !== null) {
+            return $why;
+        }
+        if (blank($qr->otp) || blank($otp)) {
+            return 'Invalid or missing OTP.';
+        }
+        if (! $qr->otp_sent_at || Carbon::parse($qr->otp_sent_at)->addMinutes(self::OTP_MINUTES)->isPast()) {
+            return 'This OTP has expired — it lasts ' . self::OTP_MINUTES . ' minutes. Send a new one.';
+        }
+        if (hash_equals((string) $qr->otp, trim((string) $otp))) {
+            return null;
+        }
+
+        $attempts = (int) $qr->otp_attempts + 1;
+        if ($attempts >= self::OTP_MAX_ATTEMPTS) {
+            $until = Carbon::tomorrow();
+            $qr->forceFill(['otp' => null, 'otp_sent_at' => null, 'otp_attempts' => 0, 'otp_locked_until' => $until])->save();
+            \App\Services\Activity\ActivityLogger::log('otp', 'redeem_otp_locked', 'QR ' . $qr->qr_code . ' locked until ' . $until->format('d M Y') . ' — ' . self::OTP_MAX_ATTEMPTS . ' wrong OTP attempts', [
+                'subject' => $qr, 'member' => $qr->member, 'branch' => $qr->branch_id, 'status' => 'failed',
+            ]);
+
+            return 'Wrong OTP — ' . self::OTP_MAX_ATTEMPTS . ' wrong attempts. This QR cannot be redeemed until ' . $until->format('d M Y') . '.';
+        }
+        $qr->forceFill(['otp_attempts' => $attempts])->save();
+
+        return 'Wrong OTP — ' . (self::OTP_MAX_ATTEMPTS - $attempts) . ' attempt(s) left.';
     }
 
     /** Branch levels that cannot raise a restock order, so they give no stock out against a QR. */
@@ -322,6 +373,13 @@ class RedemptionService
      */
     public function redeem(array $data): RedemptionInvoice
     {
+        // The code is checked BEFORE the transaction: a wrong attempt must stay counted when the
+        // redemption fails. (A QR that is not pending is refused by lookup() below, as before.)
+        if (empty($data['cash_return'])
+            && ($pending = RedeemableQr::where('qr_code', $data['qr_code'])->where('status', 'pending')->first())) {
+            abort_if(($why = $this->otpProblem($pending, $data['otp'] ?? null)) !== null, 422, (string) $why);
+        }
+
         $invoice = DB::transaction(function () use ($data) {
             $branchId = (int) $data['branch_id'];
             $ctx = $this->lookup($data['qr_code'], $branchId, ! empty($data['cash_return']));
@@ -340,7 +398,8 @@ class RedemptionService
             $why = $cashReturn ? null : $this->stockRedeemBlock($branchId, $ctx['mode']);
             abort_if($why !== null, 422, (string) $why);
 
-            abort_unless($cashReturn || $this->verifyOtp($qr, $data['otp'] ?? null), 422, 'Invalid or missing OTP.');
+            // checked (and a wrong attempt counted) before this transaction — see above
+            abort_unless($cashReturn || (filled($qr->otp) && hash_equals((string) $qr->otp, trim((string) ($data['otp'] ?? '')))), 422, 'Invalid or missing OTP.');
 
             // Currency context: the redeeming branch's currency and its INR rate frozen
             // onto the invoice (same policy as SalesService — India = INR/1.0, unchanged).

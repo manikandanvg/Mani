@@ -63,8 +63,22 @@ Route::get('/branches/{branch}/payment-qr.png', function (\App\Models\Branch $br
 })->name('branch.payment-qr');
 
 // Admin: stream a bond's contract / MOU as a PDF (auth-guarded).
-Route::get('/admin/contracts/{bond}/pdf', fn (Bond $bond) => app(ContractService::class)->stream($bond))
-    ->middleware(['web', 'auth'])->name('contract.pdf');
+// User 2026-12-21: a dealer opens only the contracts of the sales it made — billed at its branch,
+// a renewal it collected, or its own. Head Office and support open any.
+Route::get('/admin/contracts/{bond}/pdf', function (Bond $bond) {
+    $user = auth()->user();
+    if ($user->isDistributor()) {
+        $branchId = (int) $user->branch_id;
+        abort_unless(
+            ($branchId && (int) $bond->branch_id === $branchId)
+            || ($branchId && \App\Models\MemberContract::where('bond_id', $bond->id)->where('branch_id', $branchId)->exists())
+            || ($branchId && \App\Models\RdEntry::where('bond_id', $bond->id)->where('branch_id', $branchId)->exists())
+            || (filled($user->member_code) && $bond->member?->member_code === $user->member_code),
+            403, 'This contract was not sold at your branch.');
+    }
+
+    return app(ContractService::class)->stream($bond);
+})->middleware(['web', 'auth'])->name('contract.pdf');
 
 // Admin: the Premium Pass of an expo participant / the receipt of an expo checkout (Head Office only).
 Route::get('/admin/expo-passes/{participant}/pdf', function (\App\Models\ExpoParticipant $participant) {
@@ -209,8 +223,12 @@ Route::get('/admin/task-proof/{submission}', [\App\Http\Controllers\TaskProofCon
     ->middleware(['web', 'auth'])->name('task.proof');
 
 // Admin: stream a payroll payslip as a PDF (auth-guarded).
-Route::get('/admin/payslips/{payslip}/pdf', fn (\App\Models\Payslip $payslip) => app(\App\Services\Payroll\PayslipPdf::class)->stream($payslip))
-    ->middleware(['web', 'auth'])->name('payslip.pdf');
+Route::get('/admin/payslips/{payslip}/pdf', function (\App\Models\Payslip $payslip) {
+    // 2026-12-21: Head Office only — a dealer or support login could open any payslip by its number
+    abort_unless(auth()->check() && ! auth()->user()->isDistributor() && ! auth()->user()->isSupport(), 403);
+
+    return app(\App\Services\Payroll\PayslipPdf::class)->stream($payslip);
+})->middleware(['web', 'auth'])->name('payslip.pdf');
 
 // "View as Dealer" — super-admin impersonates a branch's distributor login, then steps back.
 Route::middleware(['web', 'auth'])->group(function () {

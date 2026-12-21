@@ -32,7 +32,9 @@ class DealershipService
         if (! $level) {
             return null;
         }
-        $branch = $this->branchOf($member);
+        // User 2026-12-21: only the branch the member RUNS (their dealer login). members.branch_id
+        // is where a customer was billed — a customer's bill never changes that branch's level.
+        $branch = $this->branchOf($member, false);
         if (! $branch || $branch->level === 'hq') {
             return null;
         }
@@ -101,10 +103,10 @@ class DealershipService
     }
 
     /** The branch a member operates (their dealer login's branch, else members.branch_id). */
-    public function branchOf(Member $member): ?Branch
+    public function branchOf(Member $member, bool $orBilledAt = true): ?Branch
     {
         $userBranch = User::where('member_code', $member->member_code)->whereNotNull('branch_id')->value('branch_id');
-        $id = $userBranch ?: $member->branch_id;
+        $id = $userBranch ?: ($orBilledAt ? $member->branch_id : null);
 
         return $id ? Branch::find($id) : null;
     }

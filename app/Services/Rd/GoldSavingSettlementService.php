@@ -83,7 +83,10 @@ class GoldSavingSettlementService
         $duesTotal = (int) ($plan->validity_months ?: 11);
         $duesPaid = min($duesTotal, RdCollectionService::duesPaid($bond));
         $first = GoldSavingRules::firstDue($bond);
-        $paid = round($first + (float) RdEntry::where('bond_id', $bond->id)->sum('value'), 2);
+        // User 2026-12-21: never more than the scheme's dues — the joining payment and the first
+        // (dues − 1) renewals. A renewal row beyond them is not part of the settlement.
+        $paid = round($first + (float) RdEntry::where('bond_id', $bond->id)->orderBy('paid_on')->orderBy('id')
+            ->limit(max(0, $duesTotal - 1))->pluck('value')->sum(), 2);
 
         $full = $duesPaid >= $duesTotal;
         $metal = $duesPaid >= self::GOLD_MIN_DUES ? 'gold' : 'silver';
@@ -93,8 +96,12 @@ class GoldSavingSettlementService
         $piece = (float) $plan->rd_qr_grams;
         $count = fn ($qrs) => $piece > 0 ? (int) round((float) $qrs->sum('gram_worth') / $piece) : 0;
         $qrs = RedeemableQr::where('bond_id', $bond->id)->whereIn('status', ['pending', 'redeemed'])->get();
+        // User 2026-12-21: coins redeemed in the OLD system count as well. Its redemption invoices
+        // were imported without a QR row here; one whose QR is here follows that QR instead.
+        $old = $this->oldSystemCoins($bond, $piece, $qrs);
+        $qrs = $qrs->whereNotIn('id', $old['qr_ids']);
         $unredeemed = $count($qrs->where('status', 'pending'));
-        $redeemed = $count($qrs->where('status', 'redeemed'));
+        $redeemed = $count($qrs->where('status', 'redeemed')) + $old['coins'];
 
         $returned = max(0, min($redeemed, $coinsReturned ?? $redeemed));
         $missing = $redeemed - $returned;
@@ -105,9 +112,44 @@ class GoldSavingSettlementService
             'dues_paid' => $duesPaid, 'dues_total' => $duesTotal, 'first_due' => $first, 'paid_total' => $paid,
             'bonus_months' => $full ? (int) $plan->settlement_bonus_months : 0, 'bonus' => $bonus, 'metal' => $metal,
             'coins_given' => $unredeemed + $redeemed, 'coins_cancelled' => $unredeemed, 'coins_redeemed' => $redeemed,
+            'coins_old_system' => $old['coins'],
             'coins_returned' => $returned, 'coins_missing' => $missing, 'coin_price' => $coinPrice, 'deduction' => $deduction,
             'worth' => max(0.0, round($paid + $bonus - $deduction, 2)),
         ];
+    }
+
+    /**
+     * 100 mg coins of this bond redeemed in the OLD system: the gold on its imported redemption
+     * invoices (legacy_restock set), a QR saved more than once there counted once. An invoice
+     * whose QR is redeemed here is already counted by that QR; one whose QR is still pending here
+     * was redeemed there — that QR is taken out of the "never redeemed" count (qr_ids).
+     *
+     * @return array{coins: int, qr_ids: array<int, int>}
+     */
+    protected function oldSystemCoins(\App\Models\Bond $bond, float $piece, $qrs): array
+    {
+        if ($piece <= 0) {
+            return ['coins' => 0, 'qr_ids' => []];
+        }
+        $redeemedHere = $qrs->where('status', 'redeemed')->pluck('id')->all();
+        $pendingHere = $qrs->where('status', 'pending')->pluck('id')->all();
+        $grams = 0.0;
+        $qrIds = [];
+        $seen = [];
+        $invoices = \App\Models\RedemptionInvoice::with('lines')->whereNotNull('legacy_restock')->where('bond_id', $bond->id)->orderBy('id')->get();
+        foreach ($invoices as $inv) {
+            $key = filled($inv->payment_reference) ? (string) $inv->payment_reference : 'inv' . $inv->id;
+            if (isset($seen[$key]) || in_array((int) $inv->redeemable_qr_id, $redeemedHere, true)) {
+                continue;
+            }
+            $seen[$key] = true;
+            $grams += (float) $inv->lines->where('material', 'gold')->sum(fn ($l) => (float) $l->quantity * (float) $l->unit_weight);
+            if (in_array((int) $inv->redeemable_qr_id, $pendingHere, true)) {
+                $qrIds[] = (int) $inv->redeemable_qr_id;
+            }
+        }
+
+        return ['coins' => (int) round($grams / $piece), 'qr_ids' => $qrIds];
     }
 
     /**
