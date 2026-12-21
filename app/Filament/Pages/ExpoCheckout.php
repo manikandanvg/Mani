@@ -106,6 +106,7 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                     ->options(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => Item::TYPES[$i->type]
                         . ($i->reference ? ' ' . $i->reference : ($i->metal ? ' ' . ucfirst($i->metal) : '')) . ' — ₹' . Money::group((float) $i->amount)])->all())
                     ->descriptions(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => implode(' · ', array_filter([
+                        $i->description ? 'Wants: ' . $i->description : null, $i->coins_held !== null ? 'Coins held: ' . $i->coins_held : null,
                         collect($i->lines)->map(fn ($l) => (empty($l['pieces']) ? '' : ExpoService::grams((float) $l['pieces']) . ' × ') . $l['name'])->implode(', '),
                         ExpoService::weight((float) $i->gold_grams, (float) $i->silver_grams), $i->entry->branch?->name]))])->all())
                     ->visible(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->isNotEmpty()),

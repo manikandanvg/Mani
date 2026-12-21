@@ -46,7 +46,9 @@ class EntriesRelationManager extends RelationManager
             ->recordAction('review')
             ->columns([
                 Tables\Columns\TextColumn::make('branch.name')->label('Branch')->searchable()->weight('bold')
-                    ->description(fn (ExpoEntry $record) => implode(' · ', array_filter([$record->branch?->distributorUser?->name ?: $record->branch?->incharge, $record->branch?->city]))),
+                    ->description(fn (ExpoEntry $record) => $record->branch?->city),
+                // Board 2026-12-21: who to call — Branch Incharge and the staff phone
+                ...array_slice(Branch::whoColumns('branch'), 0, 2),
                 Tables\Columns\TextColumn::make('submitted_at')->label('Submitted')->dateTime('d M Y H:i'),
                 Tables\Columns\TextColumn::make('distributors')->alignCenter(),
                 Tables\Columns\TextColumn::make('items_sum_pieces')->label('Items')->alignCenter()->formatStateUsing(fn ($state) => ExpoService::grams((float) $state)),
@@ -84,7 +86,7 @@ class EntriesRelationManager extends RelationManager
                 $t = ExpoService::totals($record->items()->get());
 
                 return $record->branch?->name . ': ' . $t['distributors'] . ' distributor(s), ₹' . Money::group($t['amount']) . ', '
-                    . $record->people()->count() . ' participant(s). It can no longer be changed after the approval.';
+                    . $record->people()->count() . ' participant(s). After the approval the dealer can still add to it, but nothing can be removed.';
             })
             ->fillForm(fn (ExpoEntry $record) => ['revision' => $record->revision])
             ->form([Forms\Components\Hidden::make('revision')])

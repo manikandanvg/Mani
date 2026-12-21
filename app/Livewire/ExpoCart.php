@@ -115,6 +115,11 @@ class ExpoCart extends Component implements HasActions, HasForms
                 ->label(fn (Get $get) => $get('type') === Item::DIGI_WALLET ? 'Weight (g)' : 'Amount (₹)')
                 ->visible(fn (Get $get) => in_array($get('type'), Item::WALLETS, true) && filled($get('source')))
                 ->afterStateUpdated(fn () => $this->look()),
+            // Board 2026-12-21: how many coins the Spot Booker holds; the jewellery the customer wants to buy.
+            Forms\Components\TextInput::make('coins')->label('Coins held')->numeric()->integer()->minValue(0)->maxValue(100000)->required()
+                ->visible(fn (Get $get) => $get('type') === Item::SPOT_BOOKER),
+            Forms\Components\TextInput::make('description')->label('Jewellery to buy')->required()->maxLength(200)
+                ->columnSpan(['default' => 1, 'md' => 2]),
         ]);
     }
 
@@ -182,7 +187,7 @@ class ExpoCart extends Component implements HasActions, HasForms
         // the same distributor may have more to add: only what was just added is cleared
         $this->sources = [];
         $this->preview = $this->problem = null;
-        $this->cartForm->fill(['member_id' => $data['member_id']]);
+        $this->cartForm->fill(['member_id' => $data['member_id'], 'description' => $data['description'] ?? null]);
     }
 
     public function addPerson(): void
@@ -262,7 +267,7 @@ class ExpoCart extends Component implements HasActions, HasForms
         return view('livewire.expo-cart', [
             'expo' => $expo, 'entry' => $entry, 'items' => $items, 'people' => $entry?->people ?? collect(),
             'totals' => ExpoService::totals($items),
-            'editable' => ExpoService::editable($expo, $entry), 'correctable' => ExpoService::correctable($expo, $entry),
+            'editable' => ExpoService::editable($expo, $entry), 'addable' => ExpoService::addable($expo, $entry), 'correctable' => ExpoService::correctable($expo, $entry),
             'feesDue' => $this->feesDue($entry, $expo), 'spotDue' => $this->spotDue($entry),
             'cashStock' => (float) (RdCollectionService::branchCashStock($this->branchId(), false)?->quantity ?? 0),
         ]);

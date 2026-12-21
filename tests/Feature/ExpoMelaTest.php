@@ -239,7 +239,7 @@ class ExpoMelaTest extends TestCase
         $page = Livewire::test(ExpoCart::class, ['expoId' => $expo->id])
             ->set('data.member_id', $a->id)->set('data.type', Item::CASH_WALLET)
             ->assertSet('data.source', 'cash')->assertSet('data.quantity', 5000.0)          // offered in full
-            ->set('data.quantity', 1000)->call('add')->assertHasNoErrors()->assertSet('data.member_id', $a->id)->assertSet('data.type', null)
+            ->set('data.quantity', 1000)->set('data.description', 'Necklace')->call('add')->assertHasNoErrors()->assertSet('data.member_id', $a->id)->assertSet('data.type', null)
             ->set('data.member_id', $b->id)->set('data.type', Item::BILL_QR)->assertSet('data.source', (string) $qr->id)
             ->assertSee('1 G GOLD')->call('add')->assertHasNoErrors()
             ->assertSee('Person LJE01')->assertSee('QRB')->assertSee('Total distributors: 2')->assertActionDoesNotExist('nothing');
@@ -411,7 +411,7 @@ class ExpoMelaTest extends TestCase
 
         $this->actingAs($this->dealer);
         $this->refused(fn () => app(ExpoService::class)->approve($entry), 'Head Office only');
-        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])->assertSee('Approved')->assertActionHidden('correct')->assertDontSee('Add to cart');
+        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])->assertSee('Approved')->assertActionHidden('correct')->assertSee('Add to cart');   // board 2026-12-21: still adds
     }
 
     public function test_one_qr_and_one_person_go_with_one_branch_only(): void
@@ -693,6 +693,74 @@ class ExpoMelaTest extends TestCase
         $this->assertSame(round(5000 + (float) $item->amount - 1030, 2), (float) MemberWallet::find($b->id)->cash_balance);
     }
 
+    /** Board 2026-12-21: an approved application still takes rows and people — at once — and gives nothing back. */
+    public function test_after_the_approval_the_dealer_adds_but_never_removes(): void
+    {
+        $expo = $this->expo();
+        $svc = app(ExpoService::class);
+        [$entry, $a, $b] = $this->submitted($expo);
+        $svc->approve($entry, null, $this->admin);
+        $this->assertSame(600.0, $this->stock($this->branch));
+        $this->assertTrue(ExpoService::addable($expo, $entry->fresh()));
+        $this->assertFalse(ExpoService::editable($expo, $entry->fresh()));
+
+        // a row is frozen the moment it is added
+        $item = $this->add($expo, $b, Item::CASH_WALLET, 'cash', 500);
+        $this->assertNotNull($item->held_at);
+        $this->assertSame(4500.0, (float) MemberWallet::find($b->id)->cash_balance);
+        $this->refused(fn () => $this->add($expo, $b, Item::CASH_WALLET, 'cash', 100), 'already in the cart');
+
+        // a participant pays the fee and gets the pass at once
+        $c = $this->member('LJE03', $this->branch);
+        $person = $svc->addPerson($expo, $c->id, $this->dealer);
+        $this->assertNotNull($person->pass_no);
+        $this->assertNotNull($person->charged_at);
+        $this->assertSame(400.0, $this->stock($this->branch));
+
+        // nothing leaves an approved application
+        $this->refused(fn () => $svc->removeItem($expo, $item->id, $this->dealer), 'can no longer be changed');
+        $this->refused(fn () => $svc->removePerson($expo, $person->id, $this->dealer), 'can no longer be changed');
+        $this->assertSame([3, 3, 'approved'], [$entry->items()->count(), $entry->people()->count(), $entry->fresh()->status]);
+
+        // on the screen: the forms stay, the remove buttons are gone
+        $this->actingAs($this->dealer);
+        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])->assertSee('Add to cart')->assertSee('Add participant')
+            ->callAction('removeItem', arguments: ['id' => $item->id]);
+        $this->assertSame(3, $entry->items()->count());
+
+        // the expo is over: nothing more
+        $expo->update(['starts_at' => now()->subDays(3), 'ends_at' => now()->subDay()]);
+        $this->refused(fn () => $this->add($expo, $a, Item::DIGI_WALLET, 'gold', 0.5), 'Bookings for this expo are closed');
+    }
+
+    /** Board 2026-12-21: a Spot Booker goes in any number of times, with the coins held; every row names the jewellery. */
+    public function test_spot_bookers_repeat_and_rows_carry_the_jewellery_and_the_coins_held(): void
+    {
+        $expo = $this->expo();
+        $svc = app(ExpoService::class);
+        $m = $this->member('LJE01', $this->branch);
+        $this->stock($this->branch, 5000);
+        $data = fn (float $amount, int $coins, string $what) => ['member_id' => $m->id, 'type' => Item::SPOT_BOOKER, 'source' => 'cash',
+            'quantity' => $amount, 'coins' => $coins, 'description' => $what];
+        $first = $svc->addItem($expo, $data(1000, 3, 'Gold chain 8 g'), $this->dealer);
+        $second = $svc->addItem($expo, $data(1500, 5, 'Silver anklet'), $this->dealer);
+        $this->assertSame([3, 'Gold chain 8 g', 5, 'Silver anklet'], [$first->coins_held, $first->description, $second->coins_held, $second->description]);
+        $this->refused(fn () => $svc->addItem($expo, $data(2600, 1, "Ring"), $this->dealer), 'has only ₹2,500.00 left');   // together within the cash stock
+        $wallet = $svc->addItem($expo, ['member_id' => $m->id, 'type' => Item::CASH_WALLET, 'source' => 'cash', 'quantity' => 100, 'coins' => 9, 'description' => ' '], $this->dealer);
+        $this->assertSame([null, null], [$wallet->coins_held, $wallet->description]);   // coins belong to a Spot Booker only
+
+        $svc->addPerson($expo, $m->id, $this->dealer);
+        $entry = $svc->submit($expo, $this->dealer);
+        $this->assertSame(2300.0, $this->stock($this->branch));   // 5,000 − 1,000 − 1,500 − 200 fee
+        $this->assertSame('Gold chain 8 g', $first->fresh()->description);   // the re-pricing of the submission keeps it
+
+        // Head Office reads the jewellery, the coins held and the in-charge's phone
+        $this->branch->update(['incharge' => 'Ravi Kumar', 'phone' => '9876501234']);
+        $this->actingAs($this->admin);
+        $this->applications($expo)->assertSee('Ravi Kumar')->assertSee('9876501234')
+            ->mountTableAction('review', $entry)->assertSee('Gold chain 8 g')->assertSee('Coins held: 5')->assertSee('9876501234');
+    }
+
     /** User 2026-12-17: two Spot Bookers of 1,000 went into the cart on a cash stock of 1,003. */
     public function test_spot_bookers_together_never_exceed_the_cash_stock(): void
     {
@@ -713,7 +781,8 @@ class ExpoMelaTest extends TestCase
             ->assertSet('sources', ['cash' => 'Branch cash stock — ₹203.00 left'])->assertSee('has only')
             ->callAction('removeItem', arguments: ['id' => $first->id])
             ->assertSet('sources', ['cash' => 'Branch cash stock — ₹803.00 left'])->assertSet('problem', null);
-        $page->set('data.quantity', 803)->call('add')->assertHasNoErrors()
+        $page->set('data.quantity', 803)->set('data.description', 'Ring')->call('add')->assertHasFormErrors(['coins' => 'required'], 'cartForm')
+            ->set('data.coins', 4)->call('add')->assertHasNoErrors()
             ->set('data.type', Item::SPOT_BOOKER)->assertSet('sources', []);
         $svc->submit($expo, $this->dealer);
         $this->assertSame(0.0, $this->stock($this->branch));
@@ -734,7 +803,7 @@ class ExpoMelaTest extends TestCase
             ->set('data.member_id', $m->id)->set('data.type', Item::SPOT_BOOKER)
             ->assertSet('data.source', 'cash')->assertSet('data.quantity', null)->assertSet('problem', null)
             ->set('data.quantity', 10001)->assertSee('holds only')
-            ->set('data.quantity', 9900)->call('add')->assertHasNoErrors()->assertSee('Spot Booker from cash stock');
+            ->set('data.quantity', 9900)->set('data.coins', 2)->set('data.description', 'Bangle')->call('add')->assertHasNoErrors()->assertSee('Spot Booker from cash stock');
         $this->assertSame(10000.0, $this->stock($this->branch));    // a draft takes nothing
         $svc->addPerson($expo, $m->id, $this->dealer);
         $this->refused(fn () => $svc->submit($expo, $this->dealer), 'Not enough cash stock');   // 200 of fees on top

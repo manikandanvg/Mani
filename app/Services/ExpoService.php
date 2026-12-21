@@ -273,6 +273,12 @@ class ExpoService
             && ($expo->isOpen() || ($entry?->submitted_at !== null && self::running($expo)));
     }
 
+    /** Board 2026-12-21: after the approval the dealer still ADDS rows and participants — nothing is removed any more. */
+    public static function addable(Expo $expo, ?ExpoEntry $entry): bool
+    {
+        return self::editable($expo, $entry) || ($entry?->status === ExpoEntry::APPROVED && self::running($expo));
+    }
+
     public static function correctable(Expo $expo, ?ExpoEntry $entry): bool
     {
         return $entry?->status === ExpoEntry::SUBMITTED && self::running($expo);
@@ -283,23 +289,53 @@ class ExpoService
         return $expo->status !== 'cancelled' && now()->lte($expo->ends_at);
     }
 
-    /** @param  array  $data  member_id, type, source, quantity? */
+    /**
+     * On an approved application the row is frozen at once (board 2026-12-21) — there is no second approval.
+     *
+     * @param  array  $data  member_id, type, source, quantity?, description? (the jewellery wanted), coins? (Spot Booker: coins held)
+     */
     public function addItem(Expo $expo, array $data, ?User $by = null): Item
     {
-        return $this->edit($expo, $by, function (ExpoEntry $entry) use ($data, $expo) {
+        $item = $this->edit($expo, $by, function (ExpoEntry $entry) use ($data, $expo) {
             $memberId = (int) ($data['member_id'] ?? 0);
             abort_unless($memberId && $this->membersFor((int) $entry->branch_id)->whereKey($memberId)->exists(), 422, 'Pick a distributor of this branch.');
+            $approved = $entry->status === ExpoEntry::APPROVED;
+            if ($approved) {
+                Member::whereKey($memberId)->lockForUpdate()->value('id');   // as a submission: the same QR may lie in another branch's cart
+            }
             $row = $this->line((int) $entry->branch_id, $memberId, (string) ($data['type'] ?? ''), (string) ($data['source'] ?? ''),
                 isset($data['quantity']) ? (float) $data['quantity'] : null, $this->spotLeft((int) $entry->branch_id, $entry, $expo));
-            $twice = $entry->items->first(fn (Item $i) => match (true) {
+            // a Spot Booker may be added any number of times (board 2026-12-21)
+            $twice = $row['type'] === Item::SPOT_BOOKER ? null : $entry->items->first(fn (Item $i) => match (true) {
                 $row['redeemable_qr_id'] !== null => (int) $i->redeemable_qr_id === (int) $row['redeemable_qr_id'],
                 $row['type'] === Item::BILL => $i->type === Item::BILL && in_array($i->invoice_no, SalesReturnService::sameCoins($row['invoice_no']), true),
                 default => $i->type === $row['type'] && (int) $i->member_id === $memberId && $i->metal === $row['metal'],
             });
-            abort_if($twice !== null, 422, ($row['reference'] ?? $row['lines'][0]['name']) . ' is already in the cart — remove it first to change it.');
+            abort_if($twice !== null, 422, ($row['reference'] ?? $row['lines'][0]['name']) . ' is already in the cart'
+                . ($approved ? '.' : ' — remove it first to change it.'));
 
-            return $entry->items()->create($row);
-        });
+            $jewellery = trim((string) ($data['description'] ?? ''));
+            $item = $entry->items()->create($row + [
+                'description' => $jewellery === '' ? null : mb_substr($jewellery, 0, 200),
+                'coins_held' => $row['type'] === Item::SPOT_BOOKER && filled($data['coins'] ?? null) ? max(0, (int) $data['coins']) : null,
+            ]);
+            if ($approved) {
+                $this->moveWallet($item, $entry, -1);
+                $item->update(['held_at' => now()]);
+            }
+
+            return $item;
+        }, true);
+
+        if ($item->held_at !== null) {
+            $entry = $item->entry()->with('branch')->first();
+            $this->tellMembers($entry, $expo, [$item->load('member')]);
+            Notifier::admins('Expo application — ' . ($entry->branch?->name ?? ''), $expo->expo_no . ' ' . $expo->name . ': added after the approval — '
+                . Item::TYPES[$item->type] . ($item->reference ? ' ' . $item->reference : '') . ' ₹' . Money::group((float) $item->amount)
+                . ' for ' . $item->member?->name . '.', url: '/admin/expos/' . $expo->id, category: 'order');
+        }
+
+        return $item;
     }
 
     public function removeItem(Expo $expo, int $itemId, ?User $by = null): void
@@ -312,17 +348,42 @@ class ExpoService
         });
     }
 
-    /** A person the branch brings — only a distributor can be added. */
+    /**
+     * A person the branch brings — only a distributor can be added. On an approved application the
+     * fee is taken and the Premium Pass issued at once (board 2026-12-21).
+     */
     public function addPerson(Expo $expo, int $memberId, ?User $by = null): ExpoParticipant
     {
-        return $this->edit($expo, $by, function (ExpoEntry $entry) use ($memberId, $expo) {
+        $person = $this->edit($expo, $by, function (ExpoEntry $entry, User $by) use ($memberId, $expo) {
             abort_unless($memberId && $this->membersFor((int) $entry->branch_id)->whereKey($memberId)->exists(), 422, 'Enter the distributor ID of the participant.');
             abort_if($entry->people->contains('member_id', $memberId), 422, 'This participant is already on the list.');
             abort_if($entry->people->count() >= self::MAX_PEOPLE, 422, 'A branch can bring up to ' . self::MAX_PEOPLE . ' participants.');
+            $approved = $entry->status === ExpoEntry::APPROVED;
+            if ($approved) {
+                Member::whereKey($memberId)->lockForUpdate()->value('id');
+            }
             $this->assertNotElsewhere($entry, [$memberId]);
 
-            return $entry->people()->create(['member_id' => $memberId, 'fee' => $expo->participant_fee]);
-        });
+            $person = $entry->people()->create(['member_id' => $memberId, 'fee' => $expo->participant_fee]);
+            if ($approved) {
+                $this->moveFees($entry, (float) $expo->participant_fee, $by);
+                $person->update(['charged_at' => now()]);
+                app(ExpoPassService::class)->issue($entry);
+            }
+
+            return $person->fresh();
+        }, true);
+
+        if ($person->pass_no) {
+            if ($expo->ends_at->copy()->endOfDay()->isFuture()) {
+                app(ExpoPassService::class)->share($person);
+            }
+            $person->loadMissing('member', 'entry.branch');
+            Notifier::admins('Expo application — ' . ($person->entry->branch?->name ?? ''), $expo->expo_no . ' ' . $expo->name . ': participant added after the approval — '
+                . $person->member?->name . ' (' . $person->member?->member_code . '), pass ' . $person->pass_no . '.', url: '/admin/expos/' . $expo->id, category: 'order');
+        }
+
+        return $person;
     }
 
     public function removePerson(Expo $expo, int $personId, ?User $by = null): void
@@ -371,12 +432,7 @@ class ExpoService
             return $entry->fresh(['items.member', 'branch']);
         });
 
-        foreach ($entry->items->groupBy('member_id') as $items) {
-            Notifier::to($items->first()->member, 'wallet', 'Set aside for ' . $expo->name,
-                ($entry->branch?->name ?? 'Your branch') . ' has set aside for jewellery at the expo: '
-                    . $items->map(fn (Item $i) => Item::TYPES[$i->type] . ($i->reference ? ' ' . $i->reference : '') . ' ₹' . Money::group((float) $i->amount))->implode(', ')
-                    . '. It cannot be redeemed or withdrawn meanwhile. Tell Head Office if you did not agree to this.', route: '/inbox');
-        }
+        $this->tellMembers($entry, $expo, $entry->items);
         Notifier::admins('Expo application — ' . ($entry->branch?->name ?? ''), $expo->expo_no . ' ' . $expo->name . ': waiting for approval.',
             url: '/admin/expos/' . $expo->id, category: 'order');
 
@@ -502,18 +558,22 @@ class ExpoService
         return [Expo::whereKey($entry->expo_id)->lockForUpdate()->firstOrFail(), ExpoEntry::whereKey($entry->id)->lockForUpdate()->firstOrFail()];
     }
 
-    /** Run a change on the dealer's own application — created on its first use, refused once it is frozen. */
-    protected function edit(Expo $expo, ?User $by, \Closure $do): mixed
+    /**
+     * Run a change on the dealer's own application — created on its first use, refused once it is frozen.
+     * $adding: a row or a participant is added, which an approved application still takes until the expo ends.
+     */
+    protected function edit(Expo $expo, ?User $by, \Closure $do, bool $adding = false): mixed
     {
         $by = $this->dealer($by);
 
-        return DB::transaction(function () use ($expo, $by, $do) {
+        return DB::transaction(function () use ($expo, $by, $do, $adding) {
             $locked = Expo::whereKey($expo->id)->lockForUpdate()->firstOrFail();
             $expo->setRawAttributes($locked->getAttributes(), true);   // today's fee and status, not the page's
             $entry = ExpoEntry::where('expo_id', $expo->id)->where('branch_id', $by->branch_id)->lockForUpdate()->first();
-            abort_if($entry?->status === ExpoEntry::APPROVED, 422, 'Head Office has approved this application — it can no longer be changed.');
+            $approved = $entry?->status === ExpoEntry::APPROVED;
+            abort_if($approved && ! $adding, 422, 'Head Office has approved this application — what is on it can no longer be changed or removed. You can still add to it.');
             abort_if($entry?->status === ExpoEntry::SUBMITTED, 422, 'This application is submitted and frozen — press "Correct" first.');
-            abort_unless(self::editable($expo, $entry), 422, 'Bookings for this expo are closed.');
+            abort_unless($approved ? self::running($expo) : self::editable($expo, $entry), 422, 'Bookings for this expo are closed.');
             $entry ??= ExpoEntry::create(['expo_id' => $expo->id, 'branch_id' => $by->branch_id, 'created_by' => $by->id]);
 
             return $do($entry->load('items', 'people'), $by);
@@ -614,6 +674,17 @@ class ExpoService
         $moved = CashStockService::adjust($branchId, -$amount, self::MOVEMENT_REF, $entry->id,
             $entry->expo->expo_no . ' ' . $entry->expo->name . ' — participant fees' . ($amount < 0 ? ' returned' : ''), $by->id);
         abort_unless($moved, 422, 'No cash stock item is set up in the catalogue.');
+    }
+
+    /** Each distributor hears what was set aside in their name. */
+    protected function tellMembers(ExpoEntry $entry, Expo $expo, iterable $items): void
+    {
+        foreach (collect($items)->groupBy('member_id') as $rows) {
+            Notifier::to($rows->first()->member, 'wallet', 'Set aside for ' . $expo->name,
+                ($entry->branch?->name ?? 'Your branch') . ' has set aside for jewellery at the expo: '
+                    . $rows->map(fn (Item $i) => Item::TYPES[$i->type] . ($i->reference ? ' ' . $i->reference : '') . ' ₹' . Money::group((float) $i->amount))->implode(', ')
+                    . '. It cannot be redeemed or withdrawn meanwhile. Tell Head Office if you did not agree to this.', route: '/inbox');
+        }
     }
 
     protected function tellDealer(ExpoEntry $entry, string $what, string $body): void
