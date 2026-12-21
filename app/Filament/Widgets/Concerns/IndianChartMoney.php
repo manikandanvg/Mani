@@ -19,6 +19,8 @@ trait IndianChartMoney
         // HTML attribute, so one double quote here cuts the attribute short and the chart stays empty.
         $symbol = "'" . preg_replace('/[^\p{L}\p{Sc}. ]/u', '', (string) (Money::currency($code)?->symbol ?? '')) . "'";
         $locale = $code === 'INR' ? "'en-IN'" : "'en-US'";
+        // a widget with `protected bool $stacked = true` piles its bars up (datasets sharing a `stack`)
+        $stacked = ($this->stacked ?? false) ? 'true' : 'false';
 
         return RawJs::make(<<<JS
             {
@@ -34,7 +36,9 @@ trait IndianChartMoney
                     },
                 },
                 scales: {
+                    x: { stacked: {$stacked} },
                     y: {
+                        stacked: {$stacked},
                         beginAtZero: true,
                         ticks: {
                             callback: function (value) {

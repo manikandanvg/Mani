@@ -9,7 +9,8 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 /**
- * HQ dashboard — commissions month by month, BOOKED against DISBURSED (board 2026-11-15):
+ * HQ dashboard — commissions day by day, BOOKED against DISBURSED (board 2026-11-15; bars by the
+ * day, user 2026-12-22):
  *
  *   IC            commission_ledger type IC   booked on earned_on · disbursed on paid_on
  *   Level         commission_ledger type GAP  (the monthly level income)
@@ -17,11 +18,12 @@ use Illuminate\Support\Facades\DB;
  *   Bill margin   reseller_commissions        booked on the bill date (payable rows only —
  *                                             the old system paid everything up to 22-10-2026)
  *
- * "Booked" is the gross amount earned in the month; "disbursed" is the gross of the rows the
- * Commission Approval marked paid in the month. The legend toggles any line on or off.
+ * Two bars a day: what was booked (solid) and what the Commission Approval marked paid (light),
+ * each piled up from the four streams. The legend toggles any of them.
  */
 class CommissionFlowChart extends ChartWidget
 {
+    use Concerns\ChartPeriods;
     use Concerns\IndianChartMoney;
 
     protected static ?string $heading = 'Commissions — booked vs disbursed';
@@ -32,7 +34,9 @@ class CommissionFlowChart extends ChartWidget
 
     protected static ?string $maxHeight = '380px';
 
-    public ?string $filter = '6';
+    public ?string $filter = '14d';
+
+    protected bool $stacked = true;
 
     public static function canView(): bool
     {
@@ -41,84 +45,43 @@ class CommissionFlowChart extends ChartWidget
         return $u !== null && ! $u->isDistributor() && ! $u->isSupport();
     }
 
-    protected function getFilters(): ?array
-    {
-        return ['3' => 'Last 3 months', '6' => 'Last 6 months', '12' => 'Last 12 months'];
-    }
-
     public function getDescription(): ?string
     {
-        return __('All branches · gross per month · click a legend entry to hide / show its line');
-    }
-
-    protected function getType(): string
-    {
-        return 'line';
-    }
-
-    /** [Y-m => sum] of $sumColumn grouped by the month of $dateColumn. */
-    protected static function monthly($query, string $dateColumn, string $sumColumn, string $from): array
-    {
-        $month = DB::connection()->getDriverName() === 'sqlite'
-            ? "strftime('%Y-%m', {$dateColumn})"
-            : "DATE_FORMAT({$dateColumn}, '%Y-%m')";
-
-        return $query->whereNotNull($dateColumn)->whereDate($dateColumn, '>=', $from)
-            ->selectRaw("{$month} as ym, SUM({$sumColumn}) as total")
-            ->groupBy('ym')->pluck('total', 'ym')->map(fn ($v) => (float) $v)->all();
+        return __('All branches') . ' · ' . __('gross') . ' ' . $this->perWhat();
     }
 
     protected function getData(): array
     {
-        $months = in_array((int) $this->filter, [3, 6, 12], true) ? (int) $this->filter : 6;
+        $period = $this->period();
         $currency = Money::current();
 
-        $series = Cache::remember("hq-commission-flow:{$months}:" . now()->format('Y-m-d-H'), 900, function () use ($months) {
-            $from = now()->subMonthsNoOverflow($months - 1)->startOfMonth()->toDateString();
+        $series = Cache::remember("hq-commission-flow:{$period['from']}:{$period['unit']}:" . now()->format('Y-m-d-H'), 900, function () use ($period) {
             $today = now()->toDateString();
             $ledger = fn (string $type) => DB::table('commission_ledger')->where('type', $type);
             $cbc = fn () => DB::table('cbc_entries');
             $margin = fn () => ResellerCommission::query()->where('com_type_id', ResellerCommission::COM_BILL_MARGIN)->payable()->toBase();
 
             return [
-                'IC booked' => static::monthly($ledger('IC'), 'earned_on', 'amount', $from),
-                'IC disbursed' => static::monthly($ledger('IC')->where('status', 'paid'), 'paid_on', 'amount', $from),
-                'CBC booked' => static::monthly($cbc()->whereDate('cbc_date', '<=', $today), 'cbc_date', 'worth', $from),
-                'CBC disbursed' => static::monthly($cbc()->where('status', 'paid'), 'paid_on', 'worth', $from),
-                'Level booked' => static::monthly($ledger('GAP'), 'earned_on', 'amount', $from),
-                'Level disbursed' => static::monthly($ledger('GAP')->where('status', 'paid'), 'paid_on', 'amount', $from),
-                'Bill margin booked' => static::monthly($margin(), 'bill_date', 'com_value', $from),
-                'Bill margin disbursed' => static::monthly($margin()->where('status', 'paid'), 'paid_on', 'com_value', $from),
+                'IC booked' => static::grouped($ledger('IC'), 'earned_on', 'SUM(amount)', $period),
+                'CBC booked' => static::grouped($cbc()->whereDate('cbc_date', '<=', $today), 'cbc_date', 'SUM(worth)', $period),
+                'Level booked' => static::grouped($ledger('GAP'), 'earned_on', 'SUM(amount)', $period),
+                'Bill margin booked' => static::grouped($margin(), 'bill_date', 'SUM(com_value)', $period),
+                'IC disbursed' => static::grouped($ledger('IC')->where('status', 'paid'), 'paid_on', 'SUM(amount)', $period),
+                'CBC disbursed' => static::grouped($cbc()->where('status', 'paid'), 'paid_on', 'SUM(worth)', $period),
+                'Level disbursed' => static::grouped($ledger('GAP')->where('status', 'paid'), 'paid_on', 'SUM(amount)', $period),
+                'Bill margin disbursed' => static::grouped($margin()->where('status', 'paid'), 'paid_on', 'SUM(com_value)', $period),
             ];
         });
 
-        $keys = [];
-        $labels = [];
-        for ($i = $months - 1; $i >= 0; $i--) {
-            $m = now()->subMonthsNoOverflow($i)->startOfMonth();
-            $keys[] = $m->format('Y-m');
-            $labels[] = $m->format('M Y');
-        }
-
-        // one colour per stream; booked = solid, disbursed = dashed
+        // one colour per stream; booked = solid, disbursed = the same colour, lighter
         $colours = ['IC' => '#ab222f', 'CBC' => '#e6ad46', 'Level' => '#2563eb', 'Bill margin' => '#059669'];
         $datasets = [];
-        foreach ($series as $label => $byMonth) {
-            $stream = trim(str_replace(['booked', 'disbursed'], '', $label));
+        foreach ($series as $label => $figures) {
             $paid = str_contains($label, 'disbursed');
-            $datasets[] = [
-                'label' => __($label),
-                'data' => array_map(fn ($k) => round(Money::convert((float) ($byMonth[$k] ?? 0), $currency), 2), $keys),
-                'borderColor' => $colours[$stream] ?? '#6b7280',
-                'backgroundColor' => $colours[$stream] ?? '#6b7280',
-                'borderDash' => $paid ? [6, 4] : [],
-                'borderWidth' => 2,
-                'pointRadius' => 3,
-                'tension' => 0.25,
-                'fill' => false,
-            ];
+            $colour = ($colours[trim(str_replace(['booked', 'disbursed'], '', $label))] ?? '#6b7280') . ($paid ? '80' : '');
+            $datasets[] = $this->bars(__($label), $figures, $period, $colour, $paid ? 'disbursed' : 'booked', fn (float $v) => Money::convert($v, $currency));
         }
 
-        return ['datasets' => $datasets, 'labels' => $labels];
+        return ['datasets' => $datasets, 'labels' => $period['labels']];
     }
 }
