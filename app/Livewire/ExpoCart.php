@@ -212,11 +212,7 @@ class ExpoCart extends Component implements HasActions, HasForms
         }
     }
 
-    public function removeItemAction(): Action
-    {
-        return Action::make('removeItem')->label('Remove')->icon('heroicon-m-trash')->color('danger')->link()->size('sm')->requiresConfirmation()
-            ->action(fn (array $arguments) => $this->attempt(fn () => app(ExpoService::class)->removeItem($this->expo(), (int) ($arguments['id'] ?? 0))) && $this->refreshSpot());
-    }
+    // Board 2026-12-22: no remove for a cart row here — Head Office removes it at the branch's request.
 
     public function removePersonAction(): Action
     {

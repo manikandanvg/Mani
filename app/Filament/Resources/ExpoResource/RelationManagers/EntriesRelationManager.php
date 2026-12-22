@@ -37,7 +37,8 @@ class EntriesRelationManager extends RelationManager
     public function table(Table $table): Table
     {
         return $table
-            ->modifyQueryUsing(fn (Builder $query) => $query->whereNotNull('expo_entries.submitted_at')
+            // a cart never submitted is listed too: only Head Office can remove a row of it
+            ->modifyQueryUsing(fn (Builder $query) => $query->where(fn (Builder $q) => $q->whereNotNull('expo_entries.submitted_at')->orWhereHas('items'))
                 ->with('branch.distributorUser')->withCount('people')
                 ->withSum('people', 'fee')->withSum('items', 'pieces')->withSum('items', 'gold_grams')->withSum('items', 'silver_grams')->withSum('items', 'amount')
                 ->addSelect(['distributors' => ExpoEntryItem::selectRaw('COUNT(DISTINCT member_id)')->whereColumn('expo_entry_id', 'expo_entries.id')])
@@ -61,7 +62,7 @@ class EntriesRelationManager extends RelationManager
                     ->color(fn ($state) => ExpoEntry::COLORS[$state] ?? 'gray'),
             ])
             ->filters([
-                Tables\Filters\SelectFilter::make('status')->options(collect(ExpoEntry::STATUSES)->except(ExpoEntry::DRAFT)->all()),
+                Tables\Filters\SelectFilter::make('status')->options(ExpoEntry::STATUSES),
                 Tables\Filters\SelectFilter::make('branch_id')->label('Branch')->options(fn () => Branch::fullOptions())->searchable(),
             ])
             ->actions([
@@ -103,6 +104,20 @@ class EntriesRelationManager extends RelationManager
             ->form([Forms\Components\TextInput::make('reason')->required()->maxLength(200)])
             ->action(fn (ExpoEntry $record, array $data, Tables\Actions\Action $action) => $this->decide(
                 fn () => app(ExpoService::class)->reject($record, $data['reason']), 'Application rejected', $action));
+    }
+
+    /** Board 2026-12-22: a cart row is removed by Head Office only, at the branch's request (the Review popup). */
+    public function removeCartItem(int $itemId): void
+    {
+        try {
+            app(ExpoService::class)->removeItem($itemId);
+        } catch (HttpException $e) {
+            Notification::make()->danger()->title($e->getMessage())->persistent()->send();
+
+            return;
+        }
+        Notification::make()->success()->title('Removed from the cart')->send();
+        $this->dispatch('expo-changed');
     }
 
     protected function decide(\Closure $do, string $done, Tables\Actions\Action $action): void

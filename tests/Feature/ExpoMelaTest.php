@@ -252,7 +252,12 @@ class ExpoMelaTest extends TestCase
         $this->assertSame(['submitted', 2, 1], [$entry->status, $entry->items()->whereNotNull('held_at')->count(), $entry->people()->count()]);
         $this->assertSame(800.0, $this->stock($this->branch));
 
-        $page->callAction('correct')->assertSee('Add to cart')->callAction('removeItem', arguments: ['id' => $entry->items()->where('type', Item::CASH_WALLET)->value('id')]);
+        // board 2026-12-22: the dealer has no remove button for a cart row — Head Office removes it
+        $page->callAction('correct')->assertSee('Add to cart');
+        $this->assertFalse(method_exists(ExpoCart::class, 'removeItemAction'));
+        $cashRow = (int) $entry->items()->where('type', Item::CASH_WALLET)->value('id');
+        $this->refused(fn () => app(ExpoService::class)->removeItem($cashRow, $this->dealer), 'Head Office only');
+        app(ExpoService::class)->removeItem($cashRow, $this->admin);
         $this->assertSame([1, 5000.0], [$entry->items()->count(), (float) MemberWallet::find($a->id)->cash_balance]);
         $this->get(ExpoResource::getUrl('view', ['record' => $expo]))->assertOk()->assertSee('QRB');
     }
@@ -316,7 +321,7 @@ class ExpoMelaTest extends TestCase
         $this->assertStringContainsString('frozen', app(\App\Services\SalesCancelService::class)->blocker($sale));
         $this->assertStringContainsString('EXPO-0001', implode(' ', app(\App\Services\MemberForceDeleteService::class)->blockers($m)));
         $svc->correct($expo, $this->dealer);
-        $svc->removeItem($expo, $row->id, $this->dealer);
+        $svc->removeItem($row->id, $this->admin);
 
         $qr->update(['status' => 'redeemed']);
         $this->assertSame(['INV-G1'], array_keys($svc->sources($this->branch->id, $m->id, Item::BILL)));
@@ -364,7 +369,7 @@ class ExpoMelaTest extends TestCase
         $this->assertNotNull(Item::holdOnQr($qr));   // still frozen while it is corrected
         $this->refused(fn () => $svc->approve($entry, null, $this->admin), 'not waiting');
 
-        $svc->removeItem($expo, $entry->items->firstWhere('type', Item::BILL_QR)->id, $this->dealer);
+        $svc->removeItem($entry->items->firstWhere('type', Item::BILL_QR)->id, $this->admin);
         $this->assertNull(Item::holdOnQr($qr));
         $svc->removePerson($expo, $entry->people()->where('member_id', $b->id)->value('id'), $this->dealer);
         $this->assertSame(800.0, $this->stock($this->branch));
@@ -376,7 +381,7 @@ class ExpoMelaTest extends TestCase
         $this->refused(fn () => $svc->approve($entry, 1, $this->admin), 'open it again');   // reviewed before the correction
         $svc->approve($entry, 2, $this->admin);
         $this->refused(fn () => $svc->correct($expo, $this->dealer), 'can no longer be changed');
-        $this->refused(fn () => $svc->removeItem($expo, $entry->items()->value('id'), $this->dealer), 'can no longer be changed');
+        $this->refused(fn () => $svc->removeItem((int) $entry->items()->value('id'), $this->dealer), 'Head Office only');
         $this->refused(fn () => $svc->reject($entry, 'late', $this->admin), 'not waiting');
     }
 
@@ -392,7 +397,8 @@ class ExpoMelaTest extends TestCase
         $this->assertSame('1', ExpoResource::getNavigationBadge());
         $this->assertSame(1, collect(\App\Support\AdminTodo::items())->firstWhere('label', 'Expo Mela')['count']);
         $this->get(ExpoResource::getUrl('view', ['record' => $expo]))->assertOk()->assertSeeLivewire(EntriesRelationManager::class)->assertDontSeeLivewire(ExpoCart::class);
-        $this->applications($expo)->assertCanSeeTableRecords([$entry])->assertCanNotSeeTableRecords([$draft])->assertSee('Salem Branch')
+        // board 2026-12-22: a cart never submitted is listed too — only Head Office can remove a row of it
+        $this->applications($expo)->assertCanSeeTableRecords([$entry, $draft])->assertSee('Salem Branch')
             ->mountTableAction('review', $entry)->assertSee('Person LJE01')->assertSee('QRB')->assertSee('Total distributors: 2');
         $s = app(ExpoService::class)->summary($expo);
         $this->assertSame([1, 1, 2, 400.0, 2], [$s['branches'], $s['waiting'], $s['people'], $s['fees'], $s['distributors']]);
@@ -718,15 +724,21 @@ class ExpoMelaTest extends TestCase
         $this->assertSame(400.0, $this->stock($this->branch));
 
         // nothing leaves an approved application
-        $this->refused(fn () => $svc->removeItem($expo, $item->id, $this->dealer), 'can no longer be changed');
+        $this->refused(fn () => $svc->removeItem($item->id, $this->dealer), 'Head Office only');
         $this->refused(fn () => $svc->removePerson($expo, $person->id, $this->dealer), 'can no longer be changed');
         $this->assertSame([3, 3, 'approved'], [$entry->items()->count(), $entry->people()->count(), $entry->fresh()->status]);
 
         // on the screen: the forms stay, the remove buttons are gone
         $this->actingAs($this->dealer);
-        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])->assertSee('Add to cart')->assertSee('Add participant')
-            ->callAction('removeItem', arguments: ['id' => $item->id]);
+        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])->assertSee('Add to cart')->assertSee('Add participant')->assertDontSee('Remove');
         $this->assertSame(3, $entry->items()->count());
+
+        // Head Office removes a row at the branch's request (the Review popup): what was frozen goes back
+        $this->actingAs($this->admin);
+        Livewire::test(EntriesRelationManager::class, ['ownerRecord' => $expo, 'pageClass' => ViewExpo::class])
+            ->mountTableAction('review', $entry)->assertSee('Remove')->call('removeCartItem', $item->id);
+        $this->assertSame([2, 5000.0], [$entry->items()->count(), (float) MemberWallet::find($b->id)->cash_balance]);
+        $this->actingAs($this->dealer);
 
         // the expo is over: nothing more
         $expo->update(['starts_at' => now()->subDays(3), 'ends_at' => now()->subDay()]);
@@ -778,8 +790,9 @@ class ExpoMelaTest extends TestCase
             ->set('data.quantity', 403)->assertSet('problem', null)
             // a participant's fee (200) comes out of the same cash stock
             ->set('person.member_id', $a->id)->call('addPerson')
-            ->assertSet('sources', ['cash' => 'Branch cash stock — ₹203.00 left'])->assertSee('has only')
-            ->callAction('removeItem', arguments: ['id' => $first->id])
+            ->assertSet('sources', ['cash' => 'Branch cash stock — ₹203.00 left'])->assertSee('has only');
+        $svc->removeItem($first->id, $this->admin);   // Head Office, at the branch's request
+        $page->set('data.type', Item::SPOT_BOOKER)
             ->assertSet('sources', ['cash' => 'Branch cash stock — ₹803.00 left'])->assertSet('problem', null);
         $page->set('data.quantity', 803)->set('data.description', 'Ring')->call('add')->assertHasFormErrors(['coins' => 'required'], 'cartForm')
             ->set('data.coins', 4)->call('add')->assertHasNoErrors()
@@ -808,7 +821,7 @@ class ExpoMelaTest extends TestCase
         $svc->addPerson($expo, $m->id, $this->dealer);
         $this->refused(fn () => $svc->submit($expo, $this->dealer), 'Not enough cash stock');   // 200 of fees on top
         $this->assertSame(10000.0, $this->stock($this->branch));
-        $svc->removeItem($expo, (int) Item::value('id'), $this->dealer);
+        $svc->removeItem((int) Item::value('id'), $this->admin);
         $this->add($expo, $m, Item::SPOT_BOOKER, 'cash', 5000);
         $entry = $svc->submit($expo, $this->dealer);
         $this->assertSame([4800.0, 5000.0], [$this->stock($this->branch), (float) MemberWallet::find($m->id)->cash_balance]);

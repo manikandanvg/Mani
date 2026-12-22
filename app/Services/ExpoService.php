@@ -312,7 +312,7 @@ class ExpoService
                 default => $i->type === $row['type'] && (int) $i->member_id === $memberId && $i->metal === $row['metal'],
             });
             abort_if($twice !== null, 422, ($row['reference'] ?? $row['lines'][0]['name']) . ' is already in the cart'
-                . ($approved ? '.' : ' — remove it first to change it.'));
+                . '.');
 
             $jewellery = trim((string) ($data['description'] ?? ''));
             $item = $entry->items()->create($row + [
@@ -338,14 +338,29 @@ class ExpoService
         return $item;
     }
 
-    public function removeItem(Expo $expo, int $itemId, ?User $by = null): void
+    /**
+     * Board 2026-12-22: what is in a cart is never removed by the dealer — Head Office removes it, at the
+     * branch's request, whatever the status of the application. What was frozen goes back.
+     */
+    public function removeItem(int $itemId, ?User $by = null): Item
     {
-        $this->edit($expo, $by, function (ExpoEntry $entry) use ($itemId) {
-            $item = $entry->items()->lockForUpdate()->find($itemId);
+        $this->headOffice($by);
+        [$entry, $item] = DB::transaction(function () use ($itemId) {
+            $found = ExpoEntry::find((int) Item::whereKey($itemId)->value('expo_entry_id'));
+            abort_unless($found, 422, 'This row is no longer in the cart.');
+            [, $entry] = $this->lock($found);
+            $item = $entry->items()->with('member')->lockForUpdate()->find($itemId);
             abort_unless($item, 422, 'This row is no longer in the cart.');
+            abort_if($item->expo_sale_id !== null, 422, 'This was already used at the expo checkout — undo the checkout first.');
             $this->release($item, $entry);
             $item->delete();
+
+            return [$entry, $item];
         });
+        $this->tellDealer($entry, 'changed', 'Head Office removed from the cart: ' . Item::TYPES[$item->type] . ($item->reference ? ' ' . $item->reference : '')
+            . ' ₹' . Money::group((float) $item->amount) . ' of ' . $item->member?->name . '.');
+
+        return $item;
     }
 
     /**

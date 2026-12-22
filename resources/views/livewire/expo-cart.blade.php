@@ -1,9 +1,8 @@
-{{-- The dealer's application for an expo: cart → participants → submit. After the approval rows and people are still added, never removed. --}}
+{{-- The dealer's application for an expo: cart → participants → submit. A cart row is never removed here (Head Office does it); after the approval people are not removed either. --}}
 @php
     $svc = \App\Services\ExpoService::class;
     $money = fn ($v) => '₹' . \App\Support\Money::group((float) $v);
     $status = $entry?->status ?? 'draft';
-    $removeItem = $editable ? fn ($id) => ($this->removeItemAction)(['id' => $id]) : null;
     $removePerson = $editable ? fn ($id) => ($this->removePersonAction)(['id' => $id]) : null;
     // on an approved application an addition is final at once
     $final = $status === 'approved' ? __('This is added to the approved application at once and cannot be removed. Continue?') : null;
@@ -49,7 +48,7 @@
                 </div>
             </form>
         @endif
-        @include('filament.expo.cart-table', ['items' => $items, 'totals' => $totals, 'remove' => $removeItem, 'approved' => $status === 'approved'])
+        @include('filament.expo.cart-table', ['items' => $items, 'totals' => $totals, 'approved' => $status === 'approved'])
     </x-filament::section>
 
     <x-filament::section :heading="__('Participants') . ' (' . count($people) . ' / ' . $svc::MAX_PEOPLE . ')'" icon="heroicon-o-user-group">

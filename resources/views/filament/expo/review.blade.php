@@ -31,7 +31,7 @@
     @include('filament.pages.partials.data-sections', ['sections' => [['kv' => $kv]]])
     @include('filament.expo.tiles', ['tiles' => $tiles])
     <x-filament::section :heading="__('Cart')" :compact="true">
-        @include('filament.expo.cart-table', ['items' => $entry->items, 'totals' => $totals, 'remove' => null, 'approved' => $entry->status === 'approved'])
+        @include('filament.expo.cart-table', ['items' => $entry->items, 'totals' => $totals, 'remove' => $entry->status === 'cancelled' ? null : 'removeCartItem', 'approved' => $entry->status === 'approved'])
     </x-filament::section>
     <x-filament::section :heading="__('Participants')" :compact="true">
         @include('filament.expo.people-table', ['people' => $entry->people, 'remove' => null])

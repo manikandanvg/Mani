@@ -1,4 +1,4 @@
-{{-- An expo cart: $items (ExpoEntryItem), $totals; $remove = a closure giving the remove button of a row. --}}
+{{-- An expo cart: $items (ExpoEntryItem), $totals; $remove = the Livewire method that removes a row (Head Office only). --}}
 @php
     $svc = \App\Services\ExpoService::class;
     $money = fn ($v) => '₹' . \App\Support\Money::group((float) $v);
@@ -51,7 +51,12 @@
                     <td class="{{ $td }}" style="{{ $num }}">{{ $svc::weight((float) $i->gold_grams, (float) $i->silver_grams) }}</td>
                     <td class="{{ $td }} font-semibold text-gray-950 dark:text-white" style="{{ $num }}">{{ $money($i->amount) }}</td>
                     @if ($remove)
-                        <td class="{{ $td }}" style="text-align:right">{{ $remove($i->id) }}</td>
+                        <td class="{{ $td }}" style="text-align:right;white-space:nowrap">
+                            @unless ($i->expo_sale_id)
+                                <x-filament::link tag="button" color="danger" icon="heroicon-m-trash" size="sm" wire:click="{{ $remove }}({{ $i->id }})"
+                                    wire:confirm="{{ __('Remove this from the cart? What was frozen for it is released.') }}">{{ __('Remove') }}</x-filament::link>
+                            @endunless
+                        </td>
                     @endif
                 </tr>
             @empty
