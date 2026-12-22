@@ -82,8 +82,9 @@ class RedemptionService
         // Legacy QRs (board 2026-11-01): any branch, at the metal price of the QR's own date.
         $legacy = $qr->source === RedeemableQr::SOURCE_LEGACY;
         // User 2026-12-22: a QR carried over from the old system on a G10 Gold / Silver Purchase bill is
-        // blocked everywhere — Redeem QR, Sales Returns and the Expo Mela.
-        abort_if($legacy && $this->isMetalPurchasePlan($plan), 422,
+        // blocked everywhere — Redeem QR, Sales Returns and the Expo Mela. So is a QR made here for such
+        // an old-system bill.
+        abort_if($this->isMetalPurchasePlan($plan) && ($legacy || $bond?->isFromOldSystem()), 422,
             'This is a G10 purchase QR of the old system — it is blocked and cannot be redeemed, returned or used at the expo. Contact Head Office.');
         $modeA = $this->isMetalPurchasePlan($plan) && ! $legacy;
 
