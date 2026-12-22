@@ -207,8 +207,21 @@ class PendingLegacyQrTest extends TestCase
         Stock::create(['branch_id' => $other->id, 'catalog_product_id' => $cp->id, 'quantity' => 10]);
 
         $svc = app(RedemptionService::class);
+        // user 2026-12-22: an old-system QR on a G10 Gold / Silver Purchase bill is blocked everywhere
+        $plan = $qr->bond->plan;
+        if (in_array($plan->type, ['gold', 'silver'], true)) {
+            foreach ([false, true] as $forSalesReturn) {
+                try {
+                    $svc->lookup('RXJOBMW', $other->id, $forSalesReturn);
+                    $this->fail('an old-system G10 QR must be blocked');
+                } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+                    $this->assertStringContainsString('G10 purchase QR of the old system', $e->getMessage());
+                }
+            }
+            $plan->update(['type' => 'digital']);   // any other scheme still redeems as before
+        }
         $ctx = $svc->lookup('RXJOBMW', $other->id);
-        $this->assertSame('B', $ctx['mode'], 'legacy QR of a gold plan is NOT locked to the billing branch');
+        $this->assertSame('B', $ctx['mode'], 'a legacy QR is NOT locked to the billing branch');
         $this->assertEquals(10000.0, $ctx['frozen_rate']);
 
         $otp = $svc->generateOtp($qr->fresh());

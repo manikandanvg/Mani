@@ -91,6 +91,26 @@ class RedeemableQrTest extends TestCase
         $this->assertStringContainsString('already redeemed in the old system', (string) $svc->redeemedBefore($billing));
         $this->assertNull($svc->redeemedBefore($renewal));   // a renewal QR is this system's own entitlement
 
+        // user 2026-12-22: a QR carried over as pending whose own code is on an old-system redemption invoice
+        // was redeemed there; another carried-over QR of the same bill stays clean
+        $named = $mk('OLDNAMED', null);
+        $twin = $mk('OLDTWIN1', null);
+        RedeemableQr::whereIn('id', [$named->id, $twin->id])->update(['source' => RedeemableQr::SOURCE_LEGACY]);
+        $this->assertNull($svc->redeemedBefore($named->fresh()));
+        \App\Models\RedemptionInvoice::create([
+            'invoice_no' => '4599', 'invoice_date' => '2026-10-21', 'bond_id' => $bond->id, 'reference_no' => '23442',
+            'member_id' => $bond->member_id, 'branch_id' => $bond->branch_id, 'payment_mode' => 'passed', 'payment_reference' => 'OLDNAMED',
+            'legacy_restock' => 'ordered', 'taxable_total' => 48543.69, 'tax_total' => 1456.31, 'grand_total' => 50000,
+        ]);
+        $this->assertStringContainsString('already redeemed in the old system — invoice 4599', (string) $svc->redeemedBefore($named->fresh()));
+        $this->assertNull($svc->redeemedBefore($twin->fresh()));
+        try {
+            $svc->lookup('OLDNAMED', null, true);   // Sales Returns and the Expo Mela verify the same way
+            $this->fail('a QR named on an old-system redemption invoice must not verify');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            $this->assertStringContainsString('already redeemed in the old system', $e->getMessage());
+        }
+
         // a QR already redeemed / cancelled here says so, instead of "invalid QR"
         $this->assertStringContainsString('already redeemed', (string) $svc->redeemedBefore($mk('DONE0001', 'renewal', 'redeemed')));
         $this->assertStringContainsString('cancelled', (string) $svc->redeemedBefore($mk('VOID0001', 'renewal', 'cancelled')));

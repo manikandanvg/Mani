@@ -81,6 +81,10 @@ class RedemptionService
         $member = $qr->member;
         // Legacy QRs (board 2026-11-01): any branch, at the metal price of the QR's own date.
         $legacy = $qr->source === RedeemableQr::SOURCE_LEGACY;
+        // User 2026-12-22: a QR carried over from the old system on a G10 Gold / Silver Purchase bill is
+        // blocked everywhere — Redeem QR, Sales Returns and the Expo Mela.
+        abort_if($legacy && $this->isMetalPurchasePlan($plan), 422,
+            'This is a G10 purchase QR of the old system — it is blocked and cannot be redeemed, returned or used at the expo. Contact Head Office.');
         $modeA = $this->isMetalPurchasePlan($plan) && ! $legacy;
 
         if ($modeA && $currentBranchId !== null) {
@@ -146,6 +150,8 @@ class RedemptionService
      *  3. it is a billing QR minted here for a bill of the OLD system, and the old system has a
      *     redemption invoice for that bill — its QR was redeemed there. (A staged legacy QR was
      *     still pending there; renewal and settlement QRs are entitlements of this system.)
+     *  4. whatever its kind: the QR's own code is the payment reference of an old-system redemption
+     *     invoice — the old system redeemed it and left its queue row pending (user 2026-12-22).
      */
     public function redeemedBefore(RedeemableQr $qr, ?RedemptionInvoice $except = null): ?string
     {
@@ -164,6 +170,13 @@ class RedemptionService
         }
         if ($qr->status === 'cancelled') {
             return 'This QR is cancelled — it can no longer be redeemed.';
+        }
+
+        // User 2026-12-22: a QR carried over as pending whose OWN code stands on a redemption invoice of
+        // the old system was redeemed there — refused on Redeem QR, Sales Returns and the Expo Mela alike.
+        $named = filled($qr->qr_code) ? RedemptionInvoice::whereNotNull('legacy_restock')->where('payment_reference', $qr->qr_code)->orderBy('id')->first() : null;
+        if ($named) {
+            return $say($named, ' in the old system');
         }
 
         $billing = $qr->source !== RedeemableQr::SOURCE_LEGACY && in_array($qr->kind, [null, 'billing'], true);
