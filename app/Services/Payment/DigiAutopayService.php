@@ -247,29 +247,44 @@ class DigiAutopayService
                 ->orWhere('approval_reminded_at', '<=', $now->copy()->subHours(self::REMIND_AGAIN_HOURS)))
             ->with('member')->orderBy('id')->limit(500)->get()
             ->each(function (DigiAutopay $autopay) use (&$sent, $now) {
-                if (! $autopay->member) {
-                    return;
+                if ($this->remind($autopay, $now)) {
+                    $sent++;
                 }
-                try {
-                    $this->sync($autopay);
-                } catch (\Throwable $e) {
-                    Log::warning('AutoPay sync failed for plan ' . $autopay->id . ': ' . $e->getMessage());
-                }
-                $autopay->refresh();
-                // approved after all, or a plan for this metal is already running
-                if ($autopay->status !== DigiAutopay::STATUS_CREATED
-                    || DigiAutopay::where('member_id', $autopay->member_id)->where('metal', $autopay->metal)->whereIn('status', DigiAutopay::LIVE)->exists()) {
-                    return;
-                }
-                Notifier::to($autopay->member, 'wallet', 'Your Daily AutoPay is not active yet',
-                    'You started a daily Digi ' . ucfirst($autopay->metal) . ' AutoPay of ₹' . Money::group((float) $autopay->amount)
-                        . ' but the approval in your UPI app was not completed. Tap to start it again — you can cancel any time.',
-                    route: '/digimarket/autopay');
-                $autopay->update(['approval_reminders' => (int) $autopay->approval_reminders + 1, 'approval_reminded_at' => $now]);
-                $sent++;
             });
 
         return $sent;
+    }
+
+    /**
+     * One reminder for one plan that was never approved. Also what Head Office's "Send approval
+     * reminder" does (user 2026-12-23) — that one is not held back by the two-reminder limit, the
+     * three days or the hours. False when nothing was sent: the plan was approved after all, the
+     * saver already runs a plan for that metal, or the distributor is gone.
+     */
+    public function remind(DigiAutopay $autopay, ?Carbon $now = null): bool
+    {
+        $now ??= Carbon::now();
+        if ($autopay->status !== DigiAutopay::STATUS_CREATED || ! $autopay->member) {
+            return false;
+        }
+        try {
+            $this->sync($autopay);
+        } catch (\Throwable $e) {
+            Log::warning('AutoPay sync failed for plan ' . $autopay->id . ': ' . $e->getMessage());
+        }
+        $autopay->refresh();
+        // approved after all, or a plan for this metal is already running
+        if ($autopay->status !== DigiAutopay::STATUS_CREATED
+            || DigiAutopay::where('member_id', $autopay->member_id)->where('metal', $autopay->metal)->whereIn('status', DigiAutopay::LIVE)->exists()) {
+            return false;
+        }
+        Notifier::to($autopay->member, 'wallet', 'Your Daily AutoPay is not active yet',
+            'You started a daily Digi ' . ucfirst($autopay->metal) . ' AutoPay of ₹' . Money::group((float) $autopay->amount)
+                . ' but the approval in your UPI app was not completed. Tap to start it again — you can cancel any time.',
+            route: '/digimarket/autopay');
+        $autopay->update(['approval_reminders' => (int) $autopay->approval_reminders + 1, 'approval_reminded_at' => $now]);
+
+        return true;
     }
 
     /** Plans whose end date has come: closed, and the saver is told (board 2026-12-04). */

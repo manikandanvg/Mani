@@ -114,6 +114,18 @@ class DigiAutopayResource extends BaseResource
                             ->body($res['settled'] . ' debit(s) brought up to date. Plan is now: ' . (static::STATUS[$r->fresh()->status] ?? $r->fresh()->status) . '.')
                             ->send();
                     }),
+                Tables\Actions\Action::make('remind')->label('Send approval reminder')->icon('heroicon-o-bell-alert')->color('warning')
+                    ->requiresConfirmation()
+                    ->modalDescription(fn (DigiAutopay $r) => 'Reminders sent so far: ' . (int) $r->approval_reminders
+                        . ($r->approval_reminded_at ? ' (last ' . \Illuminate\Support\Carbon::parse($r->approval_reminded_at)->format('d M Y H:i') . ')' : '') . '.')
+                    ->visible(fn (DigiAutopay $r) => $r->status === DigiAutopay::STATUS_CREATED)
+                    ->action(function (DigiAutopay $r) {
+                        $sent = app(DigiAutopayService::class)->remind($r);
+                        $sent
+                            ? Notification::make()->success()->title('Reminder sent to ' . ($r->member?->member_code ?? 'the distributor'))->send()
+                            : Notification::make()->warning()->title('No reminder sent')
+                                ->body('Plan is now: ' . (static::STATUS[$r->fresh()->status] ?? $r->fresh()->status) . ', or the distributor already runs an AutoPay for this metal.')->send();
+                    }),
                 Tables\Actions\Action::make('cancel')->label('Cancel plan')->icon('heroicon-o-x-circle')->color('danger')
                     ->requiresConfirmation()
                     ->modalDescription('The mandate is cancelled at the bank and no further amount is debited. Metal already bought stays with the distributor.')
@@ -123,7 +135,18 @@ class DigiAutopayResource extends BaseResource
                         Notification::make()->warning()->title('AutoPay plan cancelled')->send();
                     }),
             ])
-            ->bulkActions([]);
+            ->bulkActions([
+                Tables\Actions\BulkAction::make('remind')->label('Send approval reminder')->icon('heroicon-o-bell-alert')->color('warning')
+                    ->requiresConfirmation()
+                    ->modalDescription('Only the plans that are "Not approved" get a reminder.')
+                    ->deselectRecordsAfterCompletion()
+                    ->action(function (\Illuminate\Support\Collection $records) {
+                        $service = app(DigiAutopayService::class);
+                        $sent = $records->filter(fn (DigiAutopay $r) => $service->remind($r))->count();
+                        Notification::make()->success()->title($sent . ' reminder(s) sent')
+                            ->body(($records->count() - $sent) . ' skipped (approved, ended, or an AutoPay for that metal already runs).')->send();
+                    }),
+            ]);
     }
 
     public static function infolist(Infolist $infolist): Infolist

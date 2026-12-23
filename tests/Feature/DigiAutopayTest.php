@@ -185,6 +185,22 @@ class DigiAutopayTest extends TestCase
         $this->artisan('digi:autopay-remind')->assertSuccessful();
         $this->assertSame(DigiAutopay::STATUS_ACTIVE, $silver->fresh()->status);
         $this->assertSame(2, $count());
+
+        // user 2026-12-23: Head Office sends it once more by hand — past the two reminders and the three days
+        Carbon::setTestNow('2026-12-23 22:30:00');
+        $this->tokens = [];
+        $silver = $silver->fresh();
+        $this->actingAs(\App\Models\User::forceCreate(['name' => 'Admin', 'email' => 'hq2@example.test', 'password' => bcrypt('x'), 'status' => 'active']));
+        $page = \App\Filament\Resources\DigiAutopayResource\Pages\ListDigiAutopays::class;
+        \Livewire\Livewire::test($page)
+            ->assertTableActionVisible('remind', $plan)
+            ->assertTableActionHidden('remind', $silver)
+            ->callTableAction('remind', $plan);
+        $this->assertSame(3, $count());
+        $this->assertSame(3, (int) $plan->fresh()->approval_reminders);
+        // several at once: the active plan is skipped
+        \Livewire\Livewire::test($page)->callTableBulkAction('remind', [$plan, $silver]);
+        $this->assertSame(4, $count());
         Carbon::setTestNow();
     }
 
