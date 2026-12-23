@@ -129,6 +129,8 @@ class SupportChatPanel extends Component implements HasForms
             'thread' => $thread,
             'threads' => $threads,
             'facts' => \App\Services\Support\SupportBot::factsFor($thread),
+            // User 2026-12-23: the Track screens of this distributor, one click from the chat
+            'guides' => \App\Services\Support\TicketDesk::guidesForMember($thread->owner instanceof \App\Models\Member ? $thread->owner : null),
             'messages' => \App\Models\SupportMessage::whereIn('thread_id', $threads->keys())->with('supportUser')
                 ->orderBy('created_at')->orderBy('id')->get(),
         ]);

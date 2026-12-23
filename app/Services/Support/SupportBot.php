@@ -97,6 +97,17 @@ class SupportBot
 
     /** Ticket category → the ready reply to offer when the wording itself names no topic. */
     protected const TICKET_CATEGORY_TOPIC = [
+        // User 2026-12-23: a change request starts from "documents missing" — the usual first answer
+        'phone_change' => 'docs_missing',
+        'name_change' => 'docs_missing',
+        'account_transfer' => 'docs_missing',
+        'kyc_change' => 'docs_missing',
+        'incentive' => 'guide_earning',
+        'withdrawal' => 'withdrawal',
+        'sales_return' => 'sales_return',
+        'old_system' => 'old_system',
+        'gold_saving' => 'gold_saving',
+        'login' => 'login',
         'commission' => 'incentive',
         'billing' => 'documents',
         'scheme' => 'documents',
@@ -117,9 +128,17 @@ class SupportBot
             ->orderBy('id')->pluck('body')->implode("\n"));
 
         $fallback = (string) config('support_replies.bot.fallback', 'general');
+        // a change request raised through its form: the category says it all
+        if (TicketDesk::isChangeRequest($ticket->category)) {
+            return static::inLanguageOf(self::TICKET_CATEGORY_TOPIC[$ticket->category], $text);
+        }
         $topic = static::topicOf($text);
         if ($topic === $fallback) {
             $topic = self::TICKET_CATEGORY_TOPIC[$ticket->category] ?? $fallback;
+        }
+        // the same change asked in a plain ticket: the dealer is sent to the form
+        if (in_array($topic, ['phone_change', 'name_change', 'account_transfer'], true)) {
+            $topic = 'use_form';
         }
 
         return static::inLanguageOf($topic, $text);

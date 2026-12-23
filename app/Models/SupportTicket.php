@@ -22,6 +22,7 @@ class SupportTicket extends Model
     protected $casts = [
         'closed_at' => 'datetime',
         'attachments' => 'array',
+        'details' => 'array',             // the data of a change request (TicketDesk, 2026-12-23)
         'merged_ticket_nos' => 'array',   // numbers of the tickets folded into this one (2026-12-12 to 2026-12-16; tickets are no longer merged)
     ];
 
@@ -35,10 +36,21 @@ class SupportTicket extends Model
 
     public const CATEGORIES = [
         'general' => 'General',
+        // User 2026-12-23: the change requests, raised through their own form (TicketDesk).
+        'phone_change' => 'Mobile Number Change',
+        'name_change' => 'Name Change / Correction',
+        'account_transfer' => 'Switch Account to Another Person',
+        'kyc_change' => 'PAN / Aadhaar / Address / Bank Change',
         'billing' => 'Billing / Invoice',
         'scheme' => 'Scheme / Contract',
+        'gold_saving' => 'Gold Saving Renewal',
         'stock' => 'Stock / Order',
+        'sales_return' => 'Sales Return',
+        'incentive' => 'Sales Incentive / Bill Margin',
+        'withdrawal' => 'Withdrawal / Payout',
         'commission' => 'Commission / Wallet',
+        'old_system' => 'Old Software Balance / Stock',
+        'login' => 'Login / Billing ID',
         'app' => 'Mobile App',
         'device' => 'L-BOX Device',
         // Board 2026-11-27: the two requests Head Office must act on itself.

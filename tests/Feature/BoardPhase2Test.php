@@ -229,6 +229,7 @@ class BoardPhase2Test extends TestCase
         Livewire::actingAs($this->admin)->test(CreateSupportTicket::class)
             ->fillForm([
                 'subject' => 'Printer jam', 'priority' => 'medium', 'category' => 'device',   // required since 2026-11-27
+                'member_id' => $this->member('TK1')->id,                                      // required since 2026-12-08
                 'attachments' => [UploadedFile::fake()->image('jam.jpg', 200, 200)],
             ])
             ->call('create')

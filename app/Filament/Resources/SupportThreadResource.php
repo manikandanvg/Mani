@@ -73,6 +73,11 @@ class SupportThreadResource extends BaseResource
 
     public static function table(Table $table): Table
     {
+        // User 2026-12-23: a click anywhere on the row opens the chat popup, as on the ticket list.
+        if ($table instanceof \App\Filament\Support\IclTable) {
+            $table->rowClickOpens('chat');
+        }
+
         return $table
             ->defaultSort('last_message_at', 'desc')
             ->modifyQueryUsing(fn (\Illuminate\Database\Eloquent\Builder $query) => static::onePerPhone($query, $table->getLivewire()))

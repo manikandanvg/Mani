@@ -30,6 +30,30 @@ return [
      * version falls back to English. Same rule: fixed text, nothing about the member.
      */
     'tamil' => [
+        'sales_return' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. உங்கள் சேல்ஸ் ரிட்டர்ன் குறித்த கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nதலைமை அலுவலக ஒப்புதலுக்குப் பிறகே சேல்ஸ் ரிட்டர்ன் தொகை வழங்கப்படும்; காயின்கள் திருப்பித் தரப்பட்டிருந்தால், அவை கிளைக்கு வந்து சரிபார்க்கப்பட்ட பிறகு வழங்கப்படும். உங்கள் கோரிக்கையைச் சரிபார்த்து இதே உரையாடலில் தெரிவிப்போம்.\n\nசேல்ஸ் ரிட்டர்ன் எண் அல்லது பில் எண் மற்றும் தேதியைத் தயவுசெய்து தெரிவிக்கவும்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'old_system' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. பழைய சாஃப்ட்வேரில் இருந்த இருப்பு குறித்த உங்கள் கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nபழைய சாஃப்ட்வேரின் இருப்புகள், எங்கள் கணக்குப் பிரிவு பழைய பதிவுகளுடன் சரிபார்த்த பிறகே புதிய சாஃப்ட்வேரில் சேர்க்கப்படும். உங்கள் கோரிக்கையைச் சரிபார்த்து இதே உரையாடலில் தெரிவிப்போம்.\n\nஎது விடுபட்டுள்ளது (கேஷ் வாலட், டிஜி கோல்டு அல்லது ஸ்டாக்), அதன் தொகை அல்லது எடை, எந்த மாதத்திற்கு உரியது என்பதைத் தயவுசெய்து தெரிவிக்கவும்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'use_form' => "அன்புள்ள டீலரே,\n\nமொபைல் எண் மாற்றம், பெயர் மாற்றம் அல்லது ஐடியை வேறு நபருக்கு மாற்றுதல் ஆகியவை அதற்கான கோரிக்கைப் படிவத்தின் மூலம் மட்டுமே ஏற்கப்படும்.\n\nதயவுசெய்து புதிய டிக்கெட்டைப் பதிவு செய்து, Mobile Number Change, Name Change / Correction அல்லது Switch Account to Another Person என்ற வகையைத் தேர்ந்தெடுக்கவும். படிவத்தை நிரப்பி, கீழ்க்கண்டவற்றை இணைக்கவும்:\n• விநியோகஸ்தரும் டீலரும் கையொப்பமிட்ட கோரிக்கைக் கடிதம்\n• ஆதார் அட்டை\n• பான் அட்டை\n\nஇந்த உரையாடலை முடிக்கிறோம்; புதிய டிக்கெட்டிலிருந்து கோரிக்கை கவனிக்கப்படும்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'change_refused' => "அன்புள்ள டீலரே,\n\nஇந்தக் கோரிக்கையைச் சரிபார்த்தோம்; மாற்றத்தைச் செய்ய இயலவில்லை: ஆவணங்களில் உள்ள விவரங்கள் கோரிக்கையுடன் பொருந்தவில்லை.\n\nஇதற்கு மாறாகக் காட்டும் ஆவணம் உங்களிடம் இருந்தால், அதனுடன் கோரிக்கையை மீண்டும் பதிவு செய்யவும்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'guide_earning' => "அன்புள்ள டீலரே,\n\nஇதை நீங்களே பில்லிங் சாஃப்ட்வேரில் பார்க்கலாம்: Support & Track → Track Earning.\n\nவிநியோகஸ்தர் ஐடி (அல்லது மொபைல் எண்) உள்ளிடவும். ஒவ்வொரு சேல்ஸ் இன்சென்டிவ், பில் மார்ஜின் மற்றும் கூப்பன் ஆகியவை அவற்றின் தேதியுடனும், நிலுவையில் உள்ளதா, ஒப்புதல் பெற்றதா அல்லது வழங்கப்பட்டதா என்ற நிலையுடனும், அந்த விநியோகஸ்தரின் வாலட் பதிவுகளுடனும் அங்கே காட்டப்படும்.\n\nஅங்கே ஏதேனும் பதிவு இல்லை அல்லது தவறாக இருந்தால், பில் எண் மற்றும் தேதியுடன் இதே உரையாடலில் பதிலளிக்கவும்; அந்தப் பதிவைச் சரிபார்க்கிறோம்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'guide_distributor' => "அன்புள்ள டீலரே,\n\nஇதை நீங்களே பில்லிங் சாஃப்ட்வேரில் பார்க்கலாம்: Support & Track → Track Distributor.\n\nவிநியோகஸ்தர் ஐடி, மொபைல் எண் அல்லது பெயரை உள்ளிடவும். பதிவில் உள்ள சுயவிவரம், பில்கள் மற்றும் ஒப்பந்தங்கள், தங்க சேமிப்புத் தவணைகள், வாலட் மற்றும் அந்த விநியோகஸ்தரின் டிக்கெட்டுகள் அங்கே காட்டப்படும்.\n\nஅங்கே ஏதேனும் தவறாக இருந்தால், எது தவறு, அது எப்படி இருக்க வேண்டும் என்பதை இதே உரையாடலில் தெரிவிக்கவும்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'guide_qr' => "அன்புள்ள டீலரே,\n\nஇதை நீங்களே பில்லிங் சாஃப்ட்வேரில் பார்க்கலாம்: Support & Track → Track QR.\n\nQR குறியீடு, பில் எண், ஒப்பந்த எண் அல்லது விநியோகஸ்தர் ஐடியை உள்ளிடவும். ஒவ்வொரு QR-ம் அதன் மதிப்புடனும், நிலுவையில் உள்ளதா, ரிடீம் செய்யப்பட்டதா, ரத்து செய்யப்பட்டதா அல்லது தலைமை அலுவலக ஒப்புதலுக்காகக் காத்திருக்கிறதா என்ற நிலையுடனும், எங்கே எப்போது ரிடீம் செய்யப்பட்டது என்பதுடனும் அங்கே காட்டப்படும்.\n\nஅங்கே ஒரு QR இல்லை அல்லது அதன் நிலை தவறாக இருந்தால், QR குறியீடு அல்லது பில் எண்ணுடன் இதே உரையாடலில் பதிலளிக்கவும்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'guide_stock' => "அன்புள்ள டீலரே,\n\nஇதை நீங்களே பில்லிங் சாஃப்ட்வேரில் பார்க்கலாம்: Support & Track → Track Stock.\n\nஉங்கள் கிளையின் தங்கம், வெள்ளி மற்றும் கேஷ் ஸ்டாக்கின் ஒவ்வொரு நகர்வும் — பில்கள், ரிடீம்கள், ஒப்புதல் பெற்ற ஆர்டர்கள், ரிட்டர்ன்கள் — பதிவு செய்யப்பட்ட வரிசையில், ஒவ்வொன்றுக்கும் பிறகான இருப்புடன் அங்கே காட்டப்படும்.\n\nஅங்கே ஏதேனும் பதிவு இல்லை அல்லது தவறாக இருந்தால், அதன் தேதி மற்றும் பில் / ஆர்டர் எண்ணுடன் இதே உரையாடலில் பதிலளிக்கவும்.\n\nலார்ட்ஸ் உதவி மையம்",
+        'phone_change' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. உங்கள் மொபைல் எண் மாற்றக் கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nஉங்கள் பாதுகாப்பிற்காக, மொபைல் எண் மாற்றம் உங்கள் கிளை மூலம் அனுப்பப்படும் கோரிக்கையின் பேரில் மட்டுமே செய்யப்படும். தயவுசெய்து கீழ்க்கண்டவற்றுடன் உங்கள் கிளைக்குச் செல்லவும்:\n• நீங்களும் டீலரும் கையொப்பமிட்ட கோரிக்கைக் கடிதம்\n• ஆதார் அட்டை\n• பான் அட்டை\n\nகிளை இந்த ஆவணங்களுடன் \"Mobile Number Change\" டிக்கெட்டைப் பதிவு செய்யும்; தலைமை அலுவலகம் சரிபார்த்த பிறகு மாற்றம் செய்யப்படும். அடையாள எண்களை இந்த உரையாடலில் அனுப்ப வேண்டாம்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'name_change' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. உங்கள் பெயர் மாற்ற / திருத்தக் கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nஉங்கள் பாதுகாப்பிற்காக, பெயர் மாற்றம் உங்கள் கிளை மூலம் அனுப்பப்படும் கோரிக்கையின் பேரில் மட்டுமே செய்யப்படும். தயவுசெய்து கீழ்க்கண்டவற்றுடன் உங்கள் கிளைக்குச் செல்லவும்:\n• நீங்களும் டீலரும் கையொப்பமிட்ட கோரிக்கைக் கடிதம்\n• ஆதார் அட்டை\n• பான் அட்டை\n\nகிளை இந்த ஆவணங்களுடன் \"Name Change / Correction\" டிக்கெட்டைப் பதிவு செய்யும்; தலைமை அலுவலகம் சரிபார்த்த பிறகு மாற்றம் செய்யப்படும். அடையாள எண்களை இந்த உரையாடலில் அனுப்ப வேண்டாம்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'account_transfer' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. உங்கள் ஐடியை வேறு நபருக்கு மாற்றும் கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nஐடி மாற்றம் உங்கள் கிளை மூலம் அனுப்பப்படும் கோரிக்கையின் பேரில் மட்டுமே செய்யப்படும். தயவுசெய்து கீழ்க்கண்டவற்றுடன் உங்கள் கிளைக்குச் செல்லவும்:\n• நீங்களும் (தற்போதைய உரிமையாளர்) டீலரும் கையொப்பமிட்ட கோரிக்கைக் கடிதம்\n• புதிய நபரின் ஆதார் அட்டை\n• புதிய நபரின் பான் அட்டை\n\nகிளை இந்த ஆவணங்களுடன் \"Switch Account to Another Person\" டிக்கெட்டைப் பதிவு செய்யும்; தலைமை அலுவலகம் சரிபார்த்த பிறகு மாற்றம் செய்யப்படும். அடையாள எண்களை இந்த உரையாடலில் அனுப்ப வேண்டாம்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'change_done' => "அன்புள்ள விநியோகஸ்தரே,\n\nஉங்கள் ஆவணங்களைச் சரிபார்த்த பிறகு, நீங்கள் கோரிய மாற்றம் உங்கள் பதிவில் செய்யப்பட்டுள்ளது.\n\nமொபைல் எண் மாற்றப்பட்டிருந்தால், தயவுசெய்து புதிய எண்ணுடன் செயலியில் மீண்டும் உள்நுழையவும்.\n\nஇந்த உரையாடலை முடிக்கிறோம்; எப்போது வேண்டுமானாலும் மீண்டும் எங்களுக்கு எழுதலாம்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'docs_missing' => "அன்புள்ள டீலரே,\n\nஇந்த மாற்றத்தை இப்போது செய்ய இயலவில்லை: ஒரு ஆவணம் இல்லை அல்லது தெளிவாக இல்லை. மாற்றக் கோரிக்கைக்கு மூன்றும் தேவை:\n• விநியோகஸ்தரும் டீலரும் இருவரும் கையொப்பமிட்ட கோரிக்கைக் கடிதம்\n• ஆதார் அட்டை\n• பான் அட்டை\n\nவிடுபட்ட ஆவணத்தை இங்கே இணைத்து இதே உரையாடலில் பதிலளிக்கவும். அதுவரை கோரிக்கை திறந்தே இருக்கும்.\n\nலார்ட்ஸ் உதவி மையம்",
         'wallet' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. உங்கள் வாலட் / டிஜி கோல்டு இருப்பு குறித்த கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nஎங்கள் கணக்குப் பிரிவு உங்கள் இருப்பைப் பதிவுகளுடன் சரிபார்த்து வருகிறது. சரிபார்ப்பு முடிந்ததும் இதே உரையாடலில் தெரிவிப்போம்.\n\nவிரைவாகச் சரிபார்க்க, தயவுசெய்து கீழ்க்கண்டவற்றைத் தெரிவிக்கவும்:\n• நீங்கள் எதிர்பார்க்கும் தொகை\n• அது எந்த மாதம் அல்லது தேதிக்கு உரியது\n\nஉங்கள் கடவுச்சொல் அல்லது OTP-ஐ யாரிடமும் பகிர வேண்டாம்.\n\nலார்ட்ஸ் உதவி மையம்",
 
         'withdrawal' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. உங்கள் பணம் எடுத்தல் (Withdrawal) குறித்த கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nதலைமை அலுவலக ஒப்புதலுக்குப் பிறகு, உங்கள் கிளை மூலம் பணம் வழங்கப்படும். உங்கள் கோரிக்கையின் நிலையைச் சரிபார்த்து இதே உரையாடலில் தெரிவிப்போம்.\n\nகோரிக்கை செய்த தேதி மற்றும் தொகையை இதுவரை குறிப்பிடவில்லை என்றால், தயவுசெய்து தெரிவிக்கவும்.\n\nலார்ட்ஸ் உதவி மையம்",
@@ -71,9 +95,46 @@ return [
 
     // Which topic wins when a message fits several: the specific ones first, the broad
     // "wallet / amount missing" near the end.
-    'priority' => ['withdrawal', 'incentive', 'gold_saving', 'redeem', 'documents', 'status', 'profile', 'team', 'login', 'dealer', 'wallet', 'app'],
+    'priority' => ['account_transfer', 'phone_change', 'name_change', 'sales_return', 'old_system', 'withdrawal', 'incentive', 'gold_saving', 'redeem', 'documents', 'status', 'profile', 'team', 'login', 'dealer', 'wallet', 'app'],
 
     'templates' => [
+
+        // ---- change requests (user 2026-12-23): taken only on a branch ticket, with the three documents ----
+
+        'phone_change' => [
+            'title' => 'Mobile number change — how to request',
+            'match' => '(mobile|phone|cell)\s*(no\b|no\.|num\w*)\D{0,25}(chang|correct|updat|wrong)|(chang\w*|correct\w*|updat\w*)\D{0,25}(mobile|phone|cell)\s*(no\b|no\.|num\w*)|மொபைல் எண்|போன் நம்பர்',
+            'bot' => true,
+            'body' => "Dear Distributor,\n\nThank you for writing to us. We have noted your request to change your mobile number.\n\nFor your safety, a mobile number is changed only on a request raised by your branch. Please visit your branch with:\n• a request letter signed by you and by the dealer,\n• your Aadhaar card, and\n• your PAN card.\n\nThe branch raises a \"Mobile Number Change\" ticket with these documents, and Head Office makes the change after checking them. Please do not send ID numbers in this chat.\n\nLord's Support Desk",
+        ],
+
+        'name_change' => [
+            'title' => 'Name change / correction — how to request',
+            'match' => 'name.{0,20}(chang|correct|spell|mistake)|(chang|correct)\w*.{0,20}\bname\b|spelling|பெயர் மாற்ற',
+            'bot' => true,
+            'body' => "Dear Distributor,\n\nThank you for writing to us. We have noted your request to change / correct the name on your ID.\n\nFor your safety, a name is changed only on a request raised by your branch. Please visit your branch with:\n• a request letter signed by you and by the dealer,\n• your Aadhaar card, and\n• your PAN card.\n\nThe branch raises a \"Name Change / Correction\" ticket with these documents, and Head Office makes the change after checking them. Please do not send ID numbers in this chat.\n\nLord's Support Desk",
+        ],
+
+        'account_transfer' => [
+            'title' => 'Switch the account to another person — how to request',
+            'match' => 'id to (a )?new person|to (a )?new person|switch(ing)? (the |my )?(account|id)|transfer (of )?(the |my )?(id|account)|(account|id) (holder|owner)',
+            'bot' => true,
+            'body' => "Dear Distributor,\n\nThank you for writing to us. We have noted your request to switch your ID to another person.\n\nAn ID is switched only on a request raised by your branch. Please visit your branch with:\n• a request letter signed by you (the present holder) and by the dealer,\n• the Aadhaar card of the new person, and\n• the PAN card of the new person.\n\nThe branch raises a \"Switch Account to Another Person\" ticket with these documents, and Head Office makes the change after checking them. Please do not send ID numbers in this chat.\n\nLord's Support Desk",
+        ],
+
+        'sales_return' => [
+            'title' => 'Sales return — status',
+            'match' => 'sales? returns?|return sales|\bSR-\d',
+            'bot' => true,
+            'body' => "Dear Distributor,\n\nThank you for writing to us. We have noted your query about a sales return.\n\nA sales return is paid after Head Office has approved it; for a return of coins, after the coins have reached the branch and been checked. We are checking your case and will update you in this chat.\n\nPlease reply with the sales return number (SR-…) or the bill number, and the date.\n\nLord's Support Desk",
+        ],
+
+        'old_system' => [
+            'title' => 'Old software balance / Digi Gold / stock',
+            'match' => '\bold\s+(app|software|billing|digi|wallet)|not credited\s+to new|transfer to new app',
+            'bot' => true,
+            'body' => "Dear Distributor,\n\nThank you for writing to us. We have noted your query about a balance of the old software.\n\nBalances of the old software are brought into the new one after our accounts team has verified them against the old records. We are checking your case and will update you in this chat.\n\nPlease reply with what is missing (cash wallet, Digi Gold or stock), the amount or weight, and the month it relates to.\n\nLord's Support Desk",
+        ],
 
         'wallet' => [
             'title' => 'Wallet / Digi Gold balance or amount missing',
@@ -203,6 +264,66 @@ return [
             'match' => null,
             'bot' => false,
             'body' => "Dear Distributor,\n\nYour query has been checked and resolved. Please check the app. We are closing this chat; you can write to us again at any time.\n\nThank you,\nLord's Support Desk",
+        ],
+
+        // ---- desk, change requests (user 2026-12-23) ----
+
+        'use_form' => [
+            'title' => 'Desk: raise it as a change request (form + documents)',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nA change of mobile number, of name, or of the person holding an ID is taken only through its own request form.\n\nPlease raise a new ticket and choose the category — Mobile Number Change, Name Change / Correction or Switch Account to Another Person. Fill the form and attach:\n• the request letter signed by the distributor and by the dealer,\n• the Aadhaar card, and\n• the PAN card.\n\nWe are closing this chat; the request will be taken up from the new ticket.\n\nLord's Support Desk",
+        ],
+
+        'docs_missing' => [
+            'title' => 'Desk: change request — documents missing or not clear',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nWe cannot make this change yet: a document is missing or cannot be read. A change request needs all three:\n• the request letter signed by BOTH the distributor and the dealer,\n• the Aadhaar card, and\n• the PAN card.\n\nPlease add the missing document here and reply in this chat. The request stays open until then.\n\nLord's Support Desk",
+        ],
+
+        'change_done' => [
+            'title' => 'Desk: change made in the record',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Distributor,\n\nThe change you asked for has been made in your record after checking your documents.\n\nIf your mobile number was changed, please sign in to the app again with the new number.\n\nWe are closing this chat; you can write to us again at any time.\n\nLord's Support Desk",
+        ],
+
+        'change_refused' => [
+            'title' => 'Desk: change request not accepted',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nWe have checked this request and cannot make the change: the details in the documents do not agree with the request.\n\nIf you have a document that shows otherwise, please raise the request again with it.\n\nLord's Support Desk",
+        ],
+
+        // ---- desk, "see it yourself" guides for a dealer (user 2026-12-23) ----
+
+        'guide_earning' => [
+            'title' => 'Dealer guide: check it in Track Earning',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nYou can see this yourself in the billing software: Support & Track → Track Earning.\n\nEnter the Distributor ID (or the mobile number). The screen lists every sales incentive, bill margin and coupon with its date and whether it is pending, approved or paid, and the wallet entries of that distributor.\n\nIf an entry is missing or wrong there, reply in this chat with the bill number and the date, and we will check that entry.\n\nLord's Support Desk",
+        ],
+
+        'guide_distributor' => [
+            'title' => 'Dealer guide: check it in Track Distributor',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nYou can see this yourself in the billing software: Support & Track → Track Distributor.\n\nEnter the Distributor ID, the mobile number or the name. The screen shows the profile on record, the bills and contracts, the Gold Saving renewals, the wallet and the tickets of that distributor.\n\nIf something there is wrong, reply in this chat with what is wrong and what it should be.\n\nLord's Support Desk",
+        ],
+
+        'guide_qr' => [
+            'title' => 'Dealer guide: check it in Track QR',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nYou can see this yourself in the billing software: Support & Track → Track QR.\n\nEnter the QR code, the bill number, the contract number or the Distributor ID. The screen shows every QR with its value, whether it is pending, redeemed, cancelled or waiting for Head Office, and where and when it was redeemed.\n\nIf a QR is missing or its state is wrong there, reply in this chat with the QR code or the bill number.\n\nLord's Support Desk",
+        ],
+
+        'guide_stock' => [
+            'title' => 'Dealer guide: check it in Track Stock',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nYou can see this yourself in the billing software: Support & Track → Track Stock.\n\nThe screen lists every movement of your branch's gold, silver and cash stock in the order it was recorded — bills, redemptions, orders approved, returns — with the balance after each.\n\nIf an entry there is missing or wrong, reply in this chat with its date and the bill / order number.\n\nLord's Support Desk",
         ],
 
         'no_change' => [

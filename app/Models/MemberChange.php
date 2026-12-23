@@ -13,7 +13,8 @@ class MemberChange extends Model
 {
     public const BANK_FIELDS = ['bank_holder' => 'Account name', 'bank_acno' => 'Account number', 'bank_name' => 'Bank name', 'ifsc' => 'IFSC code', 'upi' => 'UPI'];
 
-    public const KINDS = ['bank' => 'Bank details', 'photo' => 'Profile picture'];
+    /** 'profile' = a name / mobile number change made from a ticket request (TicketDesk::apply, 2026-12-23). */
+    public const KINDS = ['bank' => 'Bank details', 'photo' => 'Profile picture', 'profile' => 'Name / mobile number'];
 
     protected $guarded = [];
 
@@ -29,6 +30,12 @@ class MemberChange extends Model
             return filled($values['photo_path'] ?? null) ? 'Picture on file' : '—';
         }
         $parts = [];
+        if ($this->kind === 'profile') {
+            return implode(' · ', array_filter([
+                filled($values['name'] ?? null) ? 'Name ' . $values['name'] : null,
+                filled($values['phone'] ?? null) ? 'Mobile ' . $values['phone'] : null,
+            ])) ?: '—';
+        }
         foreach (self::BANK_FIELDS as $field => $label) {
             if (filled($values[$field] ?? null)) {
                 $parts[] = $label . ' ' . $values[$field];

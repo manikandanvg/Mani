@@ -43,6 +43,16 @@
         </details>
     @endif
 
+    @if (! empty($guides))
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="text-gray-500 dark:text-gray-400">{{ __('Check') }}</span>
+            @foreach ($guides as $g)
+                <a href="{{ $g['url'] }}" target="_blank" rel="noopener"
+                   style="padding:.2rem .7rem;border-radius:999px;border:1px solid #ab222f;color:#ab222f;font-weight:600">{{ __($g['label']) }}</a>
+            @endforeach
+        </div>
+    @endif
+
     {{-- Transcript — polls so the user's messages appear while the desk is typing. --}}
     <div
         wire:poll.5s

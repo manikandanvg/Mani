@@ -89,6 +89,8 @@ class SupportChatListTest extends TestCase
         // the list, with that chat's popup open, hears it: popup shut, chat gone from "Open chats"
         $b = $this->thread('LJW0099002', 'Withdrawal is pending');
         $list = Livewire::test(ListSupportThreads::class)->mountTableAction('chat', $b);
+        // user 2026-12-23: a click on the row opens the same popup, as on the ticket list
+        $this->assertSame('chat', $list->instance()->getTable()->getRecordAction($b));
         $b->update(['status' => 'closed']);
         $list->dispatch('support-thread-changed')
             ->assertSet('mountedTableActions', [])

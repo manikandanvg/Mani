@@ -74,7 +74,25 @@ class SupportTicketPanel extends Component implements HasForms
                 ->placeholder(__('Type a reply…'))
                 ->toolbarButtons(['bold', 'italic', 'underline', 'strike', 'bulletList', 'orderedList', 'link', 'blockquote', 'undo', 'redo'])
                 ->maxLength(8000),
+            // User 2026-12-23: more files on an open ticket — a document the desk asked for again,
+            // a proof for the dealer. Added to the ticket's own files.
+            Forms\Components\FileUpload::make('files')
+                ->hiddenLabel()
+                ->visible(fn () => $this->ticket()->status === 'open')
+                ->placeholder(__('Add files (photo / PDF)'))
+                ->multiple()->maxFiles(5)->disk('local')->directory('ticket-attachments')->visibility('private')->maxSize(10240)
+                ->acceptedFileTypes(['image/*', 'application/pdf'])
+                ->downloadable(false)->openable(false),
         ])->statePath('data');
+    }
+
+    /** The requested name / mobile number is written into the distributor's record (super admin). */
+    public function applyChange(): void
+    {
+        $ticket = \App\Services\Support\TicketDesk::apply($this->ticket());
+        \Filament\Notifications\Notification::make()->success()->title(__('Changed in the distributor\'s record'))
+            ->body($ticket->member?->member_code . ' · ' . $ticket->member?->name . ' · ' . $ticket->member?->phone)->send();
+        $this->dispatch('ticket-updated');
     }
 
     /** The ready reply that fits this ticket (worked out once per request). */
@@ -88,10 +106,18 @@ class SupportTicketPanel extends Component implements HasForms
     public function send(bool $close = false): void
     {
         $ticket = $this->ticket();
-        $html = trim((string) ($this->form->getState()['reply'] ?? ''));
+        $state = $this->form->getState();
+        $html = trim((string) ($state['reply'] ?? ''));
         $plain = SupportChatPanel::plain($html);
-        if ($plain === '') {
+        $files = $ticket->status === 'open' ? array_values((array) ($state['files'] ?? [])) : [];
+        if ($plain === '' && $files === []) {
             return;
+        }
+        if ($files !== []) {
+            $ticket->update(['attachments' => array_values(array_merge((array) ($ticket->attachments ?? []), $files))]);
+            $note = trans_choice('{1} :n file attached.|[2,*] :n files attached.', count($files), ['n' => count($files)]);
+            $plain = trim($plain . "\n" . $note);
+            $html .= '<p><em>' . e($note) . '</em></p>';
         }
 
         SupportTicketReply::create([
@@ -142,6 +168,10 @@ class SupportTicketPanel extends Component implements HasForms
         return view('livewire.support-ticket-panel', [
             'ticket' => $ticket,
             'isDesk' => static::isDesk(),
+            'request' => \App\Services\Support\TicketDesk::rows($ticket),
+            'documentLabels' => \App\Services\Support\TicketDesk::documentLabels($ticket),
+            'guides' => \App\Services\Support\TicketDesk::guides($ticket->category, $ticket->member),
+            'canApply' => \App\Services\Support\TicketDesk::canApply($ticket),
             'facts' => static::isDesk() && $ticket->member
                 ? \App\Services\Support\SupportBot::factsForMember($ticket->member) : [],
         ]);

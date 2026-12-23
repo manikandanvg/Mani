@@ -47,6 +47,43 @@
         </div>
     </div>
 
+    {{-- The change request as data (user 2026-12-23): what is on record → what is asked for. --}}
+    @if (! empty($request))
+        <div class="rounded-xl border px-4 py-2 text-sm" style="border-color:#e6ad46;background:rgba(230,173,70,.10)">
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <span class="font-semibold text-gray-900 dark:text-white">{{ __(SupportTicket::CATEGORIES[$ticket->category] ?? 'Request') }}</span>
+                @if (! empty($ticket->details['applied_at']))
+                    <x-filament::badge color="success">{{ __('Changed') }} {{ \Illuminate\Support\Carbon::parse($ticket->details['applied_at'])->timezone(config('app.timezone'))->format('d M Y H:i') }}</x-filament::badge>
+                @elseif ($canApply)
+                    <x-filament::button size="xs" color="success" type="button" icon="heroicon-o-check"
+                                        wire:click="applyChange" wire:loading.attr="disabled"
+                                        wire:confirm="{{ __('Write this change into the distributor\'s record now?') }}">
+                        {{ __('Apply change') }}
+                    </x-filament::button>
+                @endif
+            </div>
+            @foreach ($request as $label => $value)
+                <div class="flex flex-wrap gap-x-2">
+                    <span class="text-gray-500 dark:text-gray-400">{{ __($label) }}</span>
+                    <span class="font-medium text-gray-900 dark:text-white" style="overflow-wrap:anywhere">
+                        @if ($value[0] !== null) {{ $value[0] }} → @endif <strong>{{ $value[1] }}</strong>
+                    </span>
+                </div>
+            @endforeach
+        </div>
+    @endif
+
+    {{-- The Track screens that answer this kind of ticket, opened on the distributor. --}}
+    @if (! empty($guides))
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="text-gray-500 dark:text-gray-400">{{ __('Check') }}</span>
+            @foreach ($guides as $g)
+                <a href="{{ $g['url'] }}" target="_blank" rel="noopener"
+                   style="padding:.2rem .7rem;border-radius:999px;border:1px solid #ab222f;color:#ab222f;font-weight:600">{{ __($g['label']) }}</a>
+            @endforeach
+        </div>
+    @endif
+
     {{-- Attachments — a click previews the file here, over the popup. --}}
     {{-- (the files sit inside each ticket's first bubble, below) --}}
         <template x-teleport="body">
@@ -127,7 +164,9 @@
                                 @php
                                     $url = route('ticket.attachment', [$t->id, $i]);
                                     $type = $kind($path);
-                                    $label = __('File') . ' ' . ($i + 1) . ' · ' . strtoupper(pathinfo((string) $path, PATHINFO_EXTENSION));
+                                    // a request's documents carry their names: "Aadhaar card", "PAN card" …
+                                    $label = (isset($documentLabels[$i]) ? str(__($documentLabels[$i]))->limit(28) : __('File') . ' ' . ($i + 1))
+                                        . ' · ' . strtoupper(pathinfo((string) $path, PATHINFO_EXTENSION));
                                 @endphp
                                 <button type="button" title="{{ $label }}"
                                         @click="preview = { url: @js($url), type: @js($type), name: @js($t->ticket_no . ' · ' . $label) }"

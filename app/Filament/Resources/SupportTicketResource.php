@@ -132,10 +132,42 @@ class SupportTicketResource extends BaseResource
 
     public static function form(Form $form): Form
     {
+        $desk = \App\Services\Support\TicketDesk::class;
+        $request = fn (Forms\Get $get, string $operation) => $operation === 'create' && $desk::isChangeRequest($get('category'));
+        $member = fn (Forms\Get $get) => Member::find($get('member_id'));
+        // what was typed is read again whenever the wording or the distributor changes
+        $read = function (Forms\Get $get, Forms\Set $set, string $operation) use ($desk) {
+            if ($operation !== 'create') {
+                return;
+            }
+            $found = $desk::read($get('subject'), $get('member_id') ? (int) $get('member_id') : null);
+            if ($found['category'] && blank($get('category'))) {
+                $set('category', $found['category']);
+            }
+            if ($found['member_id'] && blank($get('member_id'))) {
+                $set('member_id', $found['member_id']);
+            }
+            foreach (['new_phone', 'new_name'] as $field) {
+                if ($found[$field] && blank($get('req_' . $field))) {
+                    $set('req_' . $field, $found[$field]);
+                }
+            }
+        };
+        $document = fn (string $key) => Forms\Components\FileUpload::make('doc_' . $key)
+            ->label(fn (Forms\Get $get) => $desk::DOCUMENTS[$get('category')][$key] ?? ucfirst($key))
+            ->visible(fn (Forms\Get $get) => isset($desk::DOCUMENTS[$get('category')][$key]))
+            ->multiple()->maxFiles(3)->disk('local')->directory('ticket-attachments')->visibility('private')->maxSize(10240)
+            ->acceptedFileTypes(['image/*', 'application/pdf'])
+            ->required()->validationMessages(['required' => 'Attach this document to submit the request.'])
+            ->downloadable(false)->openable(false);
+
         return $form->schema([
             Forms\Components\Section::make()->columns(2)->schema([
-                Forms\Components\TextInput::make('subject')->required()->maxLength(200)->columnSpanFull(),
-                Forms\Components\Select::make('category')->options(SupportTicket::CATEGORIES)->native(false)->required()
+                Forms\Components\TextInput::make('subject')->maxLength(200)->columnSpanFull()
+                    // a change request writes its own subject from the form
+                    ->required(fn (Forms\Get $get, string $operation) => ! $request($get, $operation))
+                    ->live(onBlur: true)->afterStateUpdated($read),
+                Forms\Components\Select::make('category')->options(SupportTicket::CATEGORIES)->native(false)->required()->searchable()->live()
                     ->helperText('To cancel a bill or a contract choose "Cancel Invoice/Contract"; for a settlement choose "Settlements" — and give the bill / contract number in the subject.'),
                 Forms\Components\Select::make('priority')->options(SupportTicket::PRIORITIES)
                     ->default('medium')->required()->native(false),
@@ -149,7 +181,7 @@ class SupportTicketResource extends BaseResource
                         ->limit(25)->pluck('name', 'id')
                         ->map(fn ($name, $id) => Member::find($id)?->member_code . ' — ' . $name))
                     ->getOptionLabelUsing(fn ($value) => ($m = Member::find($value)) ? "{$m->member_code} — {$m->name}" : null)
-                    ->searchable()->preload(false)
+                    ->searchable()->preload(false)->live()->afterStateUpdated($read)
                     // User 2026-12-08: a ticket is always raised FOR a distributor. Tickets from
                     // before the rule (no distributor) can still have their details edited.
                     ->required(fn (string $operation, ?SupportTicket $record) => $operation === 'create' || filled($record?->member_id))
@@ -168,11 +200,69 @@ class SupportTicketResource extends BaseResource
                         fn ($query) => $query->whereHas('roles', fn ($q) => $q->whereIn('name', ['support', 'admin', 'super_admin']))
                     )
                     ->native(false),
+                // User 2026-12-23: the Track screens that answer this kind of ticket — look there first.
+                Forms\Components\Placeholder::make('guides')->label('Check first')->columnSpanFull()
+                    ->visible(fn (Forms\Get $get) => filled($get('category')) && $desk::guides($get('category')) !== [])
+                    ->content(fn (Forms\Get $get) => new \Illuminate\Support\HtmlString(collect($desk::guides($get('category'), $member($get)))
+                        ->map(fn ($g) => '<a href="' . e($g['url']) . '" target="_blank" rel="noopener" '
+                            . 'style="display:inline-block;margin:.1rem .5rem .1rem 0;padding:.2rem .7rem;border-radius:999px;border:1px solid #ab222f;color:#ab222f;font-weight:600;font-size:.8rem">'
+                            . e(__($g['label'])) . '</a>')->implode(''))),
             ]),
+
+            // User 2026-12-23: a change request is a form — the new value, the reason, the documents.
+            Forms\Components\Section::make('Request details')
+                ->visible($request)->columns(2)
+                ->schema([
+                    Forms\Components\Placeholder::make('req_current')->label('Now on record')->columnSpanFull()
+                        ->content(fn (Forms\Get $get) => ($m = $member($get)) ? $m->member_code . ' · ' . $m->name . ' · ' . $m->phone : __('Choose the distributor above.')),
+                    Forms\Components\TextInput::make('req_new_name')
+                        ->label(fn (Forms\Get $get) => $get('category') === $desk::TRANSFER ? 'Name of the new person' : 'Correct name')
+                        ->visible(fn (Forms\Get $get) => in_array($get('category'), [$desk::NAME, $desk::TRANSFER], true))
+                        ->required()->maxLength(150)
+                        ->rule(fn (Forms\Get $get) => function (string $attribute, $value, \Closure $fail) use ($get, $member) {
+                            if (($m = $member($get)) && mb_strtoupper(trim((string) $value)) === mb_strtoupper(trim((string) $m->name))) {
+                                $fail('This is the name already on record.');
+                            }
+                        }),
+                    Forms\Components\TextInput::make('req_new_phone')
+                        ->label(fn (Forms\Get $get) => $get('category') === $desk::TRANSFER ? 'Mobile number of the new person' : 'New mobile number')
+                        ->visible(fn (Forms\Get $get) => in_array($get('category'), [$desk::PHONE, $desk::TRANSFER], true))
+                        ->required(fn (Forms\Get $get) => $get('category') === $desk::PHONE)
+                        ->tel()->regex('/^[6-9]\d{9}$/')->validationMessages(['regex' => 'Enter the 10-digit mobile number.'])
+                        ->rule(fn (Forms\Get $get) => function (string $attribute, $value, \Closure $fail) use ($get, $member, $desk) {
+                            if ($get('category') === $desk::PHONE && ($m = $member($get)) && $desk::digits((string) $value) === $desk::digits($m->phone)) {
+                                $fail('This is the number already on record.');
+                            }
+                        })
+                        ->helperText(fn (Forms\Get $get) => filled($get('req_new_phone'))
+                            && ($n = Member::where('phone', $get('req_new_phone'))->where('id', '!=', (int) $get('member_id'))->count()) > 0
+                                ? __(':n other distributor ID(s) already use this number.', ['n' => $n]) : null)
+                        ->live(onBlur: true),
+                    Forms\Components\TextInput::make('req_relation')->label('Relation to the present holder')
+                        ->visible(fn (Forms\Get $get) => $get('category') === $desk::TRANSFER)->required()->maxLength(60),
+                    Forms\Components\Select::make('req_kyc_field')->label('Detail to change')->options($desk::KYC_FIELDS)->native(false)
+                        ->visible(fn (Forms\Get $get) => $get('category') === $desk::KYC)->required(),
+                    Forms\Components\TextInput::make('req_new_value')->label('Correct detail')
+                        ->visible(fn (Forms\Get $get) => $get('category') === $desk::KYC)->required()->maxLength(250),
+                    Forms\Components\Textarea::make('req_reason')->label('Reason')->rows(2)->required()->maxLength(500)->columnSpanFull(),
+                    $document('letter'), $document('aadhaar'), $document('pan'), $document('proof'),
+                ]),
+
+            // The request as it was raised — read-only once the ticket exists.
+            Forms\Components\Section::make('Request')
+                ->visible(fn (?SupportTicket $record) => $record !== null && $desk::rows($record) !== [])
+                ->schema([
+                    Forms\Components\Placeholder::make('request_rows')->hiddenLabel()
+                        ->content(fn (?SupportTicket $record) => new \Illuminate\Support\HtmlString(collect($record ? $desk::rows($record) : [])
+                            ->map(fn ($v, $label) => '<div><span style="color:#6b7280">' . e(__($label)) . ':</span> '
+                                . ($v[0] !== null ? e($v[0]) . ' → ' : '') . '<strong>' . e($v[1]) . '</strong></div>')->implode(''))),
+                ]),
+
             // Board phase 2 (2026-08-28): a ticket cannot be raised without at least one
             // photo / file. Private disk; served through /admin/ticket-attachments (auth).
             Forms\Components\Section::make('Attachments')
                 ->description('Attach a photo or file that shows the issue — required to submit the ticket.')
+                ->hidden($request)   // a request carries its named documents above
                 ->schema([
                     Forms\Components\FileUpload::make('attachments')
                         ->label('Photo / files')
