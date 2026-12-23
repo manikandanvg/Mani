@@ -484,7 +484,18 @@ class Board20261215Test extends TestCase
         $page->callTableAction('top_up', $advance, ['amount' => 300000, 'mode' => 'cash', 'paid_on' => now()->toDateString()])->assertHasNoTableActionErrors();
         $this->assertSame(500000.0, $advance->fresh()->balance());
 
-        $page->mountTableAction('view', $advance)->assertSee('Bullion House')->assertSee('100 g bar')->unmountTableAction();
+        // user 2026-12-23: material given instead of money — worth its weight at the bullion price typed
+        $this->refused(fn () => $svc->pay($advance, ['mode' => 'material', 'paid_material' => 'gold', 'paid_weight' => 10]), 'weight and the price');
+        $page->callTableAction('top_up', $advance, ['mode' => 'material', 'paid_material' => 'gold', 'paid_purity' => '24K', 'paid_weight' => 10.5, 'paid_rate' => 14000,
+            'amount' => 1, 'paid_on' => now()->toDateString()])->assertHasNoTableActionErrors();
+        $given = $advance->fresh()->payments->firstWhere('mode', 'material');
+        $this->assertSame([147000.0, 'gold', '24K', 10.5, 14000.0, null], [(float) $given->amount, $given->material, $given->purity, (float) $given->weight, (float) $given->rate, $given->reference_no]);
+        $this->assertSame('Gold 24K · 10.5 g × ₹14,000.00', $given->materialLabel());
+        $this->assertSame(353000.0, $advance->fresh()->balance());
+        $this->assertSame(50.0, $this->stock($this->coin));   // nor does a material payment
+        $this->assertStringContainsString('Material (Gold 24K · 10.5 g', view('pdf.issue-voucher', ['v' => $advance->fresh(), 'from' => Branch::find(1)])->render());
+
+        $page->mountTableAction('view', $advance)->assertSee('Bullion House')->assertSee('Gold 24K')->assertSee('100 g bar')->unmountTableAction();
         $this->get(route('purchase-advance.pdf', $advance))->assertOk()->assertHeader('content-type', 'application/pdf');
         $advance->update(['notes' => 'BAR NOS G701035']);
         $paper = view('pdf.issue-voucher', ['v' => $advance->fresh(), 'from' => Branch::find(1)])->render();
@@ -494,9 +505,13 @@ class Board20261215Test extends TestCase
 
         $page->callTableAction('receive', $advance, [])->assertHasNoTableActionErrors();
         $this->assertSame('received', $advance->fresh()->status);
-        $svc->pay($advance, ['amount' => 500000, 'mode' => 'cash']);   // the balance is paid on delivery
+        $svc->pay($advance, ['amount' => 353000, 'mode' => 'cash']);   // the balance is paid on delivery
         $this->assertSame(0.0, $advance->fresh()->balance());
         $this->refused(fn () => $svc->cancel($advance, 'x'), 'already closed');
+        // material is worth what it weighs — also more than what is left
+        $page->callTableAction('top_up', $advance, ['mode' => 'material', 'paid_material' => 'silver', 'paid_purity' => '999', 'paid_weight' => 100, 'paid_rate' => 150,
+            'paid_on' => now()->toDateString()])->assertHasNoTableActionErrors();
+        $this->assertSame([1015000.0, 0.0], [(float) $advance->fresh()->paid_amount, $advance->fresh()->balance()]);
 
         $second = $svc->create(['job_title' => 'Necklace'] + $form);
         $this->refused(fn () => $svc->cancel($second, 'late', 200001), 'cannot be more');

@@ -801,6 +801,37 @@ class ExpoMelaTest extends TestCase
         $this->assertSame(0.0, $this->stock($this->branch));
     }
 
+    /** User 2026-12-23: a Spot Booker need not be of the branch — anything else in the cart still must be. */
+    public function test_a_spot_booker_may_be_a_distributor_of_any_branch(): void
+    {
+        $expo = $this->expo();
+        $svc = app(ExpoService::class);
+        $own = $this->member('LJE01', $this->branch);
+        $out = $this->member('LJX77', $this->other);
+        $this->stock($this->branch, 10000);
+
+        // found by the full ID or phone only; the branch's own by any part
+        $found = fn (string $q) => $svc->cartMembers($this->branch->id, $q)->pluck('member_code')->sort()->values()->all();
+        $this->assertSame(['LJE01'], $found('Person'));
+        $this->assertSame([], $found('LJX'));
+        $this->assertSame(['LJX77'], $found(' LJX77 '));
+        $this->assertSame(['LJX77'], $found($out->phone));
+
+        $this->actingAs($this->dealer);
+        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])
+            ->set('data.member_id', $out->id)->set('data.type', Item::CASH_WALLET)->assertSet('sources', [])
+            ->set('data.type', Item::SPOT_BOOKER)->assertSet('data.source', 'cash')
+            ->set('data.quantity', 4000)->set('data.coins', 1)->set('data.description', 'Ring')->call('add')->assertHasNoErrors();
+        $this->assertSame([$out->id, 4000.0], [(int) Item::value('member_id'), (float) Item::value('amount')]);
+
+        $this->refused(fn () => $this->add($expo, $out, Item::CASH_WALLET, 'cash', 100), 'distributor of this branch');
+        $this->refused(fn () => $svc->addPerson($expo, $out->id, $this->dealer), 'distributor ID');
+        $svc->addPerson($expo, $own->id, $this->dealer);
+        $svc->submit($expo, $this->dealer);
+        $this->assertSame(5800.0, $this->stock($this->branch));   // 4,000 Spot Booker + 200 fee
+        $this->assertSame(5000.0, (float) MemberWallet::find($out->id)->cash_balance);
+    }
+
     /** Board 2026-12-17: the distributor keeps the coins; the dealer's cash stock pays for the jewellery. */
     public function test_a_spot_booker_is_paid_from_the_branch_cash_stock(): void
     {

@@ -339,4 +339,15 @@ class AppRevert2Test extends TestCase
         $this->assertStringContainsString('11,000', $benefits[0]['value']);       // 1000 × 11
         $this->assertStringContainsString('12,000', end($benefits)['value']);     // maturity 11 + 1 bonus
     }
+
+    /** User 2026-12-23: G12 Forward is not offered by the calculator. */
+    public function test_calculator_leaves_out_g12_forward(): void
+    {
+        $make = fn (string $code) => \App\Models\Plan::create(['code' => $code, 'name' => ['en' => $code], 'plan_type' => 1, 'min_value' => 100, 'allocation_bv' => 100, 'is_active' => true]);
+        $g12 = $make('P202');
+        $make('P206');
+
+        $this->assertSame(['P206'], $this->getJson('/api/v1/calculator/plans')->assertOk()->json('data.*.code'));
+        $this->postJson('/api/v1/calculator', ['plan_id' => $g12->id, 'amount' => 1000])->assertNotFound();
+    }
 }

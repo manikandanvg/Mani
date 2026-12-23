@@ -97,7 +97,7 @@
             <tr><td colspan="11">
                 Rate <b>{{ $money($v->rate) }}</b> &nbsp;·&nbsp; Net total <b>{{ $money($v->net_total) }}</b> &nbsp;·&nbsp; Advance paid <b>{{ $money($v->paid_amount) }}</b> &nbsp;·&nbsp; Balance <b>{{ $money($v->balance()) }}</b>
                 @if ($v->refunded_amount !== null) &nbsp;·&nbsp; Returned by the vendor <b>{{ $money($v->refunded_amount) }}</b>@endif
-                <br>{{ $v->payments->map(fn ($p) => $p->paid_on?->format('d/m/Y') . ' ' . (PurchaseAdvancePayment::MODES[$p->mode] ?? $p->mode) . ($p->reference_no ? ' ' . $p->reference_no : '') . ' ' . $money($p->amount))->implode('; ') }}
+                <br>{{ $v->payments->map(fn ($p) => $p->paid_on?->format('d/m/Y') . ' ' . (PurchaseAdvancePayment::MODES[$p->mode] ?? $p->mode) . ($p->materialLabel() ? ' (' . $p->materialLabel() . ')' : '') . ($p->reference_no ? ' ' . $p->reference_no : '') . ' ' . $money($p->amount))->implode('; ') }}
             </td></tr>
             <tr><td colspan="11">Remarks: {{ $v->notes }}</td></tr>
         </tbody>

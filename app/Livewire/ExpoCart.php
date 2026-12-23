@@ -83,22 +83,25 @@ class ExpoCart extends Component implements HasActions, HasForms
         return ['cartForm', 'personForm'];
     }
 
-    protected function memberSelect(string $label): Forms\Components\Select
+    /** @param  bool  $anyBranch  the cart: a Spot Booker may be of another branch, found by the full distributor ID or phone */
+    protected function memberSelect(string $label, bool $anyBranch = false): Forms\Components\Select
     {
+        $own = fn () => app(ExpoService::class)->membersFor($this->branchId());
+
         return Forms\Components\Select::make('member_id')->label($label)->searchable()->required()
             ->searchPrompt('Type a name, distributor ID or phone')
-            ->getSearchResultsUsing(fn (string $search) => app(ExpoService::class)->membersFor($this->branchId())
-                ->where(fn ($q) => $q->where('name', 'like', "%{$search}%")->orWhere('member_code', 'like', "%{$search}%")->orWhere('phone', 'like', "%{$search}%"))
+            ->getSearchResultsUsing(fn (string $search) => ($anyBranch ? app(ExpoService::class)->cartMembers($this->branchId(), $search)
+                : $own()->where(fn ($q) => $q->where('name', 'like', "%{$search}%")->orWhere('member_code', 'like', "%{$search}%")->orWhere('phone', 'like', "%{$search}%")))
                 ->limit(50)->get()->mapWithKeys(fn (Member $m) => [$m->id => "{$m->name} ({$m->member_code})"])->all())
-            // the id comes from the browser: only a distributor of this branch is named
-            ->getOptionLabelUsing(fn ($value) => ($m = app(ExpoService::class)->membersFor($this->branchId())->whereKey($value)->first())
+            // the id comes from the browser
+            ->getOptionLabelUsing(fn ($value) => ($m = ($anyBranch ? Member::query() : $own())->whereKey($value)->first())
                 ? "{$m->name} ({$m->member_code})" : null);
     }
 
     public function cartForm(Form $form): Form
     {
         return $form->statePath('data')->columns(['default' => 1, 'md' => 2, 'xl' => 4])->schema([
-            $this->memberSelect('Distributor')->live()->afterStateUpdated(fn (Set $set, Get $get) => $this->loadSources($set, $get)),
+            $this->memberSelect('Distributor', true)->live()->afterStateUpdated(fn (Set $set, Get $get) => $this->loadSources($set, $get)),
             Forms\Components\Select::make('type')->options(Item::TYPES)->required()->live()->native(false)
                 ->afterStateUpdated(fn (Set $set, Get $get) => $this->loadSources($set, $get)),
             Forms\Components\Select::make('source')->label(fn (Get $get) => Item::TYPES[$get('type')] ?? 'Invoice / QR / Wallet')
@@ -132,7 +135,7 @@ class ExpoCart extends Component implements HasActions, HasForms
     {
         $memberId = (int) $get('member_id');
         $service = app(ExpoService::class);
-        $this->sources = $memberId && $get('type') && $service->membersFor($this->branchId())->whereKey($memberId)->exists()
+        $this->sources = $get('type') && $service->mayAdd($this->branchId(), $memberId, $get('type'))
             ? $service->sources($this->branchId(), $memberId, $get('type'), $this->spotLeft()) : [];
         $set('source', count($this->sources) === 1 ? (string) array_key_first($this->sources) : null);
         $this->pickSource($set, $get);

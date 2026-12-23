@@ -61,6 +61,21 @@ class ExpoService
             ->orWhereIn('member_code', User::where('branch_id', $branchId)->whereNotNull('member_code')->pluck('member_code')));
     }
 
+    /** May this distributor go into the branch's cart under this type? A Spot Booker may be of any branch (user 2026-12-23). */
+    public function mayAdd(int $branchId, int $memberId, ?string $type): bool
+    {
+        return $memberId > 0 && ($type === Item::SPOT_BOOKER ? Member::whereKey($memberId)->exists() : $this->membersFor($branchId)->whereKey($memberId)->exists());
+    }
+
+    /** The cart's distributor search: the branch's own by name, ID or phone; a distributor of another branch by the full ID or phone only. */
+    public function cartMembers(int $branchId, string $search): Builder
+    {
+        $search = trim($search);
+        $own = $this->membersFor($branchId)->where(fn ($q) => $q->where('name', 'like', "%{$search}%")->orWhere('member_code', 'like', "%{$search}%")->orWhere('phone', 'like', "%{$search}%"));
+
+        return Member::query()->where(fn ($w) => $w->whereIn('id', $own->select('id'))->orWhere('member_code', $search)->orWhere('phone', $search));
+    }
+
     /**
      * What the distributor has of one type, for the drop-down after "Type".
      *
@@ -298,7 +313,7 @@ class ExpoService
     {
         $item = $this->edit($expo, $by, function (ExpoEntry $entry) use ($data, $expo) {
             $memberId = (int) ($data['member_id'] ?? 0);
-            abort_unless($memberId && $this->membersFor((int) $entry->branch_id)->whereKey($memberId)->exists(), 422, 'Pick a distributor of this branch.');
+            abort_unless($this->mayAdd((int) $entry->branch_id, $memberId, (string) ($data['type'] ?? '')), 422, 'Pick a distributor of this branch.');
             $approved = $entry->status === ExpoEntry::APPROVED;
             if ($approved) {
                 Member::whereKey($memberId)->lockForUpdate()->value('id');   // as a submission: the same QR may lie in another branch's cart

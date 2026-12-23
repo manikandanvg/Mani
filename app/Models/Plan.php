@@ -45,6 +45,10 @@ class Plan extends Model
     public const AVAILABLE_DEALER = 'dealer';
     /** Head Office (HQ / admin) only — no dealer and no other Lord's Branch may bill it (user 2026-11-13, G12). */
     public const AVAILABLE_HQ = 'hq';
+
+    /** Schemes the app's Business Calculator does not offer (user 2026-12-23: G12 Forward). */
+    public const NOT_IN_CALCULATOR = ['P202'];
+
     public const AVAILABILITY_LABELS = [
         self::AVAILABLE_ALL => "Both — Lord's Branches and dealers",
         self::AVAILABLE_BRANCH => "Lord's Branches only",

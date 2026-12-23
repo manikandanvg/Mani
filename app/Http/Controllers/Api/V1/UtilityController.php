@@ -61,7 +61,7 @@ class UtilityController extends Controller
     public function calculatorPlans(): JsonResponse
     {
         return response()->json([
-            'data' => Plan::where('is_active', true)->orderBy('code')->get()
+            'data' => Plan::where('is_active', true)->whereNotIn('code', Plan::NOT_IN_CALCULATOR)->orderBy('code')->get()
                 ->map(fn (Plan $p) => [
                     'id' => $p->id,
                     'code' => $p->code,
@@ -84,7 +84,7 @@ class UtilityController extends Controller
             'amount' => ['required', 'numeric', 'min:1'],
         ]);
 
-        $plan = Plan::findOrFail($data['plan_id']);
+        $plan = Plan::whereNotIn('code', Plan::NOT_IN_CALCULATOR)->findOrFail($data['plan_id']);
         $amount = (float) $data['amount'];
 
         if ($amount < (float) $plan->min_value) {

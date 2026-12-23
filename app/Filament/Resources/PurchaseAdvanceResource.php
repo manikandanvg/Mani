@@ -126,13 +126,30 @@ class PurchaseAdvanceResource extends BaseResource
     /** One payment to the vendor: the advance of a new voucher, or a top-up. */
     public static function paymentFields(?\Closure $max = null): array
     {
+        $given = fn (Get $get) => $get('mode') === PurchaseAdvancePayment::MATERIAL;
+        $worth = function (Set $set, Get $get) {
+            $amount = round((float) $get('paid_weight') * (float) $get('paid_rate'), 2);
+            $set('amount', $amount > 0 ? $amount : null);
+        };
+
         return [
-            Forms\Components\TextInput::make('amount')->label('Amount paid (₹)')->numeric()->required()->prefix('₹')->minValue(0.01)
-                ->maxValue($max),
             Forms\Components\Select::make('mode')->label('Paid by')->options(PurchaseAdvancePayment::MODES)->default('bank')->required()
-                ->selectablePlaceholder(false)->live(),
-            Forms\Components\TextInput::make('reference_no')->label('UTR / cheque number')->maxLength(60)
-                ->required(fn (Get $get) => $get('mode') !== 'cash'),
+                ->selectablePlaceholder(false)->live()
+                ->afterStateUpdated(fn ($state, Set $set, Get $get) => $state === PurchaseAdvancePayment::MATERIAL ? $worth($set, $get) : null),
+            // paid in material instead of money (user 2026-12-23): amount = weight × the bullion price typed
+            Forms\Components\Select::make('paid_material')->label('Material given')->options(PurchaseAdvance::MATERIALS)->default('gold')
+                ->required()->selectablePlaceholder(false)->visible($given),
+            Forms\Components\TextInput::make('paid_purity')->label('Purity')->maxLength(20)->default('24K')->required()->visible($given),
+            Forms\Components\TextInput::make('paid_weight')->label('Weight (g)')->numeric()->required()->minValue(0.0001)->suffix('g')->visible($given)
+                ->live(onBlur: true)->afterStateUpdated($worth),
+            Forms\Components\TextInput::make('paid_rate')->label('Bullion price per gram (₹)')->numeric()->required()->minValue(0.01)->prefix('₹')->visible($given)
+                ->live(onBlur: true)->afterStateUpdated($worth),
+            Forms\Components\TextInput::make('amount')->label(fn (Get $get) => $given($get) ? 'Value of the material (₹)' : 'Amount paid (₹)')
+                ->numeric()->required()->prefix('₹')->minValue(0.01)->readOnly($given)
+                // material given is worth what it weighs: it may be more than what is left (user 2026-12-23)
+                ->maxValue(fn (Get $get) => $given($get) || $max === null ? null : $max($get)),
+            Forms\Components\TextInput::make('reference_no')->label(fn (Get $get) => $given($get) ? 'Reference / bar number' : 'UTR / cheque number')->maxLength(60)
+                ->required(fn (Get $get) => ! in_array($get('mode'), ['cash', PurchaseAdvancePayment::MATERIAL], true)),
             Forms\Components\DatePicker::make('paid_on')->label('Paid on')->default(now())->maxDate(now()->endOfDay())->required()->native(false),
             Forms\Components\FileUpload::make('attachment')->label('Receipt (image / PDF)')
                 ->disk('local')->directory('purchase-advance-receipts')->visibility('private')
@@ -174,7 +191,8 @@ class PurchaseAdvanceResource extends BaseResource
                 Tables\Columns\TextColumn::make('quantity')->formatStateUsing(fn ($state, PurchaseAdvance $r) => $r->quantityLabel())->sortable(),
                 Tables\Columns\TextColumn::make('net_total')->label('Net total')->baseMoney()->sortable(),
                 Tables\Columns\TextColumn::make('paid_amount')->label('Paid')->baseMoney()->sortable()
-                    ->description(fn (PurchaseAdvance $r) => $r->payments->count() . ' payment(s)'),
+                    ->description(fn (PurchaseAdvance $r) => $r->payments->count() . ' payment(s)'
+                        . (($n = $r->payments->where('mode', PurchaseAdvancePayment::MATERIAL)->count()) ? ' · ' . $n . ' in material' : '')),
                 Tables\Columns\TextColumn::make('balance')->label('Balance')->state(fn (PurchaseAdvance $r) => $r->balance())
                     ->formatStateUsing(fn ($state) => '₹' . Money::group((float) $state))->alignEnd(),
                 Tables\Columns\TextColumn::make('files')->label('Attachments')->state(fn (PurchaseAdvance $r) => static::fileLinks($r))->html()->placeholder('—'),
@@ -198,7 +216,7 @@ class PurchaseAdvanceResource extends BaseResource
                     ->modalHeading(fn (PurchaseAdvance $r) => 'Top-up — ' . $r->voucher_no . ' (₹' . Money::group($r->balance()) . ' left)')
                     ->modalWidth('2xl')
                     ->form(fn (PurchaseAdvance $r) => [Forms\Components\Grid::make(2)->schema(static::paymentFields(fn () => $r->balance()))])
-                    ->visible(fn (PurchaseAdvance $r) => $r->balance() > 0)
+                    ->visible(fn (PurchaseAdvance $r) => $r->status !== PurchaseAdvance::STATUS_CANCELLED)
                     ->action(fn (PurchaseAdvance $r, array $data) => static::attempt(
                         fn () => app(PurchaseAdvanceService::class)->pay($r, $data),
                         '₹' . Money::group((float) $data['amount']) . ' added to ' . $r->voucher_no)),
@@ -283,10 +301,11 @@ class PurchaseAdvanceResource extends BaseResource
                 $E::make('notes')->label('Remarks')->placeholder('—')->columnSpanFull(),
             ]),
             Infolists\Components\Section::make('Payments')->schema([
-                Infolists\Components\RepeatableEntry::make('payments')->label('')->columns(5)->schema([
+                Infolists\Components\RepeatableEntry::make('payments')->label('')->columns(6)->schema([
                     $E::make('paid_on')->label('Paid on')->date('d M Y'),
                     $E::make('amount')->baseMoney(),
                     $E::make('mode')->label('Paid by')->formatStateUsing(fn ($state) => PurchaseAdvancePayment::MODES[$state] ?? $state),
+                    $E::make('given')->label('Material given')->state(fn (PurchaseAdvancePayment $record) => $record->materialLabel())->placeholder('—'),
                     $E::make('reference_no')->label('UTR / cheque number')->placeholder('—')->copyable(),
                     $E::make('attachment')->label('Receipt')->placeholder('—')->formatStateUsing(fn () => 'Open')->color('primary')
                         ->url(fn (PurchaseAdvancePayment $record) => $record->attachment ? route('purchase-advance.receipt', $record->id) : null, true),

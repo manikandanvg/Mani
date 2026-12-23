@@ -20,6 +20,7 @@ class PurchaseAdvanceService
      * @param array $data vendor_id, voucher_date?, item_type, material, job_title, catalog_product_id?, purity?,
      *                    rate, quantity, unit?, net_total?, expected_on?, attachments?, notes?, created_by?,
      *                    and the first payment: amount, mode, reference_no?, paid_on?, attachment?
+     *                    — mode "material": paid_material, paid_purity?, paid_weight, paid_rate (amount = weight × rate)
      */
     public function create(array $data): PurchaseAdvance
     {
@@ -62,22 +63,33 @@ class PurchaseAdvanceService
     /** The advance itself or a top-up — also after the goods came, until the net total is paid. */
     public function pay(PurchaseAdvance $advance, array $data): PurchaseAdvancePayment
     {
-        $amount = round((float) ($data['amount'] ?? 0), 2);
-        abort_if($amount <= 0, 422, 'Enter the amount paid.');
         $mode = (string) ($data['mode'] ?? 'bank');
         abort_unless(isset(PurchaseAdvancePayment::MODES[$mode]), 422, 'Pick how the vendor was paid.');
+        $given = [];
+        if ($mode === PurchaseAdvancePayment::MATERIAL) {
+            // material given instead of money: worth its weight at the bullion price typed
+            abort_unless(isset(PurchaseAdvance::MATERIALS[$data['paid_material'] ?? '']), 422, 'Pick the material given.');
+            $weight = round((float) ($data['paid_weight'] ?? 0), 4);
+            $rate = round((float) ($data['paid_rate'] ?? 0), 2);
+            abort_if($weight <= 0 || $rate <= 0, 422, 'Enter the weight and the price of the material given.');
+            $given = ['material' => $data['paid_material'], 'weight' => $weight, 'rate' => $rate,
+                'purity' => filled($data['paid_purity'] ?? null) ? mb_substr(trim((string) $data['paid_purity']), 0, 20) : null];
+            $data['amount'] = $weight * $rate;
+        }
+        $amount = round((float) ($data['amount'] ?? 0), 2);
+        abort_if($amount <= 0, 422, 'Enter the amount paid.');
         $reference = BranchOrderService::normalizeUrn($data['reference_no'] ?? null);
-        abort_if($mode !== 'cash' && $reference === null, 422, 'Enter the UTR / cheque number of the payment.');
+        abort_if(! in_array($mode, ['cash', PurchaseAdvancePayment::MATERIAL], true) && $reference === null, 422, 'Enter the UTR / cheque number of the payment.');
 
-        return DB::transaction(function () use ($advance, $data, $amount, $mode, $reference) {
+        return DB::transaction(function () use ($advance, $data, $amount, $mode, $reference, $given) {
             $advance = PurchaseAdvance::whereKey($advance->id)->lockForUpdate()->firstOrFail();
             abort_if($advance->status === PurchaseAdvance::STATUS_CANCELLED, 422, 'This voucher is cancelled.');
-            abort_if($amount > $advance->balance() + 0.004, 422,
+            abort_if($mode !== PurchaseAdvancePayment::MATERIAL && $amount > $advance->balance() + 0.004, 422,
                 'Only ₹' . Money::group($advance->balance()) . ' is left to pay on ' . $advance->voucher_no . '.');
             abort_if($reference !== null && $advance->payments()->where('reference_no', $reference)->exists(), 422,
                 'Reference ' . $reference . ' is already entered on this voucher.');
 
-            $payment = PurchaseAdvancePayment::create([
+            $payment = PurchaseAdvancePayment::create($given + [
                 'purchase_advance_id' => $advance->id,
                 'amount' => $amount,
                 'mode' => $mode,
