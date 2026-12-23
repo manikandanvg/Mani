@@ -58,7 +58,7 @@ class TicketDesk
             . '|(chang\w*|correct\w*)\D{0,25}(phone|pnone|cell)|(phone|pnone|cell)\D{0,12}(chang|correct)|மொபைல் எண்|போன் நம்பர்',
         self::NAME => 'name.{0,20}(chang|correct|spell|mistake)|(chang|correct)\w*.{0,20}\bname\b|spelling|பெயர் மாற்ற|நேம் சேஞ்ச்',
         self::KYC => '\bpan\b|aadhaa?r|kyc|address|pincode|pin code|bank detail|ifsc|nominee',
-        'settlement' => 'settl|settalment|matured|expired',
+        'settlement' => 'settl|settalment|matur|(contract|scheme|plan|\\bg ?\\d{1,2}\\b).{0,25}expir|expir\\w*.{0,25}(contract|scheme|plan|\\bg ?\\d{1,2}\\b)',
         SupportTicket::CATEGORY_CANCEL => 'cancel|delete (this )?id|duplicat|wrongly (put|selected)',
         'sales_return' => 'sales? returns?|return sales|\bSR-\d',
         'old_system' => '\bold\s+(app|software|billing|digi|wallet)|migrat|not credited\s+to new|transfer to new app',

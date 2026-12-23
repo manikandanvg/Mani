@@ -30,6 +30,15 @@ return [
      * version falls back to English. Same rule: fixed text, nothing about the member.
      */
     'tamil' => [
+        'settlement' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. உங்கள் ஒப்பந்தத்தின் செட்டில்மென்ட் குறித்த கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nஒப்பந்தம், அதன் செட்டில்மென்ட் தேதியன்று அல்லது அதற்குப் பிறகு தலைமை அலுவலகத்தால் செட்டில் செய்யப்படும்: அது ஒப்பந்தத்தின் முடிவு தேதி; தங்க சேமிப்புத் திட்டத்திற்கு முடிவு தேதியிலிருந்து ஒரு மாதம் கழித்து. இதற்கான கோரிக்கையை உங்கள் கிளை \"Settlements\" டிக்கெட்டாகப் பதிவு செய்யும்; பின்னர் செட்டில்மென்ட் ஒரு QR ஆக வழங்கப்படும். அதை ஒப்பந்தத்தின் கிளையிலோ தலைமை அலுவலகத்திலோ ரிடீம் செய்யலாம்.\n\nதேதி கடந்திருந்தால், டிக்கெட்டைப் பதிவு செய்யுமாறு உங்கள் கிளையிடம் கேட்கவும்; நிலையைச் சரிபார்க்க ஒப்பந்த எண்ணை இங்கே தெரிவிக்கவும்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'settlement_raise' => "அன்புள்ள டீலரே,\n\nசெட்டில்மென்ட், ஒப்பந்தத்தின் விநியோகஸ்தருக்காக \"Settlements\" வகையில் பதிவு செய்யப்படும் டிக்கெட்டிலிருந்து மட்டுமே கவனிக்கப்படும். ஒப்பந்தத்தின் செட்டில்மென்ட் தேதியன்று அல்லது அதற்குப் பிறகே சாஃப்ட்வேர் அதை ஏற்கும்; இன்னும் தேதி வரவில்லை என்றால் அந்தத் தேதியைக் காட்டும்.\n\nதயவுசெய்து \"Settlements\" வகையில், ஒப்பந்த எண்ணைத் தலைப்பில் குறிப்பிட்டு புதிய டிக்கெட்டைப் பதிவு செய்யவும். இந்த உரையாடலை முடிக்கிறோம்; அந்த டிக்கெட்டிலிருந்து செட்டில்மென்ட் கவனிக்கப்படும்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'settlement_progress' => "அன்புள்ள டீலரே,\n\nஇந்த செட்டில்மென்ட் கோரிக்கை கிடைத்தது. எங்கள் கணக்குப் பிரிவு ஒப்பந்தம், செலுத்திய தவணைகள் மற்றும் இறுதி மதிப்பைச் சரிபார்த்து வருகிறது; அதன் பிறகு செட்டில்மென்ட் வழங்கப்படும்.\n\nஇதே உரையாடலில் தெரிவிப்போம். ஒப்பந்தத்தையும் அதன் QR-ஐயும் பில்லிங் சாஃப்ட்வேரில் Support & Track → Track Distributor மற்றும் Track QR பகுதிகளில் பார்க்கலாம்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'settlement_not_due' => "அன்புள்ள டீலரே,\n\nஇந்த ஒப்பந்தத்தைச் சரிபார்த்தோம்; அதன் செட்டில்மென்ட் தேதி இன்னும் வரவில்லை. ஒப்பந்தம் அதன் முடிவு தேதியன்று அல்லது அதற்குப் பிறகும், தங்க சேமிப்புத் திட்டம் முடிவு தேதியிலிருந்து ஒரு மாதம் கழித்தும் செட்டில் செய்யப்படும்.\n\nதயவுசெய்து அந்தத் தேதியன்று அல்லது அதற்குப் பிறகு செட்டில்மென்ட் டிக்கெட்டைப் பதிவு செய்யவும். இந்த உரையாடலை முடிக்கிறோம்.\n\nலார்ட்ஸ் உதவி மையம்",
+
+        'settlement_done' => "அன்புள்ள விநியோகஸ்தரே,\n\nஉங்கள் ஒப்பந்தம் செட்டில் செய்யப்பட்டு, செட்டில்மென்ட் ஒரு QR ஆக வழங்கப்பட்டுள்ளது. அது செயலியில் காட்டப்படும்; ஒப்பந்தத்தின் கிளையிலோ தலைமை அலுவலகத்திலோ அதை ரிடீம் செய்யலாம்.\n\nஇந்த உரையாடலை முடிக்கிறோம்; எப்போது வேண்டுமானாலும் மீண்டும் எங்களுக்கு எழுதலாம்.\n\nலார்ட்ஸ் உதவி மையம்",
         'sales_return' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. உங்கள் சேல்ஸ் ரிட்டர்ன் குறித்த கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nதலைமை அலுவலக ஒப்புதலுக்குப் பிறகே சேல்ஸ் ரிட்டர்ன் தொகை வழங்கப்படும்; காயின்கள் திருப்பித் தரப்பட்டிருந்தால், அவை கிளைக்கு வந்து சரிபார்க்கப்பட்ட பிறகு வழங்கப்படும். உங்கள் கோரிக்கையைச் சரிபார்த்து இதே உரையாடலில் தெரிவிப்போம்.\n\nசேல்ஸ் ரிட்டர்ன் எண் அல்லது பில் எண் மற்றும் தேதியைத் தயவுசெய்து தெரிவிக்கவும்.\n\nலார்ட்ஸ் உதவி மையம்",
 
         'old_system' => "அன்புள்ள விநியோகஸ்தரே,\n\nஎங்களைத் தொடர்பு கொண்டதற்கு நன்றி. பழைய சாஃப்ட்வேரில் இருந்த இருப்பு குறித்த உங்கள் கோரிக்கை பதிவு செய்யப்பட்டுள்ளது.\n\nபழைய சாஃப்ட்வேரின் இருப்புகள், எங்கள் கணக்குப் பிரிவு பழைய பதிவுகளுடன் சரிபார்த்த பிறகே புதிய சாஃப்ட்வேரில் சேர்க்கப்படும். உங்கள் கோரிக்கையைச் சரிபார்த்து இதே உரையாடலில் தெரிவிப்போம்.\n\nஎது விடுபட்டுள்ளது (கேஷ் வாலட், டிஜி கோல்டு அல்லது ஸ்டாக்), அதன் தொகை அல்லது எடை, எந்த மாதத்திற்கு உரியது என்பதைத் தயவுசெய்து தெரிவிக்கவும்.\n\nலார்ட்ஸ் உதவி மையம்",
@@ -95,7 +104,7 @@ return [
 
     // Which topic wins when a message fits several: the specific ones first, the broad
     // "wallet / amount missing" near the end.
-    'priority' => ['account_transfer', 'phone_change', 'name_change', 'sales_return', 'old_system', 'withdrawal', 'incentive', 'gold_saving', 'redeem', 'documents', 'status', 'profile', 'team', 'login', 'dealer', 'wallet', 'app'],
+    'priority' => ['account_transfer', 'phone_change', 'name_change', 'sales_return', 'old_system', 'settlement', 'withdrawal', 'incentive', 'gold_saving', 'redeem', 'documents', 'status', 'profile', 'team', 'login', 'dealer', 'wallet', 'app'],
 
     'templates' => [
 
@@ -127,6 +136,43 @@ return [
             'match' => 'sales? returns?|return sales|\bSR-\d',
             'bot' => true,
             'body' => "Dear Distributor,\n\nThank you for writing to us. We have noted your query about a sales return.\n\nA sales return is paid after Head Office has approved it; for a return of coins, after the coins have reached the branch and been checked. We are checking your case and will update you in this chat.\n\nPlease reply with the sales return number (SR-…) or the bill number, and the date.\n\nLord's Support Desk",
+        ],
+
+        // ---- settlements (user 2026-12-23) ----
+
+        'settlement' => [
+            'title' => 'Settlement / contract matured — how it is settled',
+            'match' => 'settl|settalment|matur|(contract|scheme|plan|\\bg ?\\d{1,2}\\b).{0,25}(expir|completed|ended)|(expir\\w*|completed).{0,25}(contract|scheme|plan|\\bg ?\\d{1,2}\\b)|closing amount|செட்டில்|முதிர்வு',
+            'bot' => true,
+            'body' => "Dear Distributor,\n\nThank you for writing to us. We have noted your query about the settlement of your contract.\n\nA contract is settled by Head Office on or after its settlement date: the end date of the contract, and for a Gold Saving plan one month after the end date. The request is raised by your branch as a \"Settlements\" ticket, and the settlement is then issued as a QR that is redeemed at the branch of the contract or at Head Office.\n\nPlease ask your branch to raise the ticket if the date has passed, and reply here with the contract number so that we can check its status.\n\nLord's Support Desk",
+        ],
+
+        'settlement_raise' => [
+            'title' => 'Desk: settlement — raise it as a Settlements ticket',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nA settlement is taken up only from a ticket of the category \"Settlements\", raised for the distributor of the contract. The software accepts it on or after the settlement date of the contract, and tells you the date when it is not yet due.\n\nPlease raise a new ticket under \"Settlements\" with the contract number in the subject. We are closing this chat; the settlement will be taken up from that ticket.\n\nLord's Support Desk",
+        ],
+
+        'settlement_progress' => [
+            'title' => 'Desk: settlement — received, under process',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nWe have received this settlement request. Our accounts team is checking the contract, the instalments paid and the closing value, and the settlement will be issued after that check.\n\nWe will update you in this chat. You can follow the contract and its QR in the billing software under Support & Track → Track Distributor and Track QR.\n\nLord's Support Desk",
+        ],
+
+        'settlement_not_due' => [
+            'title' => 'Desk: settlement — not yet due',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Dealer,\n\nWe have checked this contract and it has not reached its settlement date. A contract is settled on or after its end date, and a Gold Saving plan one month after its end date.\n\nPlease raise the settlement ticket on or after that date. We are closing this chat.\n\nLord's Support Desk",
+        ],
+
+        'settlement_done' => [
+            'title' => 'Desk: settlement — issued',
+            'match' => null,
+            'bot' => false,
+            'body' => "Dear Distributor,\n\nYour contract has been settled and the settlement has been issued as a QR. It is shown in the app, and it is redeemed at the branch of the contract or at Head Office.\n\nWe are closing this chat; you can write to us again at any time.\n\nLord's Support Desk",
         ],
 
         'old_system' => [

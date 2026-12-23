@@ -140,6 +140,12 @@ class SupportBot
         if (in_array($topic, ['phone_change', 'name_change', 'account_transfer'], true)) {
             $topic = 'use_form';
         }
+        // a settlement: under process on a Settlements ticket, "raise it as one" anywhere else
+        if ($ticket->category === 'settlement' && in_array($topic, ['settlement', $fallback], true)) {
+            $topic = 'settlement_progress';
+        } elseif ($topic === 'settlement') {
+            $topic = 'settlement_raise';
+        }
 
         return static::inLanguageOf($topic, $text);
     }

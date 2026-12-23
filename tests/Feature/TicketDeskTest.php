@@ -252,6 +252,23 @@ class TicketDeskTest extends TestCase
         $this->assertSame('guide_earning', SupportBot::suggestReplyForTicket($incentive));
         $this->assertStringContainsString('reply in this ticket', SupportBot::ticketHtml('guide_earning'));
 
+        // settlements (user 2026-12-23): the chat explains the route; a ticket gets "under process" or "raise it as one"
+        $this->assertSame('settlement', SupportBot::topicOf('my forward contract has expired please give settlement'));
+        $this->assertSame('settlement', SupportBot::topicOf('G12 plan matured'));
+        $this->assertSame('settlement', SupportBot::topicOf('Expiry G 12 scheme'));
+        $this->assertSame('settlement', TicketDesk::categoryOf('Expiry G 12 scheme'));
+        $this->assertSame('login', SupportBot::topicOf('otp expired, cannot login'));   // not every "expired" is a contract
+        $this->assertSame('settlement_raise', SupportBot::suggestReplyForTicket(
+            SupportTicket::create(['subject' => 'Expiry G 12 scheme', 'category' => 'scheme', 'priority' => 'medium', 'status' => 'open'])));
+        $this->assertSame('gold_saving', SupportBot::topicOf('gold saving renewal not updated'));
+        $settle = SupportTicket::create(['subject' => 'Gold saving plan settlement', 'category' => 'settlement', 'priority' => 'medium', 'status' => 'open']);
+        $this->assertSame('settlement_progress', SupportBot::suggestReplyForTicket($settle));
+        $wrong = SupportTicket::create(['subject' => 'The forward contract has expired so please give Settlement', 'category' => 'scheme', 'priority' => 'medium', 'status' => 'open']);
+        $this->assertSame('settlement_raise', SupportBot::suggestReplyForTicket($wrong));
+        foreach (['settlement', 'settlement_raise', 'settlement_progress', 'settlement_not_due', 'settlement_done'] as $key) {
+            $this->assertArrayHasKey($key, $options);
+        }
+
         $this->actingAs($this->admin);
         $labels = fn (string $category) => array_column(TicketDesk::guides($category, $this->member), 'label');
         $this->assertSame(['Track Earning', 'Track Distributor'], $labels('incentive'));
