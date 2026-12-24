@@ -256,7 +256,8 @@ class ExpoCheckoutService
         $sale = DB::transaction(function () use ($expo, $data, $lines, $payments, $by) {
             $expo = Expo::whereKey($expo->id)->lockForUpdate()->firstOrFail();
             abort_if($expo->status === 'cancelled', 422, 'This expo is cancelled.');
-            abort_if(now()->lt($expo->starts_at->copy()->startOfDay()), 422, 'The expo starts on ' . $expo->starts_at->format('d M Y') . '.');
+            // on the developer's machine (APP_ENV=local) the desks may be tried before the opening day (user 2026-12-24)
+            abort_if(! app()->environment('local') && now()->lt($expo->starts_at->copy()->startOfDay()), 422, 'The expo starts on ' . $expo->starts_at->format('d M Y') . '.');
             $memberId = (int) ($data['member_id'] ?? 0);
             abort_unless(isset($this->buyers($expo)[$memberId]), 422, 'Pick the distributor who is buying.');
 

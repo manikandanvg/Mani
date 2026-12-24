@@ -69,7 +69,8 @@ class ExpoPassService
         $by ??= auth()->user();
         abort_if(! $by || $by->isDistributor() || $by->isSupport(), 403, 'Head Office only.');
         $pass = $this->find($expo, $code);
-        abort_if(now()->lt($expo->starts_at->copy()->startOfDay()), 422, 'The expo starts on ' . $expo->starts_at->format('d M Y') . '.');
+        // on the developer's machine (APP_ENV=local) the gate may be tried before the opening day (user 2026-12-24)
+        abort_if(! app()->environment('local') && now()->lt($expo->starts_at->copy()->startOfDay()), 422, 'The expo starts on ' . $expo->starts_at->format('d M Y') . '.');
         abort_if(now()->gt($expo->ends_at->copy()->endOfDay()), 422, 'The expo is over.');
 
         return DB::transaction(function () use ($pass, $by) {
