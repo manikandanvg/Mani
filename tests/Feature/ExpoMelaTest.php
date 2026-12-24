@@ -245,7 +245,7 @@ class ExpoMelaTest extends TestCase
             ->assertSee('Person LJE01')->assertSee('QRB')->assertSee('Total distributors: 2')->assertActionDoesNotExist('nothing');
         $page->set('data.member_id', $far->id)->set('data.type', Item::CASH_WALLET)->assertSet('sources', []);   // another branch's distributor shows nothing
         $page->call('addPerson')->assertHasFormErrors(['member_id' => 'required'], 'personForm');
-        $page->set('person.member_id', $a->id)->call('addPerson')->assertHasNoErrors()->assertSee('Participants (1 / 5)');
+        $page->set('person.member_id', $a->id)->call('addPerson')->assertHasNoErrors()->assertSee('Participants (1 / 10)');
 
         $page->callAction('submit')->assertSee('Waiting for approval')->assertDontSee('Add to cart');
         $entry = ExpoEntry::firstOrFail();
@@ -346,15 +346,103 @@ class ExpoMelaTest extends TestCase
         $expo = $this->expo();
         $svc = app(ExpoService::class);
         $this->refused(fn () => $svc->addPerson($expo, 0, $this->dealer), 'Enter the distributor ID');
-        $this->refused(fn () => $svc->addPerson($expo, $this->member('LJE99', $this->other)->id, $this->dealer), 'Enter the distributor ID');
+        $this->refused(fn () => $svc->addPerson($expo, 999999, $this->dealer), 'Enter the distributor ID');
         $people = array_map(fn ($i) => $this->member('LJP' . $i, $this->branch), range(1, ExpoService::MAX_PEOPLE + 1));
         $svc->addPerson($expo, $people[0]->id, $this->dealer);
         $this->refused(fn () => $svc->addPerson($expo, $people[0]->id, $this->dealer), 'already on the list');
         foreach (array_slice($people, 1, ExpoService::MAX_PEOPLE - 1) as $p) {
             $svc->addPerson($expo, $p->id, $this->dealer);
         }
-        $this->refused(fn () => $svc->addPerson($expo, end($people)->id, $this->dealer), 'up to 5');
-        $this->assertSame(5, ExpoParticipant::count());
+        $this->refused(fn () => $svc->addPerson($expo, end($people)->id, $this->dealer), 'up to 10');
+        $this->assertSame(10, ExpoParticipant::count());
+    }
+
+    /** User 2026-12-24: a participant may be a distributor of any branch — found by the full ID or phone, as a Spot Booker. */
+    public function test_a_participant_may_be_a_distributor_of_any_branch(): void
+    {
+        $expo = $this->expo();
+        $far = $this->member('LJE99', $this->other);
+        $this->assertFalse(app(ExpoService::class)->cartMembers($this->branch->id, 'Person')->whereKey($far->id)->exists());
+        $this->assertTrue(app(ExpoService::class)->cartMembers($this->branch->id, 'LJE99')->whereKey($far->id)->exists());
+        $this->actingAs($this->dealer);
+        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])->set('person.member_id', $far->id)->call('addPerson');
+        $this->assertSame([$far->id], ExpoParticipant::pluck('member_id')->all());
+    }
+
+    /** User 2026-12-24: the balance, or a part of it, from the buyer's cash wallet — agreed with the code, back on an undo. */
+    public function test_the_balance_is_paid_from_the_buyers_cash_wallet_in_full_or_in_part(): void
+    {
+        [$expo, , $a] = $this->approvedToday();   // a: 1,000 frozen, 4,000 left in the cash wallet
+        $svc = app(\App\Services\ExpoCheckoutService::class);
+        $held = fn () => (float) MemberWallet::find($a->id)->cash_balance;
+        $this->assertSame(4000.0, $held());
+
+        $data = ['member_id' => $a->id, 'lines' => $this->jewel(1000), 'payments' => [['mode' => 'wallet', 'amount' => 5000]]];
+        $this->refused(fn () => $svc->sendCode($expo, $data, $this->admin), 'more than the balance');
+        $data = ['member_id' => $a->id, 'lines' => $this->jewel(10000), 'payments' => [['mode' => 'wallet', 'amount' => 4500], ['mode' => 'cash', 'amount' => 5800]]];
+        $this->refused(fn () => $svc->sendCode($expo, $data, $this->admin), 'holds ₹4,000');
+
+        // partial: 630 from the wallet, 400 in cash — the code is for exactly that wallet amount
+        $data = ['member_id' => $a->id, 'lines' => $this->jewel(1000), 'payments' => [['mode' => 'wallet', 'amount' => 630], ['mode' => 'cash', 'amount' => 400]]];
+        $svc->sendCode($expo, $data, $this->admin);
+        $code = $this->codeOf($a);
+        $more = ['payments' => [['mode' => 'wallet', 'amount' => 1030]], 'otp_code' => $code] + $data;
+        $this->refused(fn () => $svc->checkout($expo, $more, $this->admin), 'changed after');
+        $sale = $svc->checkout($expo, $data + ['otp_code' => $code], $this->admin);
+        $this->assertSame([1030.0, 630.0, 3370.0], [(float) $sale->collected, $sale->walletPaid(), $held()]);
+        $svc->cancel($sale, 'mistake', $this->admin);
+        $this->assertSame(4000.0, $held());
+
+        // in full
+        $sale = $this->buy($expo, $a, [], $this->jewel(1000), [['mode' => 'wallet', 'amount' => 1030]]);
+        $this->assertSame([1030.0, 2970.0], [$sale->walletPaid(), $held()]);
+        $this->get(route('expo.sale', $sale))->assertOk();
+
+        // on the screen: picking the wallet offers what is due, at most what it holds
+        $page = Livewire::test(\App\Filament\Pages\ExpoCheckout::class)->set('data.member_id', $a->id)->set('data.item_ids', [])->set('data.lines', $this->jewel(1000));
+        $key = array_key_first($page->get('data.payments'));
+        $page->set("data.payments.$key.mode", 'wallet')->assertSet("data.payments.$key.amount", 1030.0)->assertSee('Cash wallet holds');
+    }
+
+    /** User 2026-12-24: the "expo_user" role — the Expo desks and nothing else. */
+    public function test_expo_desk_staff_open_only_the_expo_desks(): void
+    {
+        [$expo, $entry, $a, $b] = $this->approvedToday();
+        Role::firstOrCreate(['name' => 'expo_user']);
+        $staff = User::forceCreate(['name' => 'Gate', 'email' => 'gate@example.test', 'password' => bcrypt('x'), 'status' => 'active']);
+        $staff->assignRole('expo_user');
+        $this->assertFalse($this->admin->isExpoUser());
+        $this->actingAs($staff);
+
+        foreach ([\App\Filament\Pages\ExpoPasses::class, \App\Filament\Pages\ExpoAttendanceRegister::class, \App\Filament\Pages\ExpoCheckout::class] as $page) {
+            $this->get($page::getUrl())->assertOk();
+        }
+        $this->get(\App\Filament\Pages\ExpoAttendanceRegister::getUrl())->assertSee('Premium Passes')->assertSee('Checkout')->assertDontSee('Support Tickets')->assertDontSee('Dashboard');
+        foreach (['/admin', ExpoResource::getUrl('index'), ExpoResource::getUrl('view', ['record' => $expo]), \App\Filament\Pages\Sales::getUrl(),
+            \App\Filament\Resources\SupportTicketResource::getUrl('index')] as $url) {
+            $this->get($url)->assertRedirect(\App\Filament\Pages\ExpoAttendanceRegister::getUrl());
+        }
+
+        // the gate and the counter work; Head Office decisions stay with Head Office
+        $pass = $entry->people()->where('member_id', $a->id)->first();
+        $this->assertFalse(app(\App\Services\ExpoPassService::class)->enter($expo, $a->phone)['again']);   // by phone
+        Livewire::test(\App\Filament\Pages\ExpoAttendanceRegister::class)->callTableAction('enter', $entry->people()->where('member_id', $b->id)->first())->assertSee('Entry granted');
+        $this->assertSame(2, \App\Models\ExpoAttendance::count());
+        Livewire::test(\App\Filament\Pages\ExpoPasses::class)->searchTable('LJE01')->assertCanSeeTableRecords([$pass])->assertCanNotSeeTableRecords($entry->people()->where('member_id', $b->id)->get());
+        $this->get(route('expo.pass', $pass))->assertOk();
+
+        $svc = app(\App\Services\ExpoCheckoutService::class);
+        $data = ['member_id' => $a->id, 'item_ids' => [], 'lines' => $this->jewel(1000), 'payments' => [['mode' => 'cash', 'amount' => 1030]]];
+        $svc->sendCode($expo, $data, $staff);
+        $sale = $svc->checkout($expo, $data + ['otp_code' => $this->codeOf($a)], $staff);
+        $this->get(route('expo.sale', $sale))->assertOk();
+        $this->get(route('redemption.pdf', $sale->invoice))->assertOk();
+        $this->get(route('redemption.pdf', $this->redeemed($a, 'RINV-9', 1)))->assertForbidden();
+        $this->get(route('contract.pdf', \App\Models\Bond::firstOrFail()))->assertForbidden();
+        $this->refused(fn () => $svc->cancel($sale, 'x', $staff), 'Head Office only');
+        $this->refused(fn () => app(ExpoService::class)->releaseUnused($entry->items()->value('id'), $staff), 'Head Office only');
+        $this->refused(fn () => app(ExpoService::class)->cancel($expo, 'x', $staff), 'Head Office only');
+        Livewire::test(\App\Filament\Pages\ExpoCheckout::class)->set('data.member_id', $a->id)->assertActionHidden('release')->assertTableActionHidden('undo', $sale);
     }
 
     public function test_a_correction_before_the_approval_moves_only_what_changed(): void
@@ -825,7 +913,6 @@ class ExpoMelaTest extends TestCase
         $this->assertSame([$out->id, 4000.0], [(int) Item::value('member_id'), (float) Item::value('amount')]);
 
         $this->refused(fn () => $this->add($expo, $out, Item::CASH_WALLET, 'cash', 100), 'distributor of this branch');
-        $this->refused(fn () => $svc->addPerson($expo, $out->id, $this->dealer), 'distributor ID');
         $svc->addPerson($expo, $own->id, $this->dealer);
         $svc->submit($expo, $this->dealer);
         $this->assertSame(5800.0, $this->stock($this->branch));   // 4,000 Spot Booker + 200 fee

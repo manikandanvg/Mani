@@ -42,8 +42,8 @@ class ExpoService
     /** stock_movements.ref_type; ref_id = the application. */
     public const MOVEMENT_REF = 'expo';
 
-    /** People a branch may bring (board 2026-12-16: "up to 3–5"). */
-    public const MAX_PEOPLE = 5;
+    /** People a branch may bring (user 2026-12-24: up to 10). */
+    public const MAX_PEOPLE = 10;
 
     // ───────────────────────────── what can be put in the cart ─────────────────────────────
 
@@ -379,13 +379,13 @@ class ExpoService
     }
 
     /**
-     * A person the branch brings — only a distributor can be added. On an approved application the
-     * fee is taken and the Premium Pass issued at once (board 2026-12-21).
+     * A person the branch brings — only a distributor can be added, of any branch (user 2026-12-24).
+     * On an approved application the fee is taken and the Premium Pass issued at once (board 2026-12-21).
      */
     public function addPerson(Expo $expo, int $memberId, ?User $by = null): ExpoParticipant
     {
         $person = $this->edit($expo, $by, function (ExpoEntry $entry, User $by) use ($memberId, $expo) {
-            abort_unless($memberId && $this->membersFor((int) $entry->branch_id)->whereKey($memberId)->exists(), 422, 'Enter the distributor ID of the participant.');
+            abort_unless($memberId && Member::whereKey($memberId)->exists(), 422, 'Enter the distributor ID of the participant.');
             abort_if($entry->people->contains('member_id', $memberId), 422, 'This participant is already on the list.');
             abort_if($entry->people->count() >= self::MAX_PEOPLE, 422, 'A branch can bring up to ' . self::MAX_PEOPLE . ' participants.');
             $approved = $entry->status === ExpoEntry::APPROVED;
@@ -577,7 +577,7 @@ class ExpoService
     protected function headOffice(?User $by): User
     {
         $by ??= auth()->user();
-        abort_if(! $by || $by->isDistributor() || $by->isSupport(), 403, 'Head Office only.');
+        abort_if(! $by || $by->isDistributor() || $by->isSupport() || $by->isExpoUser(), 403, 'Head Office only.');
 
         return $by;
     }

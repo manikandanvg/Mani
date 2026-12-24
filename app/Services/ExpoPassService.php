@@ -42,7 +42,7 @@ class ExpoPassService
                 ->whereHas('expo', fn ($e) => $e->where('ends_at', '>=', now()->startOfDay())))->latest('id')->get();
     }
 
-    /** The holder of a scanned QR — or of a pass number / distributor ID typed at the desk. */
+    /** The holder of a scanned QR — or of a pass number / distributor ID / phone number typed at the desk. */
     public function find(Expo $expo, string $code): ExpoParticipant
     {
         $code = trim($code);
@@ -50,7 +50,7 @@ class ExpoPassService
         $pass = ExpoParticipant::with('member', 'entry.branch', 'entry.expo')->whereNotNull('pass_no')
             ->where(fn ($q) => $q->where('pass_code', $code)
                 ->orWhere(fn ($w) => $w->whereHas('entry', fn ($e) => $e->where('expo_id', $expo->id))
-                    ->where(fn ($x) => $x->where('pass_no', $code)->orWhereHas('member', fn ($m) => $m->where('member_code', $code)))))
+                    ->where(fn ($x) => $x->where('pass_no', $code)->orWhereHas('member', fn ($m) => $m->where('member_code', $code)->orWhere('phone', $code)))))
             ->first();
         abort_unless($pass, 422, 'No Premium Pass found for this code.');
         abort_unless((int) $pass->entry->expo_id === (int) $expo->id, 422, 'This pass is for another expo: ' . $pass->entry->expo->name . '.');

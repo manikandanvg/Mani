@@ -99,6 +99,7 @@ Route::get('/admin/expo-sales/{sale}/pdf', function (\App\Models\ExpoSale $sale)
 Route::get('/admin/redemptions/{invoice}/pdf', function (\App\Models\RedemptionInvoice $invoice) {
     // 2026-12-06: a dealer login opens only the invoices of its own branch, or its own as a distributor
     $user = auth()->user();
+    abort_if($user->isExpoUser() && $invoice->expo_sale_id === null, 403);   // expo desk staff: checkout invoices only
     abort_if($user->isDistributor() && (int) $user->branch_id !== (int) $invoice->branch_id
         && ! (filled($user->member_code) && $invoice->member?->member_code === $user->member_code), 403);
 

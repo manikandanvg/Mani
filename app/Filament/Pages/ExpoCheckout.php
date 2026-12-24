@@ -147,10 +147,18 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                 Forms\Components\Repeater::make('payments')->label('Balance collected')->visible(fn () => $this->totals()['balance'] > 0)
                     ->reorderable(false)->addActionLabel('Add payment')->columns(3)->live()
                     ->schema([
-                        Forms\Components\Select::make('mode')->options(ExpoSale::MODES)->required()->default('cash')->selectablePlaceholder(false),
+                        // the buyer's cash wallet pays all of the balance or a part of it, as on a bill (user 2026-12-24)
+                        Forms\Components\Select::make('mode')->options(ExpoSale::MODES)->required()->default('cash')->selectablePlaceholder(false)->live()
+                            ->afterStateUpdated(function ($state, Get $get, Set $set) {
+                                if ($state === ExpoSale::WALLET && blank($get('amount'))) {
+                                    $t = $this->totals();
+                                    $set('amount', min($this->walletHeld(), max(0, round($t['balance'] - $t['collected'], 2))) ?: null);
+                                }
+                            })
+                            ->helperText(fn (Get $get) => $get('mode') === ExpoSale::WALLET ? 'Cash wallet holds ₹' . Money::group($this->walletHeld()) : null),
                         Forms\Components\TextInput::make('amount')->label('Amount (₹)')->numeric()->minValue(0.01)->required()->live(onBlur: true)
                             ->placeholder(fn () => number_format(max(0, $this->totals()['balance'] - $this->totals()['collected']), 2, '.', '')),
-                        Forms\Components\TextInput::make('reference')->maxLength(100),
+                        Forms\Components\TextInput::make('reference')->label('Payment reference')->maxLength(100),
                     ]),
                 Forms\Components\TextInput::make('otp_code')->label('Distributor\'s code')->required()->numeric()->length(6)->autocomplete(false)
                     ->placeholder('Code from the distributor\'s app')->maxWidth('md')
@@ -174,15 +182,22 @@ class ExpoCheckout extends Page implements HasForms, HasTable
             'collected' => $s['balance'] > 0 ? round((float) collect($d['payments'] ?? [])->sum(fn ($p) => (float) ($p['amount'] ?? 0)), 2) : 0.0];
     }
 
+    /** What the buyer's cash wallet holds now. */
+    public function walletHeld(): float
+    {
+        return app(ExpoService::class)->balance((int) ($this->data['member_id'] ?? 0) ?: null, Item::CASH_WALLET);
+    }
+
     public function sendCode(): void
     {
-        $registered = $this->attempt(fn () => app(ExpoCheckoutService::class)->sendCode(Expo::findOrFail((int) ($this->data['expo_id'] ?? 0)), $this->data));
-        if ($registered === null) {
-            return;
-        }
-        $registered
-            ? Notification::make()->success()->title('Code sent to the distributor\'s app')->send()
-            : Notification::make()->warning()->title('No phone is registered — the code is in the app inbox')->body('Ask the distributor to log into the app and read it there.')->persistent()->send();
+        $sent = $this->attempt(fn () => app(ExpoCheckoutService::class)->sendCode(Expo::findOrFail((int) ($this->data['expo_id'] ?? 0)), $this->data));
+        match ($sent) {
+            null => null,
+            'both' => Notification::make()->success()->title('Code sent to the distributor\'s app and by WhatsApp')->send(),
+            'app' => Notification::make()->success()->title('Code sent to the distributor\'s app')->body('WhatsApp did not go through.')->send(),
+            'whatsapp' => Notification::make()->success()->title('Code sent by WhatsApp to the distributor\'s registered number')->send(),
+            default => Notification::make()->warning()->title('The code could not be sent — it is in the app inbox')->body('The app is on no phone and WhatsApp did not go through. Check the distributor\'s registered number.')->persistent()->send(),
+        };
     }
 
     public function completeAction(): Action
@@ -212,6 +227,7 @@ class ExpoCheckout extends Page implements HasForms, HasTable
     public function releaseAction(): Action
     {
         return Action::make('release')->label('Release ticked')->icon('heroicon-o-lock-open')->color('gray')->requiresConfirmation()
+            ->visible(fn () => ! auth()->user()?->isExpoUser())   // Head Office decides what goes back
             ->modalDescription('The ticked invoices and QRs can be used again, wallet money goes back to the wallet and a Spot Booker\'s money to the branch cash stock. They can no longer be spent at this expo.')
             ->action(function () {
                 $service = app(ExpoService::class);
@@ -255,7 +271,8 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                     ->visible(fn (ExpoSale $record) => $record->cancelled_at === null && (bool) auth()->user()?->isSuperAdmin())
                     ->requiresConfirmation()->modalHeading(fn (ExpoSale $record) => 'Undo ' . $record->sale_no)
                     ->modalDescription(fn (ExpoSale $record) => 'The tax invoice is cancelled and what it was paid with is frozen for this expo again.'
-                        . ((float) $record->collected > 0 ? ' Hand back ₹' . Money::group((float) $record->collected) . ' to the distributor.' : ''))
+                        . (($cash = round((float) $record->collected - $record->walletPaid(), 2)) > 0 ? ' Hand back ₹' . Money::group($cash) . ' to the distributor.' : '')
+                        . ($record->walletPaid() > 0 ? ' ₹' . Money::group($record->walletPaid()) . ' returns to the cash wallet.' : ''))
                     ->form([Forms\Components\Textarea::make('reason')->required()->rows(2)->maxLength(255)])
                     ->action(function (ExpoSale $record, array $data) {
                         if ($this->attempt(fn () => app(ExpoCheckoutService::class)->cancel($record, $data['reason']))) {

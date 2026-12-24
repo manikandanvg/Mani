@@ -108,6 +108,14 @@ class ExpoAttendanceRegister extends Page implements HasTable
                 Tables\Filters\SelectFilter::make('branch')->options(fn () => Branch::fullOptions())->searchable()
                     ->query(fn ($query, array $data) => $query->when($data['value'] ?? null, fn ($q, $id) => $q->whereHas('entry', fn ($e) => $e->where('branch_id', $id)))),
             ])
+            ->actions([
+                // found by name, user ID or phone in the search box: entry without the pass in hand
+                Tables\Actions\Action::make('enter')->label('Grant entry')->icon('heroicon-o-check-circle')->color('success')
+                    ->action(function (ExpoParticipant $record) {
+                        $this->scan((string) $record->pass_code);
+                        $this->flushCachedTableRecords();
+                    }),
+            ])
             ->bulkActions([]);
     }
 }

@@ -35,6 +35,7 @@ use Illuminate\Support\Facades\Hash;
  *             cash stock; what a bill / QR is worth over
  *             the jewellery goes to the cash wallet, as a Sales Return pays it
  *   QR        marked redeemed          bill   its coins are taken in to Head Office stock
+ *   balance   cash / UPI / card / bank, and the buyer's cash wallet for all or a part of it (user 2026-12-24)
  *   code      the distributor confirms with the code sent to the app (user 2026-12-16)
  *   invoice   Head Office bills the jewellery: a tax invoice in the GST registers, no stock moves
  *   undo      cancel() puts all of it back as it was before the checkout
@@ -125,9 +126,13 @@ class ExpoCheckoutService
      * Send the buyer the code that confirms the checkout. It is good for exactly this expo, these
      * frozen things and this jewellery.
      *
-     * @return bool  false = no phone is registered, the code waits in the app inbox only
+     * The code always goes both ways (user 2026-12-24): app inbox + push, and WhatsApp to the registered number —
+     * a buyer without the app arranges a WhatsApp number for the day.
+     *
+     * @return string  'both' · 'app' = WhatsApp did not go through · 'whatsapp' = the app is on no phone ·
+     *   'inbox' = neither reached a phone, the code waits in the app inbox only
      */
-    public function sendCode(Expo $expo, array $data, ?User $by = null): bool
+    public function sendCode(Expo $expo, array $data, ?User $by = null): string
     {
         $this->headOffice($by);
         $member = Member::find((int) ($data['member_id'] ?? 0));
@@ -135,14 +140,22 @@ class ExpoCheckoutService
         $lines = $this->lines($data);
         $ids = $this->itemIds($data);
         $s = $this->settle(array_sum(array_column($lines, 'amount')), $this->available($expo, $member->id)->whereIn('id', $ids));
+        $wallet = $s['balance'] > 0 ? self::walletPart($this->payments($data)) : 0.0;
+        abort_if($wallet > $s['balance'] + 0.005, 422, 'The cash wallet amount is more than the balance of ₹' . Money::group($s['balance']) . '.');
+        $held = app(ExpoService::class)->balance($member->id, Item::CASH_WALLET);
+        abort_if($wallet > $held + 0.005, 422, 'The cash wallet holds ₹' . Money::group($held) . ' — ₹' . Money::group($wallet) . ' entered.');
         $code = (string) random_int(100000, 999999);
-        Cache::put(self::codeKey($expo, $member->id), ['hash' => Hash::make($code), 'for' => self::codeSubject($lines, $ids), 'attempts' => 0],
+        Cache::put(self::codeKey($expo, $member->id), ['hash' => Hash::make($code), 'for' => self::codeSubject($lines, $ids, $wallet), 'attempts' => 0],
             now()->addMinutes(self::CODE_TTL_MINUTES));
-        Notifier::to($member, 'system', 'Expo checkout code', 'Jewellery of ₹' . Money::group($s['total']) . ' at ' . $expo->name . ': ₹' . Money::group($s['credit'])
-            . ' from what was set aside, ₹' . Money::group($s['balance']) . ' to pay at the counter. Give the code ' . $code
-            . ' at the counter only if you agree. Valid for ' . self::CODE_TTL_MINUTES . ' minutes.', route: '/inbox', data: ['sensitive' => true]);
+        $text = 'Jewellery of ₹' . Money::group($s['total']) . ' at ' . $expo->name . ': ₹' . Money::group($s['credit'])
+            . ' from what was set aside, ₹' . Money::group($s['balance']) . ' to pay at the counter'
+            . ($wallet > 0 ? ' — ₹' . Money::group($wallet) . ' of it from YOUR cash wallet' : '') . '. Give the code ' . $code
+            . ' at the counter only if you agree. Valid for ' . self::CODE_TTL_MINUTES . ' minutes.';
+        Notifier::to($member, 'system', 'Expo checkout code', $text, route: '/inbox', data: ['sensitive' => true]);
+        $app = $member->deviceTokens()->exists();
+        $whatsapp = filled($member->phone) && (app(\App\Services\Whatsapp\WhatsappSender::class)->sendText((string) $member->phone, 'LORDICL expo checkout — ' . $text, sensitive: true, direct: true)['ok'] ?? false);
 
-        return $member->deviceTokens()->exists();
+        return $app ? ($whatsapp ? 'both' : 'app') : ($whatsapp ? 'whatsapp' : 'inbox');
     }
 
     protected static function codeKey(Expo $expo, int $memberId): string
@@ -150,11 +163,12 @@ class ExpoCheckoutService
         return 'expo-checkout-code:' . $expo->id . ':' . $memberId;
     }
 
-    protected static function codeSubject(array $lines, array $itemIds): string
+    /** The code agrees to the jewellery, to what pays it and to the amount leaving the cash wallet. */
+    protected static function codeSubject(array $lines, array $itemIds, float $wallet = 0.0): string
     {
         sort($itemIds);
 
-        return hash('sha256', json_encode([$lines, $itemIds]));
+        return hash('sha256', json_encode([$lines, $itemIds, number_format($wallet, 2, '.', '')]));
     }
 
     protected function checkCode(Expo $expo, int $memberId, string $subject, string $code): void
@@ -173,12 +187,35 @@ class ExpoCheckoutService
         Cache::forget($key);   // one code, one checkout
     }
 
-    protected function headOffice(?User $by): User
+    /** Head Office staff — expo desk staff ("expo_user") sell at the counter too; only $strict work (the undo) is refused to them. */
+    protected function headOffice(?User $by, bool $strict = false): User
     {
         $by ??= auth()->user();
-        abort_if(! $by || $by->isDistributor() || $by->isSupport(), 403, 'Head Office only.');
+        abort_if(! $by || $by->isDistributor() || $by->isSupport() || ($strict && $by->isExpoUser()), 403, 'Head Office only.');
 
         return $by;
+    }
+
+    /** How the balance is paid, checked: [{mode, amount, reference}] — rows without an amount are left out. */
+    protected function payments(array $data): array
+    {
+        $payments = [];
+        foreach ((array) ($data['payments'] ?? []) as $p) {
+            $amount = round((float) ($p['amount'] ?? 0), 2);
+            if ($amount == 0.0) {
+                continue;
+            }
+            abort_if($amount < 0 || ! isset(ExpoSale::MODES[$p['mode'] ?? '']), 422, 'Pick how the balance is paid.');
+            $payments[] = ['mode' => $p['mode'], 'amount' => $amount, 'reference' => filled($p['reference'] ?? null) ? mb_substr((string) $p['reference'], 0, 100) : null];
+        }
+
+        return $payments;
+    }
+
+    /** The part of the balance the buyer's cash wallet pays. */
+    protected static function walletPart(array $payments): float
+    {
+        return round((float) collect($payments)->where('mode', ExpoSale::WALLET)->sum('amount'), 2);
     }
 
     /** @return array<int, int> */
@@ -214,15 +251,7 @@ class ExpoCheckoutService
     {
         $by = $this->headOffice($by);
         $lines = $this->lines($data);
-        $payments = [];
-        foreach ((array) ($data['payments'] ?? []) as $p) {
-            $amount = round((float) ($p['amount'] ?? 0), 2);
-            if ($amount == 0.0) {
-                continue;
-            }
-            abort_if($amount < 0 || ! isset(ExpoSale::MODES[$p['mode'] ?? '']), 422, 'Pick how the balance is paid.');
-            $payments[] = ['mode' => $p['mode'], 'amount' => $amount, 'reference' => filled($p['reference'] ?? null) ? mb_substr((string) $p['reference'], 0, 100) : null];
-        }
+        $payments = $this->payments($data);
 
         $sale = DB::transaction(function () use ($expo, $data, $lines, $payments, $by) {
             $expo = Expo::whereKey($expo->id)->lockForUpdate()->firstOrFail();
@@ -238,7 +267,14 @@ class ExpoCheckoutService
             abort_if($s['idle'] !== null, 422, ($s['idle'] ? Item::TYPES[$s['idle']->type] . ' ' . $s['idle']->reference : '') . ' is not needed for this amount — untick it.');
             $collected = round(array_sum(array_column($payments, 'amount')), 2);
             abort_if(abs($collected - $s['balance']) >= 0.005, 422, 'The balance to collect is ₹' . Money::group($s['balance']) . ' — ₹' . Money::group($collected) . ' entered.');
-            $this->checkCode($expo, $memberId, self::codeSubject($lines, $ids), (string) ($data['otp_code'] ?? ''));
+            $wallet = self::walletPart($payments);
+            $this->checkCode($expo, $memberId, self::codeSubject($lines, $ids, $wallet), (string) ($data['otp_code'] ?? ''));
+            if ($wallet > 0) {   // the buyer's own money, agreed with the code
+                $purse = MemberWallet::lockForUpdate()->find($memberId);
+                $held = max(0.0, (float) ($purse?->cash_balance ?? 0));
+                abort_if($held + 0.005 < $wallet, 422, 'The cash wallet holds ₹' . Money::group($held) . ' — ₹' . Money::group($wallet) . ' entered.');
+                $purse->decrement('cash_balance', $wallet);
+            }
 
             $branchId = (int) ($items->first()?->entry->branch_id ?: ExpoEntry::where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED)
                 ->whereHas('people', fn ($q) => $q->where('member_id', $memberId))->value('branch_id'));
@@ -272,7 +308,8 @@ class ExpoCheckoutService
 
         Notifier::to($sale->member, 'invoice', 'Jewellery bought at ' . $sale->expo->name,
             $sale->invoice->invoice_no . ': ₹' . Money::group((float) $sale->total) . ' — ₹' . Money::group((float) $sale->credit_used) . ' from what was set aside, ₹'
-                . Money::group((float) $sale->collected) . ' paid at the counter.'
+                . Money::group((float) $sale->collected) . ' paid at the counter'
+                . ($sale->walletPaid() > 0 ? ' (₹' . Money::group($sale->walletPaid()) . ' of it from your cash wallet).' : '.')
                 . ((float) $sale->cash_returned > 0 ? ' ₹' . Money::group((float) $sale->cash_returned) . ' was added to your cash wallet.' : '')
                 . ' The tax invoice is in My Documents.', route: '/business/documents');
 
@@ -321,11 +358,12 @@ class ExpoCheckoutService
 
     /**
      * Undo a checkout (Head Office): the tax invoice is cancelled and everything used is frozen for
-     * this expo again — spend it afresh or release it. Money collected is handed back at the counter.
+     * this expo again — spend it afresh or release it. Money collected is handed back at the counter,
+     * what the cash wallet paid returns to the wallet.
      */
     public function cancel(ExpoSale $sale, string $reason, ?User $by = null): ExpoSale
     {
-        $by = $this->headOffice($by);
+        $by = $this->headOffice($by, true);
         abort_if(blank($reason), 422, 'Give the reason.');
 
         $sale = DB::transaction(function () use ($sale, $reason, $by) {
@@ -337,8 +375,8 @@ class ExpoCheckoutService
             $wallet = MemberWallet::lockForUpdate()->find($sale->member_id);
             $cash = (float) $sale->cash_returned;
             abort_if($cash > (float) $wallet->cash_balance + 0.005, 422, '₹' . Money::group($cash) . ' went to the cash wallet at this checkout and was already spent — it cannot be undone.');
-            if ($cash > 0) {
-                $wallet->decrement('cash_balance', $cash);
+            if (abs($move = round($sale->walletPaid() - $cash, 2)) > 0) {   // what the wallet paid comes back, what it was given leaves
+                $wallet->increment('cash_balance', $move);
             }
             foreach (DigiGoldTxn::where('member_id', $sale->member_id)->where('source', 'expo_return')->where('reference', $sale->sale_no)->get() as $txn) {
                 $column = app(DigiMarketService::class)->gramsColumn((string) $txn->metal);

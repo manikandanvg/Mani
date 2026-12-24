@@ -113,8 +113,10 @@
                     @if ($invoice->bond)<span class="muted">Bond/Contract: {{ $invoice->bond->invoice_no }}</span><br>@endif
                     <span class="b">GST: {{ $invoice->buyer_gst ?: '-NA-' }}</span>
                 </td>
-                <td><span class="lbl">Payment Mode</span><span style="text-transform:uppercase;">{{ $invoice->payment_mode }}</span></td>
-                <td><span class="lbl">Payment Reference</span>{{ $invoice->payment_reference ?: '—' }}</td>
+                {{-- an expo checkout prints how it was paid: what was set aside + cash / UPI / gold / silver / wallet, with the references (user 2026-12-24) --}}
+                @php $expoSale = $invoice->expo_sale_id ? \App\Models\ExpoSale::find($invoice->expo_sale_id) : null; @endphp
+                <td><span class="lbl">Payment Mode</span><span style="text-transform:uppercase;">{{ $expoSale ? $expoSale->paidBy() : $invoice->payment_mode }}</span></td>
+                <td><span class="lbl">Payment Reference</span>{{ $expoSale ? $expoSale->paymentReferences() : ($invoice->payment_reference ?: '—') }}</td>
             </tr>
             <tr>
                 <td>

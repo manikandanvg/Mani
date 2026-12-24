@@ -83,7 +83,7 @@ class ExpoCart extends Component implements HasActions, HasForms
         return ['cartForm', 'personForm'];
     }
 
-    /** @param  bool  $anyBranch  the cart: a Spot Booker may be of another branch, found by the full distributor ID or phone */
+    /** @param  bool  $anyBranch  a Spot Booker or a participant may be of another branch, found by the full distributor ID or phone */
     protected function memberSelect(string $label, bool $anyBranch = false): Forms\Components\Select
     {
         $own = fn () => app(ExpoService::class)->membersFor($this->branchId());
@@ -128,7 +128,7 @@ class ExpoCart extends Component implements HasActions, HasForms
 
     public function personForm(Form $form): Form
     {
-        return $form->statePath('person')->schema([$this->memberSelect('Distributor ID')]);
+        return $form->statePath('person')->schema([$this->memberSelect('Distributor ID', true)]);
     }
 
     protected function loadSources(Set $set, Get $get): void

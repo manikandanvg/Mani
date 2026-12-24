@@ -55,7 +55,8 @@ class ExpoPasses extends Page implements HasTable
             ->defaultSort('id', 'desc')
             ->columns([
                 Tables\Columns\TextColumn::make('pass_no')->label('Pass #')->searchable()->weight('bold'),
-                Tables\Columns\TextColumn::make('member.name')->label('Name')->searchable()->description(fn (ExpoParticipant $record) => $record->member?->member_code),
+                Tables\Columns\TextColumn::make('member.name')->label('Name')->searchable(),
+                Tables\Columns\TextColumn::make('member.member_code')->label('User ID')->searchable(),
                 Tables\Columns\TextColumn::make('member.phone')->label('Phone')->searchable(),
                 Tables\Columns\TextColumn::make('entry.expo.name')->label('Expo')->description(fn (ExpoParticipant $record) => $record->entry->expo->starts_at->format('d M Y')),
                 Tables\Columns\TextColumn::make('entry.branch.name')->label('Branch'),

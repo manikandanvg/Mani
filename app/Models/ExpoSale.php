@@ -11,7 +11,12 @@ class ExpoSale extends Model
 
     public const ACTIVITY_CATEGORY = 'sales';
 
-    public const MODES = ['cash' => 'Cash', 'upi' => 'UPI', 'card' => 'Card', 'bank' => 'Bank transfer'];
+    /** The buyer's own cash wallet (user 2026-12-24) — for all of the balance or a part of it, as on a bill. */
+    public const WALLET = 'wallet';
+
+    public const MODES = ['cash' => 'Cash', 'upi' => 'UPI', 'card' => 'Card', 'bank' => 'Bank transfer',
+        'gold' => 'Gold', 'silver' => 'Silver',   // metal handed over at the counter, at its rupee value (user 2026-12-24)
+        self::WALLET => "Distributor's cash wallet"];
 
     protected $guarded = [];
 
@@ -21,6 +26,26 @@ class ExpoSale extends Model
     protected static function booted(): void
     {
         static::created(fn (self $s) => $s->forceFill(['sale_no' => 'EXS-' . str_pad((string) $s->id, 4, '0', STR_PAD_LEFT)])->saveQuietly());
+    }
+
+    /** What the balance took from the buyer's cash wallet. */
+    public function walletPaid(): float
+    {
+        return round((float) collect($this->payments)->where('mode', self::WALLET)->sum('amount'), 2);
+    }
+
+    /** For the tax invoice: "Bill QR ₹25,000 + Cash ₹400 + Gold ₹130". */
+    public function paidBy(): string
+    {
+        return collect($this->paid_with)->filter(fn ($i) => (float) $i['amount'] > 0)->map(fn ($i) => trim(preg_replace('/\s+\S*$/', '', $i['label']) ?: $i['label']) . ' ₹' . \App\Support\Money::group((float) $i['amount']))
+            ->merge(collect($this->payments)->map(fn ($p) => (self::MODES[$p['mode']] ?? $p['mode']) . ' ₹' . \App\Support\Money::group((float) $p['amount'])))->implode(' + ') ?: 'Paid';
+    }
+
+    /** For the tax invoice: the sale number and every payment reference typed at the counter. */
+    public function paymentReferences(): string
+    {
+        return collect([$this->sale_no])->merge(collect($this->payments)->filter(fn ($p) => filled($p['reference'] ?? null))
+            ->map(fn ($p) => (self::MODES[$p['mode']] ?? $p['mode']) . ': ' . $p['reference']))->implode(' · ');
     }
 
     public function expo()

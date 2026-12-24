@@ -84,6 +84,15 @@ class User extends Authenticatable implements FilamentUser
         return $this->hasRole('support') && ! $this->hasRole('super_admin');
     }
 
+    /**
+     * Expo desk staff (user 2026-12-24) — the "expo_user" role: sees ONLY the Expo desks (Premium
+     * Passes, Attendance, Checkout). Every other screen is closed by RestrictExpoUser.
+     */
+    public function isExpoUser(): bool
+    {
+        return $this->hasRole('expo_user') && ! $this->hasAnyRole(['super_admin', 'admin']);
+    }
+
     /** The member record this distributor login is mapped to (legacy ci_users.mapid). */
     public function memberAccount()
     {

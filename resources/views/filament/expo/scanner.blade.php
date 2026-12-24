@@ -3,7 +3,7 @@
     <form x-on:submit.prevent="send(code)" class="flex gap-3">
         <div style="flex:1">
             <x-filament::input.wrapper>
-                <x-filament::input type="search" x-model="code" x-ref="code" autofocus autocomplete="off" :placeholder="__('Scan the Premium Pass, or type the pass number / user ID')" />
+                <x-filament::input type="search" x-model="code" x-ref="code" autofocus autocomplete="off" :placeholder="__('Scan the Premium Pass, or type the pass number / user ID / phone')" />
             </x-filament::input.wrapper>
         </div>
         <x-filament::button type="submit" icon="heroicon-m-check">{{ __('OK') }}</x-filament::button>

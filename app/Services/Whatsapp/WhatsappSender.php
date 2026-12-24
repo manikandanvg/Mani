@@ -17,10 +17,14 @@ use Illuminate\Support\Facades\Log;
  */
 class WhatsappSender
 {
-    /** Send a plain text message. $sensitive = the text (e.g. a password) is not stored in the activity log. */
-    public function sendText(string $phone, string $message, bool $sensitive = false): array
+    /**
+     * Send a plain text message. $sensitive = the text (e.g. a password) is not stored in the activity log.
+     * $direct = never redirected to the test recipient: a consent code is worth nothing on anybody else's
+     * phone (expo checkout, user 2026-12-24).
+     */
+    public function sendText(string $phone, string $message, bool $sensitive = false, bool $direct = false): array
     {
-        return $this->send($phone, ['type' => 'text', 'message' => $message, '_sensitive' => $sensitive]);
+        return $this->send($phone, ['type' => 'text', 'message' => $message, '_sensitive' => $sensitive, '_direct' => $direct]);
     }
 
     /** Send a media message (image/pdf/etc.) by public URL, with an optional caption. */
@@ -33,8 +37,9 @@ class WhatsappSender
     protected function send(string $phone, array $payload): array
     {
         $sensitive = (bool) ($payload['_sensitive'] ?? false);
-        unset($payload['_sensitive']);
-        $res = $this->transmit($phone, $payload);
+        $direct = (bool) ($payload['_direct'] ?? false);
+        unset($payload['_sensitive'], $payload['_direct']);
+        $res = $this->transmit($phone, $payload, $direct);
         $ok = (bool) ($res['ok'] ?? false);
         if ($sensitive) {
             $payload['message'] = '[login details — not stored]';
@@ -51,14 +56,14 @@ class WhatsappSender
         return $res;
     }
 
-    protected function transmit(string $phone, array $payload): array
+    protected function transmit(string $phone, array $payload, bool $direct = false): array
     {
         $cfg = WhatsappSetting::current()->effective();
 
         // TEST GUARD: redirect every message to the test recipient when configured,
         // so testing never reaches real customers (config/services.whatsapp.test_recipient).
         $testRecipient = config('services.whatsapp.test_recipient');
-        if (filled($testRecipient)) {
+        if (filled($testRecipient) && ! $direct) {
             $phone = (string) $testRecipient;
         }
 
