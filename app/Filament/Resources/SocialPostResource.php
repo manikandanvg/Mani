@@ -29,6 +29,9 @@ class SocialPostResource extends BaseResource
 
     protected static ?string $navigationIcon = 'heroicon-o-megaphone';
 
+    /** Photos one post carries. */
+    public const MAX_PHOTOS = 10;
+
     public static function form(Form $form): Form
     {
         return $form
@@ -43,6 +46,41 @@ class SocialPostResource extends BaseResource
                     ->required()
                     ->rows(5)
                     ->columnSpanFull(),
+                // Photos of the post / advertisement — rows of social_post_media, the same place
+                // the app's own posts keep theirs (public disk, community/), in the order shown.
+                Forms\Components\FileUpload::make('photos')
+                    ->label('Photos')
+                    ->multiple()->maxFiles(self::MAX_PHOTOS)->reorderable()->appendFiles()
+                    ->image()->imageEditor()
+                    // shrunk in the browser before the upload: a phone photo of 4–8 MB is over
+                    // the server's upload limit (PHP upload_max_filesize) and far more than the app needs
+                    ->imageResizeMode('contain')->imageResizeTargetWidth('1600')->imageResizeTargetHeight('1600')
+                    ->imageResizeUpscale(false)
+                    ->disk('public')->directory('community')->visibility('public')
+                    ->maxSize(8192)
+                    ->panelLayout('grid')
+                    ->columnSpanFull()
+                    ->dehydrated(false)
+                    ->loadStateFromRelationshipsUsing(function (Forms\Components\FileUpload $component, ?SocialPost $record) {
+                        $component->state($record
+                            ? $record->media()->where('type', 'image')->orderBy('sort')->orderBy('id')->pluck('path')
+                                ->mapWithKeys(fn (string $path) => [(string) \Illuminate\Support\Str::uuid() => $path])->all()
+                            : []);
+                    })
+                    ->saveRelationshipsUsing(function (Forms\Components\FileUpload $component, SocialPost $record) {
+                        $component->saveUploadedFiles();
+                        $paths = array_values(array_filter((array) $component->getState(), 'is_string'));
+
+                        $old = $record->media()->where('type', 'image')->get();
+                        $removed = $old->pluck('path')->diff($paths)->filter()->values()->all();
+                        $record->media()->where('type', 'image')->delete();
+                        foreach ($paths as $i => $path) {
+                            $record->media()->create(['path' => $path, 'type' => 'image', 'sort' => $i]);
+                        }
+                        if ($removed) {
+                            \Illuminate\Support\Facades\Storage::disk('public')->delete($removed);
+                        }
+                    }),
                 Forms\Components\Section::make()->columns(3)->schema([
                     Forms\Components\Select::make('visibility')
                         ->options(['public' => 'Everyone', 'members' => 'Distributors only', 'private' => 'Private'])
@@ -62,6 +100,8 @@ class SocialPostResource extends BaseResource
             ->defaultSort('created_at', 'desc')
             ->columns([
                 Tables\Columns\IconColumn::make('pinned')->boolean(),
+                Tables\Columns\ImageColumn::make('media.path')->label('Photos')
+                    ->disk('public')->square()->stacked()->limit(3)->limitedRemainingText(),
                 // Who wrote it — HQ announcement vs a member's own post (item 8).
                 Tables\Columns\TextColumn::make('poster.name')
                     ->label('Author')
