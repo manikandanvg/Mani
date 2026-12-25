@@ -275,6 +275,20 @@ class TicketDeskTest extends TestCase
         $this->assertSame(['Track QR', 'Track Stock'], $labels('sales_return'));
         $this->assertStringContainsString('q=LJW0017594', TicketDesk::guides('incentive', $this->member)[0]['url']);
         $this->assertSame([], TicketDesk::guides('device'));
+
+        // Board 2026-12-25: a settlement ticket opens the Settlements page on the contract it names, else on the distributor
+        $this->assertSame(['Track settlement', 'Track Distributor', 'Track QR'], $labels('settlement'));
+        $plan = \App\Models\Plan::create(['code' => 'G5', 'name' => ['en' => 'Retailer'], 'plan_type' => 1, 'type' => 'digital', 'min_value' => 0, 'allocation_bv' => 100, 'is_active' => true]);
+        $bond = \App\Models\Bond::create(['member_id' => $this->member->id, 'plan_id' => $plan->id, 'branch_id' => $this->branch->id, 'bond_date' => now(), 'value' => 25000, 'invoice_no' => 'INV-000777', 'status' => 'active']);
+        \App\Models\MemberContract::forceCreate(['contract_no' => 'LJC-000123', 'member_id' => $this->member->id, 'plan_id' => $plan->id, 'branch_id' => $this->branch->id, 'bond_id' => $bond->id,
+            'amount' => 25000, 'start_date' => '2025-01-01', 'end_date' => '2026-01-01', 'status' => 'matured']);
+        $this->assertSame('LJC-000123', TicketDesk::settlementSearch($this->member, 'Need settlement for ljc-000123 please'));
+        $this->assertSame('LJC-000123', TicketDesk::settlementSearch($this->member, 'Contract matured, bill INV-000777'));
+        $this->assertSame('LJW0017594', TicketDesk::settlementSearch($this->member, 'Contract Matured - G5 RETAILER'));
+        $this->assertNull(TicketDesk::settlementSearch(null, 'Forward contract settlement - reg'));
+        $url = TicketDesk::guides('settlement', $this->member, 'Need settlement LJC-000123')[0]['url'];
+        $this->assertStringContainsString('tableSearch=LJC-000123', $url);
+        $this->get($url)->assertOk()->assertSee('LJC-000123');
     }
 
     public function test_open_tickets_are_put_into_the_category_their_subject_names(): void

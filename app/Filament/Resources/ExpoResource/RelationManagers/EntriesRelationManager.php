@@ -75,6 +75,32 @@ class EntriesRelationManager extends RelationManager
                 $this->approveAction(),
                 $this->rejectAction(),
             ])
+            // the export toolbar of every table, and — board 2026-12-25 — the carts cleared of what the Submit would refuse
+            ->headerActions([
+                Tables\Actions\Action::make('removeUnusable')->label('Remove unusable rows')->icon('heroicon-o-trash')->color('danger')
+                    ->requiresConfirmation()->modalWidth('3xl')
+                    ->modalHeading('Remove what cannot be used from every cart')
+                    ->modalDescription(function () {
+                        $rows = app(ExpoService::class)->unusableRows($this->getOwnerRecord());
+
+                        return new \Illuminate\Support\HtmlString($rows->isEmpty() ? e(__('Every row of every cart can be used.'))
+                            : '<div style="text-align:left;max-height:50vh;overflow:auto">' . $rows->map(fn (ExpoEntryItem $i) => '<div style="margin-bottom:.4rem"><b>' . e($i->entry->branch?->name) . '</b> — '
+                                . e(ExpoService::rowName($i)) . '<br><span style="color:#dc2626">' . e($i->reason) . '</span></div>')->implode('')
+                            . '</div><div style="margin-top:.6rem">' . e($rows->count() . ' row(s) are removed from the carts without asking the dealers; each dealer is told. Frozen rows are not touched.') . '</div>');
+                    })
+                    ->action(function () {
+                        try {
+                            $gone = app(ExpoService::class)->removeUnusable($this->getOwnerRecord());
+                        } catch (HttpException $e) {
+                            Notification::make()->danger()->title($e->getMessage())->persistent()->send();
+
+                            return;
+                        }
+                        Notification::make()->success()->title($gone->count() . ' row(s) removed from ' . $gone->pluck('expo_entry_id')->unique()->count() . ' cart(s)')->send();
+                        $this->dispatch('expo-changed');
+                    }),
+                ...\App\Filament\Support\TableExport::actions(),
+            ])
             ->bulkActions([]);
     }
 

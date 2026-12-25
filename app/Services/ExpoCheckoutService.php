@@ -35,7 +35,8 @@ use Illuminate\Support\Facades\Hash;
  *             cash stock; what a bill / QR is worth over
  *             the jewellery goes to the cash wallet, as a Sales Return pays it
  *   QR        marked redeemed          bill   its coins are taken in to Head Office stock
- *   balance   cash / UPI / card / bank, and the buyer's cash wallet for all or a part of it (user 2026-12-24)
+ *   balance   cash / UPI / card / bank, and the buyer's cash wallet for all or a part of it (user 2026-12-24);
+ *             the cash stock of the buyer's branch too — the dealer collects that money itself (board 2026-12-25)
  *   code      the distributor confirms with the code sent to the app (user 2026-12-16)
  *   invoice   Head Office bills the jewellery: a tax invoice in the GST registers, no stock moves
  *   undo      cancel() puts all of it back as it was before the checkout
@@ -140,16 +141,20 @@ class ExpoCheckoutService
         $lines = $this->lines($data);
         $ids = $this->itemIds($data);
         $s = $this->settle(array_sum(array_column($lines, 'amount')), $this->available($expo, $member->id)->whereIn('id', $ids));
-        $wallet = $s['balance'] > 0 ? self::walletPart($this->payments($data)) : 0.0;
+        $payments = $s['balance'] > 0 ? $this->payments($data) : [];
+        $wallet = self::walletPart($payments);
+        $stock = self::stockPart($payments);
         abort_if($wallet > $s['balance'] + 0.005, 422, 'The cash wallet amount is more than the balance of ₹' . Money::group($s['balance']) . '.');
         $held = app(ExpoService::class)->balance($member->id, Item::CASH_WALLET);
         abort_if($wallet > $held + 0.005, 422, 'The cash wallet holds ₹' . Money::group($held) . ' — ₹' . Money::group($wallet) . ' entered.');
+        $branch = $stock > 0 ? $this->assertStock($this->branchOf($expo, $member->id), $stock, round($s['balance'] - $wallet, 2)) : null;
         $code = (string) random_int(100000, 999999);
-        Cache::put(self::codeKey($expo, $member->id), ['hash' => Hash::make($code), 'for' => self::codeSubject($lines, $ids, $wallet), 'attempts' => 0],
+        Cache::put(self::codeKey($expo, $member->id), ['hash' => Hash::make($code), 'for' => self::codeSubject($lines, $ids, $wallet, $stock), 'attempts' => 0],
             now()->addMinutes(self::CODE_TTL_MINUTES));
         $text = 'Jewellery of ₹' . Money::group($s['total']) . ' at ' . $expo->name . ': ₹' . Money::group($s['credit'])
             . ' from what was set aside, ₹' . Money::group($s['balance']) . ' to pay at the counter'
-            . ($wallet > 0 ? ' — ₹' . Money::group($wallet) . ' of it from YOUR cash wallet' : '') . '. Give the code ' . $code
+            . ($wallet > 0 ? ' — ₹' . Money::group($wallet) . ' of it from YOUR cash wallet' : '')
+            . ($stock > 0 ? ' — ₹' . Money::group($stock) . ' of it paid by ' . $branch->name . ' from its cash stock, which you pay to the branch' : '') . '. Give the code ' . $code
             . ' at the counter only if you agree. Valid for ' . self::CODE_TTL_MINUTES . ' minutes.';
         Notifier::to($member, 'system', 'Expo checkout code', $text, route: '/inbox', data: ['sensitive' => true]);
         $app = $member->deviceTokens()->exists();
@@ -163,12 +168,12 @@ class ExpoCheckoutService
         return 'expo-checkout-code:' . $expo->id . ':' . $memberId;
     }
 
-    /** The code agrees to the jewellery, to what pays it and to the amount leaving the cash wallet. */
-    protected static function codeSubject(array $lines, array $itemIds, float $wallet = 0.0): string
+    /** The code agrees to the jewellery, to what pays it and to the amounts leaving the cash wallet and the branch cash stock. */
+    protected static function codeSubject(array $lines, array $itemIds, float $wallet = 0.0, float $stock = 0.0): string
     {
         sort($itemIds);
 
-        return hash('sha256', json_encode([$lines, $itemIds, number_format($wallet, 2, '.', '')]));
+        return hash('sha256', json_encode([$lines, $itemIds, number_format($wallet, 2, '.', ''), number_format($stock, 2, '.', '')]));
     }
 
     protected function checkCode(Expo $expo, int $memberId, string $subject, string $code): void
@@ -216,6 +221,39 @@ class ExpoCheckoutService
     protected static function walletPart(array $payments): float
     {
         return round((float) collect($payments)->where('mode', ExpoSale::WALLET)->sum('amount'), 2);
+    }
+
+    /** The part of the balance the cash stock of the buyer's branch pays. */
+    protected static function stockPart(array $payments): float
+    {
+        return round((float) collect($payments)->where('mode', ExpoSale::STOCK)->sum('amount'), 2);
+    }
+
+    /**
+     * The branch a buyer belongs to at this expo: the one whose cart holds something for them,
+     * else the one that brings them as a participant.
+     */
+    public function branchOf(Expo $expo, ?int $memberId): ?\App\Models\Branch
+    {
+        if (! $memberId) {
+            return null;
+        }
+        $approved = fn ($q) => $q->where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED);
+        $entry = ExpoEntry::where($approved)->whereHas('items', fn ($q) => $q->where('member_id', $memberId)->whereNotNull('held_at'))->orderBy('id')->first()
+            ?? ExpoEntry::where($approved)->whereHas('people', fn ($q) => $q->where('member_id', $memberId))->orderBy('id')->first();
+
+        return $entry?->branch;
+    }
+
+    /** The branch cash stock can pay this much of what is left of the balance. */
+    protected function assertStock(?\App\Models\Branch $branch, float $stock, float $due, bool $lock = false): \App\Models\Branch
+    {
+        abort_unless($branch, 422, 'This distributor came with no branch — the balance cannot be paid from a branch cash stock.');
+        abort_if($stock > $due + 0.005, 422, 'The cash stock amount is more than the balance of ₹' . Money::group($due) . '.');
+        $held = app(ExpoService::class)->cashStock((int) $branch->id, $lock);
+        abort_if($stock > $held + 0.005, 422, $branch->name . ' cash stock holds ₹' . Money::group($held) . ' — ₹' . Money::group($stock) . ' entered.');
+
+        return $branch;
     }
 
     /** @return array<int, int> */
@@ -269,7 +307,8 @@ class ExpoCheckoutService
             $collected = round(array_sum(array_column($payments, 'amount')), 2);
             abort_if(abs($collected - $s['balance']) >= 0.005, 422, 'The balance to collect is ₹' . Money::group($s['balance']) . ' — ₹' . Money::group($collected) . ' entered.');
             $wallet = self::walletPart($payments);
-            $this->checkCode($expo, $memberId, self::codeSubject($lines, $ids, $wallet), (string) ($data['otp_code'] ?? ''));
+            $stock = self::stockPart($payments);
+            $this->checkCode($expo, $memberId, self::codeSubject($lines, $ids, $wallet, $stock), (string) ($data['otp_code'] ?? ''));
             if ($wallet > 0) {   // the buyer's own money, agreed with the code
                 $purse = MemberWallet::lockForUpdate()->find($memberId);
                 $held = max(0.0, (float) ($purse?->cash_balance ?? 0));
@@ -277,12 +316,19 @@ class ExpoCheckoutService
                 $purse->decrement('cash_balance', $wallet);
             }
 
-            $branchId = (int) ($items->first()?->entry->branch_id ?: ExpoEntry::where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED)
+            // the branch whose cash stock may pay is the one the screen named (branchOf), read before anything is spent
+            $payer = $stock > 0 ? $this->assertStock($this->branchOf($expo, $memberId), $stock, round($s['balance'] - $wallet, 2), true) : null;
+            $branchId = (int) ($payer?->id ?: $items->first()?->entry->branch_id ?: ExpoEntry::where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED)
                 ->whereHas('people', fn ($q) => $q->where('member_id', $memberId))->value('branch_id'));
             $sale = ExpoSale::create(['expo_id' => $expo->id, 'branch_id' => $branchId, 'member_id' => $memberId, 'total' => $s['total'], 'credit_used' => $s['credit'],
                 'collected' => $collected, 'payments' => $payments, 'otp_verified_at' => now(), 'created_by' => $by->id,
                 'paid_with' => $items->map(fn (Item $i) => ['label' => Item::TYPES[$i->type] . ' ' . ($i->reference ?: ucfirst((string) $i->metal)), 'amount' => $s['used'][$i->id]])->all()]);
             $sale->lines()->createMany($lines);
+            if ($payer) {   // the dealer collects this money from the distributor on its own
+                abort_unless(CashStockService::adjust((int) $payer->id, -$stock, self::MOVEMENT_REF, $sale->id, $expo->expo_no . ' ' . $expo->name . ' — '
+                    . $sale->sale_no . ': jewellery of ' . $sale->member?->name . ' (' . $sale->member?->member_code . ') paid from the cash stock', $by->id),
+                    422, 'No cash stock item is set up in the catalogue.');
+            }
 
             $cash = 0.0;
             foreach ($items as $item) {
@@ -311,8 +357,14 @@ class ExpoCheckoutService
             $sale->invoice->invoice_no . ': ₹' . Money::group((float) $sale->total) . ' — ₹' . Money::group((float) $sale->credit_used) . ' from what was set aside, ₹'
                 . Money::group((float) $sale->collected) . ' paid at the counter'
                 . ($sale->walletPaid() > 0 ? ' (₹' . Money::group($sale->walletPaid()) . ' of it from your cash wallet).' : '.')
+                . ($sale->stockPaid() > 0 ? ' ₹' . Money::group($sale->stockPaid()) . ' was paid by ' . $sale->branch?->name . ' from its cash stock — pay it to the branch.' : '')
                 . ((float) $sale->cash_returned > 0 ? ' ₹' . Money::group((float) $sale->cash_returned) . ' was added to your cash wallet.' : '')
                 . ' The tax invoice is in My Documents.', route: '/business/documents');
+        if ($sale->stockPaid() > 0) {   // the dealer hears what left its cash stock, and for whom
+            Notifier::to($sale->branch?->distributorUser?->memberAccount, 'order', 'Expo checkout paid from your cash stock',
+                $sale->sale_no . ' at ' . $sale->expo->name . ': ₹' . Money::group($sale->stockPaid()) . ' was taken from the branch cash stock for the jewellery of '
+                    . $sale->member?->name . ' (' . $sale->member?->member_code . '). Collect it from the distributor.', route: '/inbox');
+        }
 
         return $sale;
     }
@@ -387,8 +439,13 @@ class ExpoCheckoutService
                     'value' => $txn->value, 'source' => 'expo', 'reference' => $sale->sale_no, 'balance_after' => (float) $wallet->fresh()->{$column}]);
             }
 
-            // the coins of a bill leave Head Office stock again
-            foreach (StockMovement::where('ref_type', self::MOVEMENT_REF)->where('ref_id', $sale->id)->get()->groupBy('catalog_product_id') as $productId => $rows) {
+            // what the branch cash stock paid returns to it
+            if (($stock = $sale->stockPaid()) > 0) {
+                CashStockService::adjust((int) $sale->branch_id, $stock, self::MOVEMENT_REF . '_undo', $sale->id, 'Expo checkout ' . $sale->sale_no . ' undone — returned to the cash stock', $by->id);
+            }
+
+            // the coins of a bill leave Head Office stock again (the cash stock rows above carry their own ref)
+            foreach (StockMovement::where('ref_type', self::MOVEMENT_REF)->where('ref_id', $sale->id)->where('type', 'sales_return')->get()->groupBy('catalog_product_id') as $productId => $rows) {
                 $pieces = (float) $rows->sum('qty_change');
                 $hq = Stock::where('branch_id', SalesReturnService::HQ_BRANCH_ID)->where('catalog_product_id', $productId)->where('order_line_id', 0)->lockForUpdate()->first();
                 abort_if(! $hq || (float) $hq->quantity + 1e-6 < $pieces, 422, 'Head Office no longer holds the coins taken in at this checkout — it cannot be undone.');

@@ -14,9 +14,15 @@ class ExpoSale extends Model
     /** The buyer's own cash wallet (user 2026-12-24) — for all of the balance or a part of it, as on a bill. */
     public const WALLET = 'wallet';
 
+    /**
+     * The cash stock of the buyer's branch (board 2026-12-25): the dealer collects the money from the
+     * distributor on its own and the balance leaves its cash stock — all of it or a part, like the wallet.
+     */
+    public const STOCK = 'cash_stock';
+
     public const MODES = ['cash' => 'Cash', 'upi' => 'UPI', 'card' => 'Card', 'bank' => 'Bank transfer',
         'gold' => 'Gold', 'silver' => 'Silver',   // metal handed over at the counter, at its rupee value (user 2026-12-24)
-        self::WALLET => "Distributor's cash wallet"];
+        self::WALLET => "Distributor's cash wallet", self::STOCK => 'Branch cash stock'];
 
     protected $guarded = [];
 
@@ -34,18 +40,30 @@ class ExpoSale extends Model
         return round((float) collect($this->payments)->where('mode', self::WALLET)->sum('amount'), 2);
     }
 
+    /** What the balance took from the branch cash stock. */
+    public function stockPaid(): float
+    {
+        return round((float) collect($this->payments)->where('mode', self::STOCK)->sum('amount'), 2);
+    }
+
+    /** "Cash", "UPI" … — the branch cash stock by the name of the branch. */
+    public function modeLabel(?string $mode): string
+    {
+        return $mode === self::STOCK && $this->branch ? $this->branch->name . ' cash stock' : (self::MODES[$mode] ?? (string) $mode);
+    }
+
     /** For the tax invoice: "Bill QR ₹25,000 + Cash ₹400 + Gold ₹130". */
     public function paidBy(): string
     {
         return collect($this->paid_with)->filter(fn ($i) => (float) $i['amount'] > 0)->map(fn ($i) => trim(preg_replace('/\s+\S*$/', '', $i['label']) ?: $i['label']) . ' ₹' . \App\Support\Money::group((float) $i['amount']))
-            ->merge(collect($this->payments)->map(fn ($p) => (self::MODES[$p['mode']] ?? $p['mode']) . ' ₹' . \App\Support\Money::group((float) $p['amount'])))->implode(' + ') ?: 'Paid';
+            ->merge(collect($this->payments)->map(fn ($p) => $this->modeLabel($p['mode']) . ' ₹' . \App\Support\Money::group((float) $p['amount'])))->implode(' + ') ?: 'Paid';
     }
 
     /** For the tax invoice: the sale number and every payment reference typed at the counter. */
     public function paymentReferences(): string
     {
         return collect([$this->sale_no])->merge(collect($this->payments)->filter(fn ($p) => filled($p['reference'] ?? null))
-            ->map(fn ($p) => (self::MODES[$p['mode']] ?? $p['mode']) . ': ' . $p['reference']))->implode(' · ');
+            ->map(fn ($p) => $this->modeLabel($p['mode']) . ': ' . $p['reference']))->implode(' · ');
     }
 
     public function expo()

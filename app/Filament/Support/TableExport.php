@@ -97,6 +97,11 @@ class TableExport
 
     protected static function title($livewire): string
     {
+        // A table inside another record's page (a relation manager) names itself with a STATIC
+        // getTitle(owner, page): calling it bare threw, and every export of such a table failed.
+        if ($livewire instanceof \Filament\Resources\RelationManagers\RelationManager) {
+            return (string) $livewire::getTitle($livewire->getOwnerRecord(), $livewire->getPageClass()) ?: 'Export';
+        }
         $name = method_exists($livewire, 'getTitle') ? (string) $livewire->getTitle() : '';
 
         return $name !== '' ? $name : 'Export';

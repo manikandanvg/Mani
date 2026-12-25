@@ -85,7 +85,7 @@ class TicketDesk
         'billing' => ['qr', 'distributor'],
         'scheme' => ['distributor', 'qr'],
         'gold_saving' => ['distributor', 'qr'],
-        'settlement' => ['distributor', 'qr'],
+        'settlement' => ['settlement', 'distributor', 'qr'],
         SupportTicket::CATEGORY_CANCEL => ['distributor'],
         'sales_return' => ['qr', 'stock'],
         'stock' => ['stock', 'qr'],
@@ -97,6 +97,8 @@ class TicketDesk
         'distributor' => [\App\Filament\Pages\Track\TrackDistributor::class, 'Track Distributor'],
         'qr' => [\App\Filament\Pages\Track\TrackQr::class, 'Track QR'],
         'stock' => [\App\Filament\Pages\Track\TrackStock::class, 'Track Stock'],
+        // Board 2026-12-25: a settlement ticket opens the Settlements page on the contract it asks about.
+        'settlement' => [\App\Filament\Resources\MemberContractResource::class, 'Track settlement'],
     ];
 
     public static function isChangeRequest(?string $category): bool
@@ -267,9 +269,10 @@ class TicketDesk
     /**
      * The Track screens for a ticket of this category, opened on the distributor when one is known.
      *
+     * @param  string|null  $text  what the ticket says — a contract number in it opens the Settlements page on that contract
      * @return array<int, array{label: string, url: string}>
      */
-    public static function guides(?string $category, ?Member $member = null): array
+    public static function guides(?string $category, ?Member $member = null, ?string $text = null): array
     {
         $out = [];
         foreach (self::GUIDES[$category ?: 'general'] ?? [] as $key) {
@@ -277,11 +280,38 @@ class TicketDesk
             if (! $page::canAccess()) {
                 continue;
             }
+            if ($key === 'settlement') {
+                $find = static::settlementSearch($member, $text);
+                $out[] = ['label' => $label, 'url' => $page::getUrl('index', $find === null ? [] : ['tableSearch' => $find])];
+
+                continue;
+            }
             // Track Stock searches by branch, not by distributor
             $out[] = ['label' => $label, 'url' => $page::getUrl($member && $key !== 'stock' ? ['q' => $member->member_code] : [])];
         }
 
         return $out;
+    }
+
+    /**
+     * What the Settlements page is searched for: the contract the ticket names (its number, or the
+     * number of its bill), else the distributor — every contract of theirs is then listed.
+     */
+    public static function settlementSearch(?Member $member, ?string $text): ?string
+    {
+        preg_match_all('/[A-Z]{2,5}[-\/][A-Z0-9\/-]*\d[A-Z0-9\/-]*/i', (string) $text, $found);
+        $numbers = array_values(array_unique(array_map('strtoupper', $found[0])));
+        if ($numbers !== []) {
+            $contract = \App\Models\MemberContract::query()
+                ->when($member, fn ($q) => $q->where('member_id', $member->id))
+                ->where(fn ($w) => $w->whereIn('contract_no', $numbers)->orWhereHas('bond', fn ($b) => $b->whereIn('invoice_no', $numbers)))
+                ->orderBy('id')->value('contract_no');
+            if ($contract) {
+                return (string) $contract;
+            }
+        }
+
+        return $member?->member_code;
     }
 
     /** The Track screens of one distributor, for the Support Chat popup. */

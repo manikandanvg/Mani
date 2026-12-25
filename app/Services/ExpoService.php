@@ -378,6 +378,91 @@ class ExpoService
         return $item;
     }
 
+    /** The drop-down value a cart row was added with — what line() prices it from. */
+    protected static function sourceOf(Item $item): string
+    {
+        return match ($item->type) {
+            Item::BILL => (string) $item->invoice_no,
+            Item::DIGI_WALLET => (string) $item->metal,
+            Item::CASH_WALLET, Item::SPOT_BOOKER => 'cash',
+            default => (string) $item->redeemable_qr_id,
+        };
+    }
+
+    /** The grams (Digi) or rupees (cash, Spot Booker) a wallet row takes. */
+    protected static function quantityOf(Item $item): float
+    {
+        return in_array($item->type, [Item::CASH_WALLET, Item::SPOT_BOOKER], true) ? (float) $item->amount : (float) $item->gold_grams + (float) $item->silver_grams;
+    }
+
+    /**
+     * Rows not frozen yet that the Submit would refuse — a QR redeemed since, an old-system QR that is
+     * blocked, a QR frozen in another cart, a bill returned, a wallet that no longer holds the amount.
+     * Each row carries `reason`. A Spot Booker is left out: that is the branch's own cash stock to top up.
+     *
+     * @return \Illuminate\Support\Collection<int, Item>
+     */
+    public function unusableRows(Expo $expo, ?int $branchId = null, bool $lock = false): \Illuminate\Support\Collection
+    {
+        return Item::query()->whereNull('held_at')->whereNull('expo_sale_id')->where('type', '!=', Item::SPOT_BOOKER)
+            ->whereHas('entry', fn ($q) => $q->where('expo_id', $expo->id)->when($branchId, fn ($w) => $w->where('branch_id', $branchId)))
+            ->with('member', 'entry.branch.distributorUser.memberAccount', 'entry.expo')->when($lock, fn ($q) => $q->lockForUpdate())->orderBy('id')->get()
+            ->filter(function (Item $item) {
+                try {
+                    $this->line((int) $item->entry->branch_id, (int) $item->member_id, $item->type, self::sourceOf($item), self::quantityOf($item));
+
+                    return false;
+                } catch (HttpException $e) {
+                    $item->reason = $e->getMessage();
+
+                    return true;
+                }
+            })->values();
+    }
+
+    /**
+     * Board 2026-12-25: a row the Submit refuses blocked the whole application, and the dealer cannot
+     * remove a row. Such rows are taken out without asking the dealer — of the dealer's own cart
+     * (before its Submit), or of every cart of the expo (Head Office) — so only what can really be
+     * used stays. Nothing was frozen for them, so nothing moves.
+     *
+     * @return \Illuminate\Support\Collection<int, Item>  the rows removed, each with its `reason`
+     */
+    public function removeUnusable(Expo $expo, ?User $by = null): \Illuminate\Support\Collection
+    {
+        $by ??= auth()->user();
+        $own = $by?->isDistributor() ? (int) $this->dealer($by)->branch_id : null;
+        if ($own === null) {
+            $this->headOffice($by);
+        }
+        $removed = DB::transaction(function () use ($expo, $own) {
+            Expo::whereKey($expo->id)->lockForUpdate()->firstOrFail();
+            $rows = $this->unusableRows($expo, $own, true);
+            foreach ($rows as $row) {
+                $reason = $row->reason;
+                unset($row->reason);   // not a column
+                $row->delete();
+                $row->reason = $reason;
+            }
+
+            return $rows;
+        });
+        if ($own === null) {   // the dealer who pressed Submit is told on the screen
+            foreach ($removed->groupBy('expo_entry_id') as $rows) {
+                $this->tellDealer($rows->first()->entry, 'changed', 'Head Office removed from the cart what cannot be used: '
+                    . $rows->map(fn (Item $i) => self::rowName($i) . ' — ' . $i->reason)->implode(' · '));
+            }
+        }
+
+        return $removed;
+    }
+
+    /** "Bill QR ABC123 of Person" — a cart row in a sentence. */
+    public static function rowName(Item $item): string
+    {
+        return Item::TYPES[$item->type] . ($item->reference ? ' ' . $item->reference : '') . ' of ' . $item->member?->name;
+    }
+
     /**
      * A person the branch brings — only a distributor can be added, of any branch (user 2026-12-24).
      * On an approved application the fee is taken and the Premium Pass issued at once (board 2026-12-21).
@@ -441,12 +526,7 @@ class ExpoService
 
             foreach ($entry->items->whereNull('held_at') as $item) {
                 // checked and priced again: a draft may be days old
-                $item->fill($this->line((int) $entry->branch_id, (int) $item->member_id, $item->type, match ($item->type) {
-                    Item::BILL => (string) $item->invoice_no,
-                    Item::DIGI_WALLET => (string) $item->metal,
-                    Item::CASH_WALLET, Item::SPOT_BOOKER => 'cash',
-                    default => (string) $item->redeemable_qr_id,
-                }, in_array($item->type, [Item::CASH_WALLET, Item::SPOT_BOOKER], true) ? (float) $item->amount : (float) $item->gold_grams + (float) $item->silver_grams));
+                $item->fill($this->line((int) $entry->branch_id, (int) $item->member_id, $item->type, self::sourceOf($item), self::quantityOf($item)));
                 $this->moveWallet($item, $entry, -1);
                 $item->held_at = now();
                 $item->save();

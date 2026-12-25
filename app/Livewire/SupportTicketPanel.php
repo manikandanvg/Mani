@@ -170,7 +170,7 @@ class SupportTicketPanel extends Component implements HasForms
             'isDesk' => static::isDesk(),
             'request' => \App\Services\Support\TicketDesk::rows($ticket),
             'documentLabels' => \App\Services\Support\TicketDesk::documentLabels($ticket),
-            'guides' => \App\Services\Support\TicketDesk::guides($ticket->category, $ticket->member),
+            'guides' => \App\Services\Support\TicketDesk::guides($ticket->category, $ticket->member, $ticket->subject),
             'canApply' => \App\Services\Support\TicketDesk::canApply($ticket),
             'facts' => static::isDesk() && $ticket->member
                 ? \App\Services\Support\SupportBot::factsForMember($ticket->member) : [],

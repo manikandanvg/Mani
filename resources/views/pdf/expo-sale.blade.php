@@ -37,7 +37,7 @@
             <tr><td>{{ $i['label'] }}</td><td class="n">{{ $money($i['amount']) }}</td></tr>
         @endforeach
         @foreach ($sale->payments ?? [] as $p)
-            <tr><td>{{ \App\Models\ExpoSale::MODES[$p['mode']] ?? $p['mode'] }} {{ $p['reference'] ?? '' }}</td><td class="n">{{ $money($p['amount']) }}</td></tr>
+            <tr><td>{{ $sale->modeLabel($p['mode']) }} {{ $p['reference'] ?? '' }}</td><td class="n">{{ $money($p['amount']) }}</td></tr>
         @endforeach
         <tr class="b"><td>Total paid</td><td class="n">{{ $money((float) $sale->credit_used + (float) $sale->collected) }}</td></tr>
     </table>

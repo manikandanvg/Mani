@@ -203,7 +203,7 @@ class SupportTicketResource extends BaseResource
                 // User 2026-12-23: the Track screens that answer this kind of ticket — look there first.
                 Forms\Components\Placeholder::make('guides')->label('Check first')->columnSpanFull()
                     ->visible(fn (Forms\Get $get) => filled($get('category')) && $desk::guides($get('category')) !== [])
-                    ->content(fn (Forms\Get $get) => new \Illuminate\Support\HtmlString(collect($desk::guides($get('category'), $member($get)))
+                    ->content(fn (Forms\Get $get) => new \Illuminate\Support\HtmlString(collect($desk::guides($get('category'), $member($get), $get('subject')))
                         ->map(fn ($g) => '<a href="' . e($g['url']) . '" target="_blank" rel="noopener" '
                             . 'style="display:inline-block;margin:.1rem .5rem .1rem 0;padding:.2rem .7rem;border-radius:999px;border:1px solid #ab222f;color:#ab222f;font-weight:600;font-size:.8rem">'
                             . e(__($g['label'])) . '</a>')->implode(''))),

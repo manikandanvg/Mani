@@ -231,6 +231,15 @@ class ExpoCart extends Component implements HasActions, HasForms
                 . Money::group($this->feesDue($entry = $this->entry(), $this->expo())) . ' participant fees'
                 . (($spot = $this->spotDue($entry)) > 0 ? ' and ₹' . Money::group($spot) . ' for Spot Bookers' : '') . '.')
             ->action(function () {
+                // what can no longer be used (a QR redeemed since, a blocked QR …) is taken out first; the dealer looks at the cart again
+                $gone = app(ExpoService::class)->removeUnusable($this->expo());
+                if ($gone->isNotEmpty()) {
+                    Notification::make()->warning()->persistent()->title('Removed from the cart — cannot be used')
+                        ->body(new \Illuminate\Support\HtmlString($gone->map(fn (Item $i) => e(ExpoService::rowName($i) . ' — ' . $i->reason))->implode('<br>')
+                            . '<br><b>' . e(__('Check the cart and press Submit again.')) . '</b>'))->send();
+
+                    return;
+                }
                 if ($this->attempt(fn () => app(ExpoService::class)->submit($this->expo()))) {
                     Notification::make()->success()->title('Submitted — waiting for Head Office approval')->send();
                 }

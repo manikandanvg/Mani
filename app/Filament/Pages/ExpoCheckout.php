@@ -148,14 +148,19 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                     ->reorderable(false)->addActionLabel('Add payment')->columns(3)->live()
                     ->schema([
                         // the buyer's cash wallet pays all of the balance or a part of it, as on a bill (user 2026-12-24)
-                        Forms\Components\Select::make('mode')->options(ExpoSale::MODES)->required()->default('cash')->selectablePlaceholder(false)->live()
+                        // … and so does the cash stock of the buyer's branch, under the branch's name (board 2026-12-25)
+                        Forms\Components\Select::make('mode')->options(fn () => $this->modes())->required()->default('cash')->selectablePlaceholder(false)->live()
                             ->afterStateUpdated(function ($state, Get $get, Set $set) {
-                                if ($state === ExpoSale::WALLET && blank($get('amount'))) {
+                                if (in_array($state, [ExpoSale::WALLET, ExpoSale::STOCK], true) && blank($get('amount'))) {
                                     $t = $this->totals();
-                                    $set('amount', min($this->walletHeld(), max(0, round($t['balance'] - $t['collected'], 2))) ?: null);
+                                    $set('amount', min($state === ExpoSale::WALLET ? $this->walletHeld() : $this->stockHeld(), max(0, round($t['balance'] - $t['collected'], 2))) ?: null);
                                 }
                             })
-                            ->helperText(fn (Get $get) => $get('mode') === ExpoSale::WALLET ? 'Cash wallet holds ₹' . Money::group($this->walletHeld()) : null),
+                            ->helperText(fn (Get $get) => match ($get('mode')) {
+                                ExpoSale::WALLET => 'Cash wallet holds ₹' . Money::group($this->walletHeld()),
+                                ExpoSale::STOCK => $this->payerBranch()?->name . ' cash stock holds ₹' . Money::group($this->stockHeld()),
+                                default => null,
+                            }),
                         Forms\Components\TextInput::make('amount')->label('Amount (₹)')->numeric()->minValue(0.01)->required()->live(onBlur: true)
                             ->placeholder(fn () => number_format(max(0, $this->totals()['balance'] - $this->totals()['collected']), 2, '.', '')),
                         Forms\Components\TextInput::make('reference')->label('Payment reference')->maxLength(100),
@@ -186,6 +191,32 @@ class ExpoCheckout extends Page implements HasForms, HasTable
     public function walletHeld(): float
     {
         return app(ExpoService::class)->balance((int) ($this->data['member_id'] ?? 0) ?: null, Item::CASH_WALLET);
+    }
+
+    /** The branch the buyer came with — its cash stock may pay the balance. */
+    public function payerBranch(): ?Branch
+    {
+        $expo = $this->expo();
+
+        return $expo ? app(ExpoCheckoutService::class)->branchOf($expo, (int) ($this->data['member_id'] ?? 0) ?: null) : null;
+    }
+
+    public function stockHeld(): float
+    {
+        return ($b = $this->payerBranch()) ? app(ExpoService::class)->cashStock((int) $b->id) : 0.0;
+    }
+
+    /** How the balance may be paid: the cash stock carries the branch's name, and is left out when the buyer came with no branch. */
+    protected function modes(): array
+    {
+        $modes = ExpoSale::MODES;
+        if ($branch = $this->payerBranch()) {
+            $modes[ExpoSale::STOCK] = $branch->name . ' cash stock';
+        } else {
+            unset($modes[ExpoSale::STOCK]);
+        }
+
+        return $modes;
     }
 
     public function sendCode(): void
@@ -258,7 +289,7 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                 Tables\Columns\TextColumn::make('total')->baseMoney()->weight('bold'),
                 Tables\Columns\TextColumn::make('credit_used')->label('By bill / QR / wallet')->baseMoney(),
                 Tables\Columns\TextColumn::make('collected')->label('Collected')->baseMoney(),
-                Tables\Columns\TextColumn::make('paid_by')->label('Paid by')->state(fn (ExpoSale $record) => collect($record->payments)->pluck('mode')->unique()->map(fn ($m) => ExpoSale::MODES[$m] ?? $m)->implode(', '))->placeholder('—'),
+                Tables\Columns\TextColumn::make('paid_by')->label('Paid by')->state(fn (ExpoSale $record) => collect($record->payments)->pluck('mode')->unique()->map(fn ($m) => $record->modeLabel($m))->implode(', '))->placeholder('—'),
             ])
             ->filters([
                 Tables\Filters\SelectFilter::make('branch_id')->label('Branch')->options(fn () => Branch::fullOptions())->searchable(),
@@ -271,8 +302,9 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                     ->visible(fn (ExpoSale $record) => $record->cancelled_at === null && (bool) auth()->user()?->isSuperAdmin())
                     ->requiresConfirmation()->modalHeading(fn (ExpoSale $record) => 'Undo ' . $record->sale_no)
                     ->modalDescription(fn (ExpoSale $record) => 'The tax invoice is cancelled and what it was paid with is frozen for this expo again.'
-                        . (($cash = round((float) $record->collected - $record->walletPaid(), 2)) > 0 ? ' Hand back ₹' . Money::group($cash) . ' to the distributor.' : '')
-                        . ($record->walletPaid() > 0 ? ' ₹' . Money::group($record->walletPaid()) . ' returns to the cash wallet.' : ''))
+                        . (($cash = round((float) $record->collected - $record->walletPaid() - $record->stockPaid(), 2)) > 0 ? ' Hand back ₹' . Money::group($cash) . ' to the distributor.' : '')
+                        . ($record->walletPaid() > 0 ? ' ₹' . Money::group($record->walletPaid()) . ' returns to the cash wallet.' : '')
+                        . ($record->stockPaid() > 0 ? ' ₹' . Money::group($record->stockPaid()) . ' returns to the cash stock of ' . $record->branch?->name . '.' : ''))
                     ->form([Forms\Components\Textarea::make('reason')->required()->rows(2)->maxLength(255)])
                     ->action(function (ExpoSale $record, array $data) {
                         if ($this->attempt(fn () => app(ExpoCheckoutService::class)->cancel($record, $data['reason']))) {

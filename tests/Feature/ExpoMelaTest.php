@@ -404,6 +404,89 @@ class ExpoMelaTest extends TestCase
         $page->set("data.payments.$key.mode", 'wallet')->assertSet("data.payments.$key.amount", 1030.0)->assertSee('Cash wallet holds');
     }
 
+    /** Board 2026-12-25: the dealer collects the money itself — the balance leaves the cash stock of the buyer's branch. */
+    public function test_the_balance_is_paid_from_the_cash_stock_of_the_buyers_branch(): void
+    {
+        [$expo, , $a] = $this->approvedToday();   // Salem: 1,000 of cash stock less 400 of fees
+        $svc = app(\App\Services\ExpoCheckoutService::class);
+        $this->assertSame(600.0, $this->stock($this->branch));
+        $this->assertSame($this->branch->id, $svc->branchOf($expo, $a->id)->id);
+
+        $data = ['member_id' => $a->id, 'lines' => $this->jewel(1000), 'payments' => [['mode' => 'cash_stock', 'amount' => 1030]]];
+        $this->refused(fn () => $svc->sendCode($expo, $data, $this->admin), 'cash stock holds ₹600');
+        $this->stock($this->branch, 5000);
+        $over = ['payments' => [['mode' => 'cash_stock', 'amount' => 2000]]] + $data;
+        $this->refused(fn () => $svc->sendCode($expo, $over, $this->admin), 'more than the balance');
+
+        // a part from the cash stock, the rest in cash — the code is for exactly that amount
+        $data['payments'] = [['mode' => 'cash_stock', 'amount' => 630], ['mode' => 'cash', 'amount' => 400]];
+        $svc->sendCode($expo, $data, $this->admin);
+        $code = $this->codeOf($a);
+        $more = ['payments' => [['mode' => 'cash_stock', 'amount' => 1030]], 'otp_code' => $code] + $data;
+        $this->refused(fn () => $svc->checkout($expo, $more, $this->admin), 'changed after');
+        $sale = $svc->checkout($expo, $data + ['otp_code' => $code], $this->admin);
+        $this->assertSame([1030.0, 630.0, 0.0, 4370.0, $this->branch->id], [(float) $sale->collected, $sale->stockPaid(), $sale->walletPaid(), $this->stock($this->branch), (int) $sale->branch_id]);
+        $this->assertStringContainsString('Salem Branch cash stock ₹630', $sale->paidBy());
+        $this->assertSame(4000.0, (float) MemberWallet::find($a->id)->cash_balance);   // the buyer's wallet is not touched
+        $this->get(route('expo.sale', $sale))->assertOk();
+        $svc->cancel($sale, 'mistake', $this->admin);
+        $this->assertSame(5000.0, $this->stock($this->branch));
+
+        // on the screen the mode carries the branch's name and offers what is due, at most what the stock holds
+        $page = Livewire::test(\App\Filament\Pages\ExpoCheckout::class)->set('data.member_id', $a->id)->set('data.item_ids', [])->set('data.lines', $this->jewel(1000));
+        $key = array_key_first($page->get('data.payments'));
+        $page->assertSee('Salem Branch cash stock')->set("data.payments.$key.mode", 'cash_stock')->assertSet("data.payments.$key.amount", 1030.0)->assertSee('cash stock holds');
+    }
+
+    /** Board 2026-12-25: a QR redeemed while it lay in a draft cart is taken out, so the Submit goes through. */
+    public function test_a_qr_redeemed_after_it_went_into_the_cart_is_removed(): void
+    {
+        $expo = $this->expo();
+        $svc = app(ExpoService::class);
+        $a = $this->member('LJE01', $this->branch);
+        $gone = $this->qr($a, 'QRGONE');
+        $kept = $this->qr($a, 'QRKEPT');
+        $this->add($expo, $a, Item::BILL_QR, $gone->id);
+        $this->add($expo, $a, Item::BILL_QR, $kept->id);
+        $svc->addPerson($expo, $a->id, $this->dealer);
+
+        // a redeemed QR never goes into a cart
+        $used = $this->qr($a, 'QRUSED', ['status' => 'redeemed']);
+        $this->refused(fn () => $this->add($expo, $a, Item::BILL_QR, $used->id), 'redeemed');
+
+        $gone->update(['status' => 'redeemed', 'redeemed_at' => now(), 'redeem_branch_id' => $this->branch->id]);
+        $this->refused(fn () => $svc->submit($expo, $this->dealer), 'redeemed');
+        $this->assertSame(['QRGONE'], $svc->unusableRows($expo)->pluck('reference')->all());
+
+        // the dealer presses Submit: the row is taken out and the cart is shown again
+        $this->actingAs($this->dealer);
+        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])->callAction('submit')->assertNotified('Removed from the cart — cannot be used');
+        $this->assertSame(['QRKEPT'], Item::pluck('reference')->all());
+        $this->assertSame(ExpoEntry::DRAFT, ExpoEntry::value('status'));
+        Livewire::test(ExpoCart::class, ['expoId' => $expo->id])->callAction('submit')->assertNotified('Submitted — waiting for Head Office approval');
+        $this->assertNotNull(Item::value('held_at'));
+
+        // Head Office clears every cart of the expo at once; a frozen row is never touched
+        $b = $this->member('LJE09', $this->other);
+        $late = $this->qr($b, 'QRLATE');
+        $this->add($expo, $b, Item::BILL_QR, $late->id, null, $this->login('Erode Dealer', $this->other));
+        $late->update(['status' => 'redeemed']);
+        // … and every other row the Submit refuses: a wallet that no longer holds the amount. A Spot Booker stays.
+        $dealer2 = User::where('email', 'erode-dealer@example.test')->first();
+        $this->add($expo, $b, Item::CASH_WALLET, 'cash', 3000, $dealer2);
+        $this->stock($this->other, 9000);
+        $this->add($expo, $b, Item::SPOT_BOOKER, 'cash', 500, $dealer2);
+        MemberWallet::where('member_id', $b->id)->update(['cash_balance' => 10]);
+        $this->actingAs($this->admin);
+        $this->assertSame(['QRLATE', null], $svc->unusableRows($expo)->pluck('reference')->all());
+        $this->applications($expo)->callTableAction('removeUnusable')->assertNotified('2 row(s) removed from 1 cart(s)');
+        $this->assertSame(['QRKEPT', null], Item::orderBy('id')->pluck('reference')->all());
+        $this->assertSame([Item::BILL_QR, Item::SPOT_BOOKER], Item::orderBy('id')->pluck('type')->all());
+        // the list of applications exports (it failed on every table inside another record's page)
+        $this->applications($expo)->callTableAction('export_csv')->assertFileDownloaded();
+        $this->applications($expo)->callTableAction('export_xlsx')->assertFileDownloaded();
+    }
+
     /** User 2026-12-24: the "expo_user" role — the Expo desks and nothing else. */
     public function test_expo_desk_staff_open_only_the_expo_desks(): void
     {
