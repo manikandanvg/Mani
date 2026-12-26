@@ -179,7 +179,7 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                                 default => null,
                             }),
                         Forms\Components\TextInput::make('amount')->label('Amount (₹)')->numeric()->minValue(0.01)->required()->live(onBlur: true)
-                            ->placeholder(fn () => number_format(max(0, $this->totals()['balance'] - $this->totals()['collected']), 2, '.', '')),
+                            ->placeholder(fn () => (string) (float) max(0, round($this->totals()['balance'] - $this->totals()['collected'], 2))),
                         Forms\Components\TextInput::make('reference')->label('Payment reference')->maxLength(100),
                     ]),
                 Forms\Components\TextInput::make('otp_code')->label('Distributor\'s code')->required()->numeric()->length(6)->autocomplete(false)

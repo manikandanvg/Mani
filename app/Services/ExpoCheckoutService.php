@@ -170,7 +170,9 @@ class ExpoCheckoutService
             $remaining = round($remaining - $take, 2);
         }
 
-        return ['total' => round($total, 2), 'credit' => round(array_sum($used), 2), 'used' => $used, 'left' => $left, 'balance' => max(0.0, $remaining), 'idle' => $idle];
+        // the balance is collected in whole rupees (user 2026-12-26: paise are awkward to type at the counter);
+        // the jewellery total and its GST stay exact — the paise are a round-off on the receipt
+        return ['total' => round($total, 2), 'credit' => round(array_sum($used), 2), 'used' => $used, 'left' => $left, 'balance' => (float) round(max(0.0, $remaining)), 'idle' => $idle];
     }
 
     /**

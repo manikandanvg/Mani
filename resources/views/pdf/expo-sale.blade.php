@@ -39,6 +39,9 @@
         @foreach ($sale->payments ?? [] as $p)
             <tr><td>{{ $sale->modeLabel($p['mode']) }} {{ $p['reference'] ?? '' }}</td><td class="n">{{ $money($p['amount']) }}</td></tr>
         @endforeach
+        @if (abs($off = round((float) $sale->credit_used + (float) $sale->collected - (float) $sale->total, 2)) >= 0.005 && abs($off) <= 0.5)
+            <tr><td>Round off</td><td class="n">{{ ($off < 0 ? '−' : '+') . $money(abs($off)) }}</td></tr>
+        @endif
         <tr class="b"><td>Total paid</td><td class="n">{{ $money((float) $sale->credit_used + (float) $sale->collected) }}</td></tr>
     </table>
     @if ((float) $sale->cash_returned > 0)

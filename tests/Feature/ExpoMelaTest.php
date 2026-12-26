@@ -795,7 +795,7 @@ class ExpoMelaTest extends TestCase
 
         $value = round(($worth + 500) / 1.03, 2);
         $total = \App\Services\ExpoCheckoutService::price($this->jewel($value)[0])['amount'];
-        $due = round($total - $worth, 2);
+        $due = (float) round($total - $worth);   // the balance is collected in whole rupees
         $page = Livewire::test(\App\Filament\Pages\ExpoCheckout::class)
             ->call('scan', $entry->people()->where('member_id', $b->id)->value('pass_code'))
             ->assertSet('data.member_id', $b->id)->assertSet('data.item_ids', [(string) $item->id])
