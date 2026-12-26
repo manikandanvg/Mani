@@ -55,8 +55,12 @@ class ExpoCheckout extends Page implements HasForms, HasTable
         $this->start($this->currentExpoId());
     }
 
+    /** One reading of the buyer's cart a request: rows of a cart not approved yet are priced afresh each time. */
+    protected array $carts = [];
+
     protected function start(?int $expoId, ?int $memberId = null): void
     {
+        $this->carts = [];
         $this->form->fill(['expo_id' => $expoId, 'member_id' => $memberId, 'item_ids' => $this->items($expoId, $memberId)->pluck('id')->map(fn ($id) => (string) $id)->all(),
             'lines' => [['metal' => 'gold', 'rate' => app(ExpoCheckoutService::class)->rate('gold') ?: null]], 'otp_code' => null, 'payments' => [['mode' => 'cash']]]);
     }
@@ -66,9 +70,16 @@ class ExpoCheckout extends Page implements HasForms, HasTable
         return Expo::find((int) ($this->data['expo_id'] ?? 0));
     }
 
+    /** @return array{0: Collection, 1: array<int, string>}  usable rows · rows that cannot be used, with the reason */
+    protected function cart(?int $expoId, ?int $memberId): array
+    {
+        return $this->carts[$expoId . ':' . $memberId] ??= $expoId && $memberId && ($expo = Expo::find($expoId))
+            ? app(ExpoCheckoutService::class)->cart($expo, $memberId) : [collect(), []];
+    }
+
     protected function items(?int $expoId, ?int $memberId): Collection
     {
-        return $expoId && $memberId && ($expo = Expo::find($expoId)) ? app(ExpoCheckoutService::class)->available($expo, $memberId) : collect();
+        return $this->cart($expoId, $memberId)[0];
     }
 
     /** MC / WC % follow the weight (Charge Brackets); Head Office may change them after that. */
@@ -108,8 +119,12 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                     ->descriptions(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => implode(' · ', array_filter([
                         $i->description ? 'Wants: ' . $i->description : null, $i->coins_held !== null ? 'Coins held: ' . $i->coins_held : null,
                         collect($i->lines)->map(fn ($l) => (empty($l['pieces']) ? '' : ExpoService::grams((float) $l['pieces']) . ' × ') . $l['name'])->implode(', '),
-                        ExpoService::weight((float) $i->gold_grams, (float) $i->silver_grams), $i->entry->branch?->name]))])->all())
+                        ExpoService::weight((float) $i->gold_grams, (float) $i->silver_grams), $i->entry->branch?->name,
+                        $i->entry->status === \App\Models\ExpoEntry::APPROVED ? null : 'Application: ' . (\App\Models\ExpoEntry::STATUSES[$i->entry->status] ?? $i->entry->status)]))])->all())
                     ->visible(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->isNotEmpty()),
+                Forms\Components\Placeholder::make('refused')->label('Cannot be used')
+                    ->content(fn (Get $get) => new \Illuminate\Support\HtmlString(implode('<br>', array_map('e', $this->cart((int) $get('expo_id'), (int) $get('member_id'))[1]))))
+                    ->visible(fn (Get $get) => $this->cart((int) $get('expo_id'), (int) $get('member_id'))[1] !== []),
                 Forms\Components\Placeholder::make('nothing')->hiddenLabel()->content('Nothing is frozen for this distributor — the full amount is collected.')
                     ->visible(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->isEmpty()),
             ]),

@@ -84,12 +84,21 @@ class ExpoCheckoutService
         return ['value' => $value, 'making' => $making, 'wastage' => $wastage, 'gst' => $gst, 'amount' => round($value + $making + $wastage + $gst, 2)];
     }
 
-    /** Who can buy: owners of something frozen and unused, and everybody holding a pass. [id => label] */
+    /**
+     * The applications the counter serves (user 2026-12-26: they stand at the counter): whatever the status,
+     * a draft too — only a rejected one is refused.
+     */
+    protected static function served(Expo $expo): \Closure
+    {
+        return fn ($q) => $q->where('expo_id', $expo->id)->where('status', '!=', ExpoEntry::REJECTED);
+    }
+
+    /** Who can buy: every distributor of a cart and every participant of those applications. [id => label] */
     public function buyers(Expo $expo): array
     {
-        $approved = fn ($q) => $q->where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED);
-        $ids = Item::unused()->whereHas('entry', $approved)->pluck('member_id')
-            ->merge(ExpoParticipant::whereHas('entry', $approved)->pluck('member_id'))->unique();
+        $here = self::served($expo);
+        $ids = Item::whereHas('entry', $here)->pluck('member_id')
+            ->merge(ExpoParticipant::whereHas('entry', $here)->pluck('member_id'))->unique();
 
         return Member::whereIn('id', $ids)->orderBy('name')->get()->mapWithKeys(fn (Member $m) => [$m->id => "{$m->name} ({$m->member_code}) {$m->phone}"])->all();
     }
@@ -97,8 +106,38 @@ class ExpoCheckoutService
     /** What the buyer may pay with. */
     public function available(Expo $expo, ?int $memberId): Collection
     {
-        return $memberId ? Item::unused()->with('entry.branch')->where('member_id', $memberId)
-            ->whereHas('entry', fn ($q) => $q->where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED))->orderBy('id')->get() : collect();
+        return $this->cart($expo, $memberId)[0];
+    }
+
+    /**
+     * What the buyer may pay with, and the rows that cannot be used (with the reason). A frozen row counts
+     * as it was frozen; a row of a cart not approved yet is not frozen — it is priced as of now and frozen
+     * by the checkout itself. On an approved cart a row not frozen is one Head Office released: left out.
+     *
+     * @return array{0: Collection<int, Item>, 1: array<int, string>}
+     */
+    public function cart(Expo $expo, ?int $memberId): array
+    {
+        if (! $memberId) {
+            return [collect(), []];
+        }
+        $expos = app(ExpoService::class);
+        $refused = [];
+        $items = Item::whereNull('expo_sale_id')->with('entry.branch', 'member')->where('member_id', $memberId)
+            ->whereHas('entry', self::served($expo))
+            ->where(fn ($q) => $q->whereNotNull('held_at')->orWhereHas('entry', fn ($e) => $e->where('status', '!=', ExpoEntry::APPROVED)))
+            ->orderBy('id')->get()
+            ->filter(function (Item $i) use ($expos, &$refused) {
+                $why = null;
+                if ($i->held_at !== null || $expos->priced($i, $why)) {
+                    return true;
+                }
+                $refused[] = ExpoService::rowName($i) . ' — ' . $why;
+
+                return false;
+            })->values();
+
+        return [$items, $refused];
     }
 
     /**
@@ -238,9 +277,11 @@ class ExpoCheckoutService
         if (! $memberId) {
             return null;
         }
-        $approved = fn ($q) => $q->where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED);
-        $entry = ExpoEntry::where($approved)->whereHas('items', fn ($q) => $q->where('member_id', $memberId)->whereNotNull('held_at'))->orderBy('id')->first()
-            ?? ExpoEntry::where($approved)->whereHas('people', fn ($q) => $q->where('member_id', $memberId))->orderBy('id')->first();
+        // an approved application first, then any other (user 2026-12-26: a draft counts at the counter)
+        $entries = fn () => ExpoEntry::where(self::served($expo))->orderByRaw('status = ? desc', [ExpoEntry::APPROVED])->orderBy('id');
+        $entry = $entries()->whereHas('items', fn ($q) => $q->where('member_id', $memberId)->whereNotNull('held_at'))->first()
+            ?? $entries()->whereHas('items', fn ($q) => $q->where('member_id', $memberId)->whereNull('expo_sale_id'))->first()
+            ?? $entries()->whereHas('people', fn ($q) => $q->where('member_id', $memberId))->first();
 
         return $entry?->branch;
     }
@@ -300,8 +341,11 @@ class ExpoCheckoutService
             abort_unless(isset($this->buyers($expo)[$memberId]), 422, 'Pick the distributor who is buying.');
 
             $ids = $this->itemIds($data);
+            Member::whereKey($memberId)->lockForUpdate()->value('id');   // as a submission: the same QR may lie in another branch's cart
             $items = $this->available($expo, $memberId)->whereIn('id', $ids)->values();
             abort_unless($items->count() === count($ids), 422, 'A bill, QR or wallet amount was already used or released — open the distributor again.');
+            // a row of a cart not approved yet is frozen here and now, as its Submit would (user 2026-12-26)
+            $items->whereNull('held_at')->each(fn (Item $i) => app(ExpoService::class)->hold($i));
             $s = $this->settle(array_sum(array_column($lines, 'amount')), $items);
             abort_if($s['idle'] !== null, 422, ($s['idle'] ? Item::TYPES[$s['idle']->type] . ' ' . $s['idle']->reference : '') . ' is not needed for this amount — untick it.');
             $collected = round(array_sum(array_column($payments, 'amount')), 2);
@@ -318,8 +362,7 @@ class ExpoCheckoutService
 
             // the branch whose cash stock may pay is the one the screen named (branchOf), read before anything is spent
             $payer = $stock > 0 ? $this->assertStock($this->branchOf($expo, $memberId), $stock, round($s['balance'] - $wallet, 2), true) : null;
-            $branchId = (int) ($payer?->id ?: $items->first()?->entry->branch_id ?: ExpoEntry::where('expo_id', $expo->id)->where('status', ExpoEntry::APPROVED)
-                ->whereHas('people', fn ($q) => $q->where('member_id', $memberId))->value('branch_id'));
+            $branchId = (int) ($payer?->id ?: $items->first()?->entry->branch_id ?: $this->branchOf($expo, $memberId)?->id);
             $sale = ExpoSale::create(['expo_id' => $expo->id, 'branch_id' => $branchId, 'member_id' => $memberId, 'total' => $s['total'], 'credit_used' => $s['credit'],
                 'collected' => $collected, 'payments' => $payments, 'otp_verified_at' => now(), 'created_by' => $by->id,
                 'paid_with' => $items->map(fn (Item $i) => ['label' => Item::TYPES[$i->type] . ' ' . ($i->reference ?: ucfirst((string) $i->metal)), 'amount' => $s['used'][$i->id]])->all()]);

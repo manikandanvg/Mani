@@ -824,6 +824,57 @@ class ExpoMelaTest extends TestCase
         $this->assertSame([927.0, 0.0, $this->branch->id], [(float) $sale->collected, (float) $sale->credit_used, (int) $sale->branch_id]);
     }
 
+    /** User 2026-12-26: the dealer never added participants, so the cart is still a draft — its distributors buy all the same. */
+    public function test_a_draft_cart_without_participants_is_spent_at_the_checkout(): void
+    {
+        $expo = $this->expo();
+        $a = $this->member('LJE01', $this->branch);
+        $b = $this->member('LJE02', $this->branch);
+        $qr = $this->qr($b, 'QRB');
+        $cash = $this->add($expo, $a, Item::CASH_WALLET, 'cash', 1000);
+        $item = $this->add($expo, $b, Item::BILL_QR, $qr->id);
+        $expo->update(['starts_at' => now()->subHour(), 'ends_at' => now()->addHours(5)]);
+        $expo = $expo->fresh();
+        $entry = $item->entry;
+        $this->assertSame([ExpoEntry::DRAFT, 0, null], [$entry->status, $entry->people()->count(), $item->fresh()->held_at]);
+
+        $svc = app(\App\Services\ExpoCheckoutService::class);
+        $this->assertSame([$a->id, $b->id], array_keys($svc->buyers($expo)));
+        $this->assertSame([$item->id], $svc->available($expo, $b->id)->pluck('id')->all());
+        $this->assertSame($this->branch->id, $svc->branchOf($expo, $b->id)->id);
+        Livewire::test(\App\Filament\Pages\ExpoCheckout::class)->set('data.member_id', $b->id)
+            ->assertSet('data.item_ids', [(string) $item->id])->assertSee('Application: Draft');
+
+        // nothing leaves the wallet until the checkout; then 515 of the 1,000 is spent and the rest goes back
+        $this->assertSame(5000.0, (float) MemberWallet::find($a->id)->cash_balance);
+        $sale = $this->buy($expo, $a, [$cash->id], $this->jewel(500));
+        $this->assertSame([515.0, 0.0, $this->branch->id], [(float) $sale->credit_used, (float) $sale->collected, (int) $sale->branch_id]);
+        $this->assertSame(4485.0, (float) MemberWallet::find($a->id)->cash_balance);
+        $this->assertNotNull($cash->fresh()->held_at);
+
+        // the QR is frozen and spent in one go
+        $worth = (float) $item->amount;
+        $this->buy($expo, $b, [$item->id], $this->jewel(round($worth / 1.03, 2) + 1000), [['mode' => 'cash', 'amount' => 1030]]);
+        $this->assertSame('redeemed', $qr->fresh()->status);
+        $this->assertSame([], $svc->available($expo, $b->id)->all());
+
+        // a row that can no longer be used is named, not offered
+        $c = $this->member('LJE03', $this->branch);
+        $expo->update(['starts_at' => now()->addDays(10), 'ends_at' => now()->addDays(11)]);
+        $gone = $this->add($expo->fresh(), $c, Item::BILL_QR, $this->qr($c, 'QRC')->id);
+        $gone->qr->update(['status' => 'redeemed']);
+        [$usable, $refused] = $svc->cart($expo, $c->id);
+        $this->assertSame([0, 1], [$usable->count(), count($refused)]);
+        $this->assertStringContainsString('QRC', $refused[0]);
+
+        // a buyer stays on the list after buying; only a rejected application is refused
+        $this->assertSame([$a->id, $b->id, $c->id], array_keys($svc->buyers($expo)));
+        $entry->update(['status' => ExpoEntry::REJECTED]);
+        $this->assertSame([[], null], [$svc->buyers($expo), $svc->branchOf($expo, $a->id)]);
+        $expo->update(['starts_at' => now()->subHour(), 'ends_at' => now()->addHours(5)]);
+        $this->refused(fn () => $svc->checkout($expo->fresh(), ['member_id' => $a->id, 'lines' => $this->jewel(500)], $this->admin), 'Pick the distributor');
+    }
+
     public function test_a_bill_gives_its_coins_to_head_office_and_what_is_over_goes_back(): void
     {
         $expo = $this->expo();

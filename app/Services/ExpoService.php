@@ -457,6 +457,31 @@ class ExpoService
         return $removed;
     }
 
+    /**
+     * User 2026-12-26: the checkout also takes a row of a cart that is not approved (a draft even).
+     * The row as it stands now, priced afresh in memory only — null and $why when the Submit would refuse it.
+     */
+    public function priced(Item $item, ?string &$why = null): ?Item
+    {
+        try {
+            return $item->fill($this->line((int) $item->entry->branch_id, (int) $item->member_id, $item->type, self::sourceOf($item), self::quantityOf($item)));
+        } catch (HttpException $e) {
+            $why = $e->getMessage();
+
+            return null;
+        }
+    }
+
+    /** Freeze one such row at the checkout, as the Submit does: checked and priced again, wallet money out. Inside the checkout's transaction. */
+    public function hold(Item $item): void
+    {
+        $entry = $item->entry;
+        $item->fill($this->line((int) $entry->branch_id, (int) $item->member_id, $item->type, self::sourceOf($item), self::quantityOf($item)));
+        $this->moveWallet($item, $entry, -1);
+        $item->held_at = now();
+        $item->save();
+    }
+
     /** "Bill QR ABC123 of Person" — a cart row in a sentence. */
     public static function rowName(Item $item): string
     {
