@@ -875,6 +875,30 @@ class ExpoMelaTest extends TestCase
         $this->refused(fn () => $svc->checkout($expo->fresh(), ['member_id' => $a->id, 'lines' => $this->jewel(500)], $this->admin), 'Pick the distributor');
     }
 
+    /** User 2026-12-26: one person holds several IDs under one phone number — all their cart rows pay one checkout, with one code. */
+    public function test_ids_of_one_phone_number_are_spent_in_one_checkout(): void
+    {
+        [$expo, $entry, $a, $b, $qr] = $this->approvedToday();
+        $c = $this->member('LJE03', $this->branch);
+        $c->update(['phone' => $b->phone]);
+        $other = $this->add($expo, $c, Item::BILL_QR, $this->qr($c, 'QRC')->id);
+        $mine = $entry->items()->where('member_id', $b->id)->first();
+        $svc = app(\App\Services\ExpoCheckoutService::class);
+        $this->assertSame([$mine->id, $other->id], $svc->available($expo, $b->id)->pluck('id')->all());
+        $this->assertSame([$mine->id, $other->id], $svc->available($expo, $c->id)->pluck('id')->all());
+        $this->assertCount(1, $svc->available($expo, $a->id));   // another phone: its own row only
+        Livewire::test(\App\Filament\Pages\ExpoCheckout::class)->set('data.member_id', $b->id)
+            ->assertSet('data.item_ids', [(string) $mine->id, (string) $other->id])->assertSee('Person LJE03 (LJE03)');
+
+        $worth = round((float) $mine->amount + (float) $other->fresh()->amount, 2);
+        $lines = $this->jewel(round(($worth + 500) / 1.03, 2));
+        $total = \App\Services\ExpoCheckoutService::price($lines[0])['amount'];
+        $sale = $this->buy($expo, $b, [$mine->id, $other->id], $lines, [['mode' => 'cash', 'amount' => round($total - $worth, 2)]]);
+        $this->assertSame([$b->id, $worth, 2], [(int) $sale->member_id, (float) $sale->credit_used, $sale->items()->count()]);
+        $this->assertSame(['redeemed', 'redeemed'], [$qr->fresh()->status, $other->qr->fresh()->status]);
+        $this->assertSame([], $svc->available($expo, $c->id)->all());
+    }
+
     public function test_a_bill_gives_its_coins_to_head_office_and_what_is_over_goes_back(): void
     {
         $expo = $this->expo();

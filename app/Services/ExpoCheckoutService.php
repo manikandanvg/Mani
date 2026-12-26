@@ -103,6 +103,17 @@ class ExpoCheckoutService
         return Member::whereIn('id', $ids)->orderBy('name')->get()->mapWithKeys(fn (Member $m) => [$m->id => "{$m->name} ({$m->member_code}) {$m->phone}"])->all();
     }
 
+    /**
+     * One person, several distributor IDs under one phone number (user 2026-12-26): the buyer pays with the
+     * cart rows of all of them in one checkout, with one code. @return array<int, int>  the buyer's own ID included
+     */
+    public function sameHolder(int $memberId): array
+    {
+        $phone = trim((string) Member::whereKey($memberId)->value('phone'));
+
+        return $phone === '' ? [$memberId] : Member::where('phone', $phone)->pluck('id')->push($memberId)->map(fn ($id) => (int) $id)->unique()->sort()->values()->all();
+    }
+
     /** What the buyer may pay with. */
     public function available(Expo $expo, ?int $memberId): Collection
     {
@@ -123,7 +134,7 @@ class ExpoCheckoutService
         }
         $expos = app(ExpoService::class);
         $refused = [];
-        $items = Item::whereNull('expo_sale_id')->with('entry.branch', 'member')->where('member_id', $memberId)
+        $items = Item::whereNull('expo_sale_id')->with('entry.branch', 'member')->whereIn('member_id', $this->sameHolder($memberId))
             ->whereHas('entry', self::served($expo))
             ->where(fn ($q) => $q->whereNotNull('held_at')->orWhereHas('entry', fn ($e) => $e->where('status', '!=', ExpoEntry::APPROVED)))
             ->orderBy('id')->get()
@@ -341,7 +352,8 @@ class ExpoCheckoutService
             abort_unless(isset($this->buyers($expo)[$memberId]), 422, 'Pick the distributor who is buying.');
 
             $ids = $this->itemIds($data);
-            Member::whereKey($memberId)->lockForUpdate()->value('id');   // as a submission: the same QR may lie in another branch's cart
+            // as a submission: the same QR may lie in another branch's cart — and under another ID of the same phone
+            Member::whereIn('id', $this->sameHolder($memberId))->orderBy('id')->lockForUpdate()->pluck('id');
             $items = $this->available($expo, $memberId)->whereIn('id', $ids)->values();
             abort_unless($items->count() === count($ids), 422, 'A bill, QR or wallet amount was already used or released — open the distributor again.');
             // a row of a cart not approved yet is frozen here and now, as its Submit would (user 2026-12-26)

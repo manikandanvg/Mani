@@ -115,7 +115,9 @@ class ExpoCheckout extends Page implements HasForms, HasTable
             Forms\Components\Section::make('Pays with')->visible(fn (Get $get) => filled($get('member_id')))->schema([
                 Forms\Components\CheckboxList::make('item_ids')->hiddenLabel()->live()
                     ->options(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => Item::TYPES[$i->type]
-                        . ($i->reference ? ' ' . $i->reference : ($i->metal ? ' ' . ucfirst($i->metal) : '')) . ' — ₹' . Money::group((float) $i->amount)])->all())
+                        . ($i->reference ? ' ' . $i->reference : ($i->metal ? ' ' . ucfirst($i->metal) : '')) . ' — ₹' . Money::group((float) $i->amount)
+                        // another ID of the same phone number (user 2026-12-26)
+                        . ((int) $i->member_id === (int) $get('member_id') ? '' : ' — ' . $i->member?->name . ' (' . $i->member?->member_code . ')')])->all())
                     ->descriptions(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => implode(' · ', array_filter([
                         $i->description ? 'Wants: ' . $i->description : null, $i->coins_held !== null ? 'Coins held: ' . $i->coins_held : null,
                         collect($i->lines)->map(fn ($l) => (empty($l['pieces']) ? '' : ExpoService::grams((float) $l['pieces']) . ' × ') . $l['name'])->implode(', '),
