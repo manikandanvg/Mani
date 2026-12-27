@@ -34,7 +34,7 @@
     <table class="grid">
         <tr><th>Paid with</th><th class="n">Amount</th></tr>
         @foreach ($sale->paid_with ?? [] as $i)
-            <tr><td>{{ $i['label'] }}</td><td class="n">{{ $money($i['amount']) }}</td></tr>
+            <tr><td>{{ $i['label'] }}{{ empty($i['of']) ? '' : ' — ' . $i['of'] }}</td><td class="n">{{ $money($i['amount']) }}</td></tr>
         @endforeach
         @foreach ($sale->payments ?? [] as $p)
             <tr><td>{{ $sale->modeLabel($p['mode']) }} {{ $p['reference'] ?? '' }}</td><td class="n">{{ $money($p['amount']) }}</td></tr>

@@ -71,6 +71,12 @@ class Board20261205Test extends TestCase
         BranchOrderService::forgetRestockHolds();
     }
 
+    protected function tearDown(): void
+    {
+        BranchOrderService::$restockRule = false;   // released 2026-12-27
+        parent::tearDown();
+    }
+
     protected function qr(string $code, float $worth, array $extra = []): RedeemableQr
     {
         $plan = Plan::firstOrCreate(['code' => '500'], ['name' => ['en' => 'Plan 500'], 'plan_type' => 1, 'type' => 'digital', 'min_value' => 0, 'allocation_bv' => 100, 'is_active' => true]);
@@ -179,6 +185,7 @@ class Board20261205Test extends TestCase
 
     public function test_restock_is_shut_until_the_branch_has_billed_thirty_percent_of_its_limit(): void
     {
+        BranchOrderService::$restockRule = true;   // the rule as it works when it is switched on again
         $this->branch->update(['order_limit' => 150000]);
         $login = User::forceCreate(['name' => 'Dealer', 'email' => 'dealer@example.test', 'password' => bcrypt('x'), 'status' => 'active',
             'branch_id' => $this->branch->id, 'member_code' => 'LJT01']);
@@ -950,5 +957,100 @@ class Board20261205Test extends TestCase
             ->call('create')->assertHasNoFormErrors();
         $this->assertSame('redeemed', $qr->fresh()->status);
         $this->assertEquals(9155.0, $this->cashStock());
+    }
+
+    // ---- 2026-12-27 ----
+
+    /** User 2026-12-27: the 40 % check is released; the dealer takes the stock back or the invoice amount in its branch Digi cash. */
+    public function test_the_restock_lock_is_released_and_the_dealer_takes_the_stock_or_the_branch_digi_cash(): void
+    {
+        $this->branch->update(['order_limit' => 150000]);
+        $login = User::forceCreate(['name' => 'Dealer', 'email' => 'dealer@example.test', 'password' => bcrypt('x'), 'status' => 'active',
+            'branch_id' => $this->branch->id, 'member_code' => 'LJT01']);
+        $login->assignRole('distributor');
+        Stock::create(['branch_id' => $this->branch->id, 'catalog_product_id' => $this->coin->id, 'quantity' => 10]);
+        $first = $this->redeem($this->qr('QRD1', 11845), 1);
+        $second = $this->redeem($this->qr('QRD2', 11845), 1);
+        $coins = fn () => (float) Stock::where('branch_id', $this->branch->id)->where('catalog_product_id', $this->coin->id)->sum('quantity');
+        $orders = app(BranchOrderService::class);
+
+        // the branch billed nothing — it raises its restock all the same
+        $this->assertNull(BranchOrderService::restockHold($this->branch->id));
+        $stock = $orders->createFromRedemption($first, $this->admin->id);
+        $this->assertNull($stock->digi_credit);
+        $orders->approve($stock->fresh(), $this->admin->id);
+        $this->assertEquals([9.0, 0.0], [$coins(), (float) $this->branch->fresh()->digi_cash_balance]);
+
+        // "I need the branch Digi wallet": the invoice amount, paid by Head Office on approval — no stock
+        // (user 2026-12-27: "admin approval must need")
+        $this->assertEquals((float) $second->grand_total, BranchOrderService::digiCreditFor($second));
+        $digi = $orders->createFromRedemption($second, $login->id, true);
+        $this->assertEquals([(float) $second->grand_total, 'pending', true], [(float) $digi->digi_credit, $digi->status, $digi->wantsDigiCash()]);
+        $this->assertEquals(0.0, (float) $this->branch->fresh()->digi_cash_balance);   // nothing before the approval
+        try {
+            $orders->approve($digi->fresh(), $login->id);
+            $this->fail('a dealer paid Digi cash');
+        } catch (HttpException $e) {
+            $this->assertSame('pending', $digi->fresh()->status);
+        }
+        $orders->approve($digi->fresh(), $this->admin->id);
+        $this->assertEquals([9.0, (float) $second->grand_total, 'passed'],
+            [$coins(), (float) $this->branch->fresh()->digi_cash_balance, $second->fresh()->payment_mode]);
+        $this->assertSame(0, \App\Models\StockMovement::where('ref_type', 'branch_order')->where('ref_id', $digi->id)->count());
+        try {
+            $orders->createFromRedemption($second->fresh(), $this->admin->id);
+            $this->fail('raised twice');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('already raised', $e->getMessage());
+        }
+
+        // Head Office takes it back: refused once the money is spent, unless it may go below zero
+        $this->branch->update(['digi_cash_balance' => 100]);
+        try {
+            $orders->undoRestock($digi->fresh(), $this->admin, 'wrong choice');
+            $this->fail('undone although spent');
+        } catch (HttpException $e) {
+            $this->assertStringContainsString('already spent', $e->getMessage());
+        }
+        $this->branch->update(['digi_cash_balance' => (float) $second->grand_total + 100]);
+        $orders->undoRestock($digi->fresh(), $this->admin, 'wrong choice');
+        $this->assertEquals([100.0, 'cancelled', 9.0], [(float) $this->branch->fresh()->digi_cash_balance, $digi->fresh()->status, $coins()]);
+
+        // the popup on Redemption Invoices: the items, and the two choices
+        $third = $this->redeem($this->qr('QRD3', 11845), 1);
+        \Livewire\Livewire::test(\App\Filament\Resources\RedemptionInvoiceResource\Pages\ListRedemptionInvoices::class)
+            ->filterTable('branch_id', $this->branch->id)   // Head Office opens the list on its own branch
+            ->mountTableAction('restock', $third)->assertSee('I need the stock')->assertSee('I need the branch Digi wallet')
+            ->setTableActionData(['want' => 'digi'])->callMountedTableAction()->assertHasNoTableActionErrors();
+        $raised = \App\Models\BranchOrderRequest::where('redemption_invoice_id', $third->id)->firstOrFail();
+        $this->assertEquals([(float) $third->grand_total, 'pending', 100.0], [(float) $raised->digi_credit, $raised->status, (float) $this->branch->fresh()->digi_cash_balance]);
+        \Livewire\Livewire::test(\App\Filament\Resources\RedemptionInvoiceResource\Pages\ListRedemptionInvoices::class)->filterTable('branch_id', $this->branch->id)->assertSee('Pending — Digi cash');
+        \Livewire\Livewire::test(\App\Filament\Resources\BranchOrderResource\Pages\ListBranchOrders::class)->assertSee('no stock');
+
+        // Head Office holds no Digi cash
+        $this->assertSame(0.0, BranchOrderService::digiCreditFor(new RedemptionInvoice(['branch_id' => 1, 'grand_total' => 5000])));
+    }
+
+    /** User 2026-12-27: on an order request the branch Digi cash buys materials only — never cash stock. */
+    public function test_the_branch_digi_cash_orders_materials_only(): void
+    {
+        $this->branch->update(['digi_cash_balance' => 50000]);
+        $orders = app(BranchOrderService::class);
+        $order = fn (array $lines) => $orders->submit(['branch_id' => $this->branch->id, 'requested_by' => $this->admin->id, 'payment_type' => 'digi_cash', 'lines' => $lines]);
+        foreach ([[['catalog_product_id' => $this->cash->id, 'weight' => 20000]],
+            [['catalog_product_id' => $this->coin->id, 'weight' => 2], ['catalog_product_id' => $this->cash->id, 'weight' => 20000]]] as $lines) {
+            try {
+                $order($lines);
+                $this->fail('cash stock ordered with Digi cash');
+            } catch (HttpException $e) {
+                $this->assertStringContainsString('cash stock cannot be ordered', $e->getMessage());
+            }
+        }
+        $this->assertEquals(50000.0, (float) $this->branch->fresh()->digi_cash_balance);
+        $made = $order([['catalog_product_id' => $this->coin->id, 'weight' => 2]]);   // 2 × 11,845
+        $this->assertEquals([23690.0, 26310.0], [(float) $made->grand_total, (float) $this->branch->fresh()->digi_cash_balance]);
+        // cash stock is still ordered against a bank payment
+        $this->assertSame('pending', $orders->submit(['branch_id' => $this->branch->id, 'requested_by' => $this->admin->id, 'payment_type' => 'online',
+            'lines' => [['catalog_product_id' => $this->cash->id, 'weight' => 20000]]])->status);
     }
 }

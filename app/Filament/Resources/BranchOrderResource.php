@@ -124,6 +124,9 @@ class BranchOrderResource extends BaseResource
                 Tables\Columns\TextColumn::make('source')->label('Type')->badge()
                     // user 2026-11-19: the restock of a SETTLEMENT QR's redemption is told apart
                     ->formatStateUsing(fn ($state, BranchOrderRequest $record) => $record->typeLabel())
+                    // board 2026-12-27: the dealer asked for its Digi cash instead of the stock
+                    ->description(fn (BranchOrderRequest $record) => $record->wantsDigiCash()
+                        ? 'Digi cash ' . \App\Support\Money::inr((float) $record->digi_credit) . ' — no stock' : null)
                     ->icon(fn ($state) => $state === BranchOrderService::SOURCE_CUSTOMIZE ? 'heroicon-m-sparkles' : null)
                     ->color(fn ($state, BranchOrderRequest $record) => match (true) {
                         $record->isSettlementRedemption() => 'success',
@@ -170,7 +173,7 @@ class BranchOrderResource extends BaseResource
                     ->color(fn (BranchOrderRequest $r) => str_contains((string) $r->urnNote(), 'SHARED') ? 'warning' : null),
                 Tables\Columns\TextColumn::make('status')->badge()
                     ->formatStateUsing(fn ($state, BranchOrderRequest $r) => match ($state) {
-                        'approved' => $r->isCustomize() ? 'Accepted' : ($r->stock_given_manually ? 'Given manually' : 'Approved'),
+                        'approved' => $r->isCustomize() ? 'Accepted' : ($r->stock_given_manually ? 'Given manually' : ($r->wantsDigiCash() ? 'Paid to Digi cash' : 'Approved')),
                         'in_transit' => 'In transit', default => ucfirst((string) $state),
                     })
                     ->color(fn ($state) => match ($state) {
@@ -257,12 +260,15 @@ class BranchOrderResource extends BaseResource
                         ? 'Accept this customised order? ' . ((float) $r->coin_credit > 0
                             ? 'The customer\'s coins (' . ($r->salesReturn?->return_no ?? 'sales return') . ') must already be marked collected — they move to you on approval.'
                             : 'No stock moves; you will make the pieces to the description.')
-                        : 'Approve this order? The items will be added to the branch stock.')
+                        : ($r->wantsDigiCash()
+                            ? 'The branch asked for its Digi cash instead of the stock: ' . \App\Support\Money::inr((float) $r->digi_credit)
+                                . ' is credited to the Digi cash of ' . ($r->branch?->name ?? 'the branch') . '. No stock is added.'
+                            : 'Approve this order? The items will be added to the branch stock.'))
                     // The payment proof (receipt / bank slip) is shown right in the
                     // confirmation so the approver checks it before approving.
                     ->modalContent(fn (BranchOrderRequest $r) => view('filament.modals.order-attachments', ['record' => $r]))
                     // Board 2026-12-21: the branch had this stock by hand already — close the order, add nothing.
-                    ->form(fn (BranchOrderRequest $r) => $r->isRestock() && static::hqApprover() ? [
+                    ->form(fn (BranchOrderRequest $r) => $r->isRestock() && ! $r->wantsDigiCash() && static::hqApprover() ? [
                         Forms\Components\Checkbox::make('given_manually')->label('Stock already given manually — do not add stock'),
                     ] : [])
                     ->visible(fn (BranchOrderRequest $r) => $r->status === 'pending' && ! $r->isCustomize() && static::canDecide($r))
@@ -275,7 +281,8 @@ class BranchOrderResource extends BaseResource
 
                             return;
                         }
-                        Notification::make()->success()->title($r->request_no . ($manual ? ' closed — given manually, no stock added' : ' approved'))->send();
+                        Notification::make()->success()->title($r->request_no . ($manual ? ' closed — given manually, no stock added'
+                            : ($r->wantsDigiCash() ? ' approved — ' . \App\Support\Money::inr((float) $r->digi_credit) . ' credited to the branch Digi cash' : ' approved')))->send();
                     }),
                 // Board 2026-12-21: an approved restock given twice / wrongly is taken back by Head Office.
                 Tables\Actions\Action::make('undo_restock')
@@ -284,7 +291,8 @@ class BranchOrderResource extends BaseResource
                     ->modalHeading(fn (BranchOrderRequest $r) => 'Undo restock ' . $r->request_no)
                     ->modalDescription(fn (BranchOrderRequest $r) => $r->stock_given_manually
                         ? 'This order was closed as given manually — it added no stock. It is cancelled.'
-                        : 'The stock this order added is taken back from ' . ($r->branch?->name ?? 'the branch') . ' and the order is cancelled.')
+                        : ($r->wantsDigiCash() ? \App\Support\Money::inr((float) $r->digi_credit) . ' is taken back from the Digi cash of '
+                            . ($r->branch?->name ?? 'the branch') . ' and the order is cancelled.' : 'The stock this order added is taken back from ' . ($r->branch?->name ?? 'the branch') . ' and the order is cancelled.'))
                     ->form([
                         Forms\Components\Textarea::make('reason')->label('Reason')->rows(2)->required()->maxLength(400),
                         Forms\Components\Checkbox::make('allow_negative')->label('Take it back even below zero'),
@@ -297,7 +305,7 @@ class BranchOrderResource extends BaseResource
                     ->action(fn (BranchOrderRequest $r, array $data) => static::notify(
                         fn () => app(BranchOrderService::class)->undoRestock($r, auth()->user(), $data['reason'] ?? null,
                             ! empty($data['allow_negative']), ! empty($data['reopen'])),
-                        $r->request_no . ' undone — stock taken back')),
+                        $r->request_no . ($r->wantsDigiCash() ? ' undone — Digi cash taken back' : ' undone — stock taken back'))),
                 // Board 2026-11-15: a rejection must say WHY — the reason is kept on the order,
                 // written to the activity log and pushed to the dealer (app + inbox).
                 Tables\Actions\Action::make('reject')

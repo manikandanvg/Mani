@@ -46,6 +46,26 @@ class ExpoSale extends Model
         return round((float) collect($this->payments)->where('mode', self::STOCK)->sum('amount'), 2);
     }
 
+    /** A joint bill (user 2026-12-27): paid with the rows of several distributors of one branch, each named in `paid_with`. */
+    public function joint(): bool
+    {
+        return collect($this->paid_with)->contains(fn ($i) => isset($i['member_id']));
+    }
+
+    /**
+     * What the checkout put into cash wallets because a bill / QR was worth more than the jewellery:
+     * the buyer's — on a joint bill, the wallet of each row's owner. @return array<int, float>  member id => rupees
+     */
+    public function backs(): array
+    {
+        if (! $this->joint()) {
+            return (float) $this->cash_returned > 0 ? [(int) $this->member_id => (float) $this->cash_returned] : [];
+        }
+
+        return collect($this->paid_with)->filter(fn ($i) => isset($i['member_id']) && (float) ($i['back'] ?? 0) > 0)->groupBy('member_id')
+            ->map(fn ($rows) => round((float) $rows->sum('back'), 2))->all();
+    }
+
     /** "Cash", "UPI" … — the branch cash stock by the name of the branch. */
     public function modeLabel(?string $mode): string
     {

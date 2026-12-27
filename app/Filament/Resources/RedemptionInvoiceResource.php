@@ -77,8 +77,8 @@ class RedemptionInvoiceResource extends BaseResource
                 Tables\Columns\TextColumn::make('restock')->label('Restock')->badge()
                     ->state(fn (RedemptionInvoice $r) => static::restockState($r))
                     ->color(fn (string $state) => match ($state) {
-                        'Re-Stocked' => 'success',
-                        'Pending', 'Not raised' => 'warning',
+                        'Re-Stocked', 'Paid to Digi cash' => 'success',
+                        'Pending', 'Pending — Digi cash', 'Not raised' => 'warning',
                         'Rejected' => 'danger',
                         default => 'gray',
                     })
@@ -120,25 +120,40 @@ class RedemptionInvoiceResource extends BaseResource
                     ->color('warning')
                     ->requiresConfirmation()
                     ->modalHeading('Raise restock order')
-                    ->modalDescription(fn (RedemptionInvoice $record) => 'Review the items below, then confirm to send this restock order to your supplier. '
-                        . 'It appears in Order Requests for approval, which adds the stock back to your branch.')
+                    ->modalDescription('Check the items, then choose what you need.')
                     ->modalContent(fn (RedemptionInvoice $record) => static::restockPreview($record))
-                    ->modalSubmitActionLabel('Confirm & raise order')
+                    // Board 2026-12-27: the dealer decides — the stock back, or the invoice amount in its branch Digi cash.
+                    ->form(fn (RedemptionInvoice $record) => [
+                        \Filament\Forms\Components\Radio::make('want')->label('What do you need?')->required()->default('stock')
+                            // both choices always show; the Digi one is greyed out, with the reason, where it cannot be taken
+                            ->options([
+                                'stock' => 'I need the stock',
+                                'digi' => 'I need the branch Digi wallet' . (($digi = BranchOrderService::digiCreditFor($record)) > 0 ? ' — ' . \App\Support\Money::inr($digi) : ''),
+                            ])
+                            ->descriptions($digi > 0 ? [] : ['digi' => (int) $record->branch_id === \App\Services\SalesService::HQ_BRANCH_ID
+                                ? 'Not for this invoice: it was redeemed at Head Office, which has no Digi wallet. Open a dealer branch\'s invoice.'
+                                : 'Not for this invoice: it has no amount.'])
+                            ->disableOptionWhen(fn (string $value) => $value === 'digi' && $digi <= 0),
+                    ])
+                    ->modalSubmitActionLabel('Confirm')
                     ->visible(fn (RedemptionInvoice $record) => static::canRestock($record))
-                    // Board 2026-12-05: shut until the branch has billed 20 % of its order limit (30 % until 2026-12-06).
+                    // Board 2026-12-05: shut until the branch has billed a share of its order limit — released 2026-12-27 (BranchOrderService::$restockRule).
                     ->disabled(fn (RedemptionInvoice $record) => BranchOrderService::restockHold($record->branch_id) !== null)
                     ->tooltip(fn (RedemptionInvoice $record) => BranchOrderService::restockHold($record->branch_id)['message'] ?? null)
-                    ->action(function (RedemptionInvoice $record) {
+                    ->action(function (RedemptionInvoice $record, array $data) {
+                        $digi = ($data['want'] ?? 'stock') === 'digi';
                         try {
-                            $request = app(BranchOrderService::class)->createFromRedemption($record, auth()->id());
+                            $request = app(BranchOrderService::class)->createFromRedemption($record, auth()->id(), $digi);
                         } catch (\Throwable $e) {
                             Notification::make()->danger()->title('Could not raise restock order')->body($e->getMessage())->send();
 
                             return;
                         }
                         Notification::make()->success()
-                            ->title('Restock order ' . $request->request_no . ' raised')
-                            ->body('Sent to your supplier for approval — the stock is added to your branch once approved.')
+                            ->title(($digi ? 'Digi cash request ' : 'Restock order ') . $request->request_no . ' raised — waiting for Head Office approval')
+                            ->body($digi
+                                ? \App\Support\Money::inr((float) $request->digi_credit) . ' is credited to your branch Digi cash once Head Office approves. No stock is added.'
+                                : 'Sent to your supplier for approval — the stock is added to your branch once approved.')
                             ->send();
                     }),
                 // Undo a redemption made by mistake (user 2026-11-17) — Head Office only, and only
@@ -320,6 +335,10 @@ class RedemptionInvoiceResource extends BaseResource
         }
         if ($record->restockOrder?->status === 'approved' && $record->restockOrder->stock_given_manually) {
             return 'Given manually';
+        }
+        // board 2026-12-27: the dealer took the invoice amount in its branch Digi cash instead of the stock
+        if ($record->restockOrder?->wantsDigiCash() && in_array($record->restockOrder->status, ['approved', 'pending'], true)) {
+            return $record->restockOrder->status === 'approved' ? 'Paid to Digi cash' : 'Pending — Digi cash';
         }
 
         return match ($record->restockOrder?->status) {

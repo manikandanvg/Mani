@@ -14,6 +14,7 @@ class BranchOrderRequest extends Model
         'cross_total' => 'decimal:2',
         'gst_total' => 'decimal:2',
         'grand_total' => 'decimal:2',
+        'digi_credit' => 'decimal:2',
         'coin_credit' => 'decimal:2',
         'pay_cash' => 'decimal:2',
         'pay_wallet' => 'decimal:2',
@@ -41,6 +42,12 @@ class BranchOrderRequest extends Model
     {
         return $this->redemption_invoice_id !== null
             || in_array($this->source, [\App\Services\BranchOrderService::SOURCE_REDEMPTION, \App\Services\BranchOrderService::SOURCE_LEGACY], true);
+    }
+
+    /** Board 2026-12-27: the dealer asked for the invoice amount in its branch Digi cash instead of the stock. */
+    public function wantsDigiCash(): bool
+    {
+        return $this->digi_credit !== null;
     }
 
     public function attachments()

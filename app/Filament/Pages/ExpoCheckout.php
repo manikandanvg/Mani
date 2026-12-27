@@ -58,11 +58,17 @@ class ExpoCheckout extends Page implements HasForms, HasTable
     /** One reading of the buyer's cart a request: rows of a cart not approved yet are priced afresh each time. */
     protected array $carts = [];
 
-    protected function start(?int $expoId, ?int $memberId = null): void
+    /**
+     * $branchId (user 2026-12-27): a joint bill — the rows of several distributors of that branch pay it,
+     * nothing is ticked to begin with. Null = the ordinary checkout of one distributor.
+     */
+    protected function start(?int $expoId, ?int $memberId = null, ?int $branchId = null): void
     {
         $this->carts = [];
-        $this->form->fill(['expo_id' => $expoId, 'member_id' => $memberId, 'item_ids' => $this->items($expoId, $memberId)->pluck('id')->map(fn ($id) => (string) $id)->all(),
-            'lines' => [['metal' => 'gold', 'rate' => app(ExpoCheckoutService::class)->rate('gold') ?: null]], 'otp_code' => null, 'payments' => [['mode' => 'cash']]]);
+        $this->data = ['mode' => $branchId ? 'branch' : 'member', 'branch_id' => $branchId];   // cart() reads the mode
+        $this->form->fill(['expo_id' => $expoId, 'mode' => $branchId ? 'branch' : 'member', 'branch_id' => $branchId, 'member_id' => $memberId,
+            'item_ids' => $branchId ? [] : $this->items($expoId, $memberId)->pluck('id')->map(fn ($id) => (string) $id)->all(),
+            'lines' => [['metal' => 'gold', 'rate' => app(ExpoCheckoutService::class)->rate('gold') ?: null]], 'otp_code' => null, 'codes' => [], 'payments' => [['mode' => 'cash']]]);
     }
 
     protected function expo(): ?Expo
@@ -70,11 +76,66 @@ class ExpoCheckout extends Page implements HasForms, HasTable
         return Expo::find((int) ($this->data['expo_id'] ?? 0));
     }
 
-    /** @return array{0: Collection, 1: array<int, string>}  usable rows · rows that cannot be used, with the reason */
+    /** A joint bill of a branch is being made. */
+    public function pooled(): bool
+    {
+        return ($this->data['mode'] ?? 'member') === 'branch';
+    }
+
+    /**
+     * The rows offered under "Pays with": the buyer's own — on a joint bill, every row of the branch's cart.
+     *
+     * @return array{0: Collection, 1: array<int, string>}  usable rows · rows that cannot be used, with the reason
+     */
     protected function cart(?int $expoId, ?int $memberId): array
     {
+        if ($this->pooled()) {
+            $branchId = (int) ($this->data['branch_id'] ?? 0);
+
+            return $this->carts[$expoId . ':b' . $branchId] ??= $expoId && $branchId && ($expo = Expo::find($expoId))
+                ? app(ExpoCheckoutService::class)->branchCart($expo, $branchId, false) : [collect(), []];
+        }
+
         return $this->carts[$expoId . ':' . $memberId] ??= $expoId && $memberId && ($expo = Expo::find($expoId))
             ? app(ExpoCheckoutService::class)->cart($expo, $memberId) : [collect(), []];
+    }
+
+    /** The ticked rows. */
+    protected function ticked(): Collection
+    {
+        $d = $this->data ?? [];
+
+        return $this->items((int) ($d['expo_id'] ?? 0), (int) ($d['member_id'] ?? 0))->whereIn('id', array_map('intval', (array) ($d['item_ids'] ?? [])));
+    }
+
+    /** Joint bill: who must give a code — the owner of every ticked row, and the buyer when the buyer's wallet pays. @return Collection<int, \App\Models\Member> */
+    public function signers(): Collection
+    {
+        if (! $this->pooled() || blank($this->data['member_id'] ?? null)) {
+            return collect();
+        }
+        $wallet = $this->totals()['balance'] > 0 ? (float) collect($this->data['payments'] ?? [])->where('mode', ExpoSale::WALLET)->sum(fn ($p) => (float) ($p['amount'] ?? 0)) : 0.0;
+        $ids = app(ExpoCheckoutService::class)->signers($this->ticked(), (int) $this->data['member_id'], $wallet);
+
+        return \App\Models\Member::whereIn('id', $ids)->orderBy('name')->get();
+    }
+
+    /** One code box per owner, each with its own "Send again". */
+    protected function codeFields(): array
+    {
+        $rows = $this->ticked()->groupBy('member_id');
+
+        return $this->signers()->map(fn (\App\Models\Member $m) => Forms\Components\TextInput::make('codes.m' . $m->id)
+            ->label($m->name . ' (' . $m->member_code . ')')->numeric()->length(6)->autocomplete(false)->required()
+            ->helperText(collect($rows[$m->id] ?? [])->map(fn (Item $i) => Item::TYPES[$i->type] . ($i->reference ? ' ' . $i->reference : '') . ' ₹' . Money::group((float) $i->amount))->implode(' · ') ?: 'Cash wallet')
+            ->suffixAction(Forms\Components\Actions\Action::make('again' . $m->id)->label('Send again')->icon('heroicon-o-arrow-path')
+                ->action(fn () => $this->sendCode($m->id))))->all();
+    }
+
+    /** The counter at a glance. */
+    public function dashboard(): array
+    {
+        return ($expo = $this->expo()) ? app(ExpoCheckoutService::class)->dashboard($expo) : [];
     }
 
     protected function items(?int $expoId, ?int $memberId): Collection
@@ -107,17 +168,36 @@ class ExpoCheckout extends Page implements HasForms, HasTable
             Forms\Components\Section::make()->columns(2)->schema([
                 Forms\Components\Select::make('expo_id')->label('Expo')->options(fn () => $this->expoOptions())->required()->live()
                     ->afterStateUpdated(fn ($state) => $this->start((int) $state ?: null)),
-                Forms\Components\Select::make('member_id')->label('Buyer (distributor)')->required()->live()->searchable()
-                    ->options(fn (Get $get) => ($e = Expo::find((int) $get('expo_id'))) ? $service->buyers($e) : [])
-                    ->afterStateUpdated(fn ($state, Get $get, Set $set) => $set('item_ids',
+                // user 2026-12-27: small QRs of several customers of one branch are billed at once
+                Forms\Components\ToggleButtons::make('mode')->label('Bill for')->inline()->live()->default('member')
+                    ->options(['member' => 'One distributor', 'branch' => 'Branch — several distributors'])
+                    ->afterStateUpdated(function (Get $get, Set $set) {
+                        $this->carts = [];
+                        $set('branch_id', null);
+                        $set('member_id', null);
+                        $set('item_ids', []);
+                        $set('codes', []);
+                    }),
+                Forms\Components\Select::make('branch_id')->label('Branch')->required()->live()->searchable()->visible(fn () => $this->pooled())
+                    ->options(fn (Get $get) => ($e = Expo::find((int) $get('expo_id'))) ? $service->branches($e) : [])
+                    ->afterStateUpdated(function (Set $set) {
+                        $set('member_id', null);
+                        $set('item_ids', []);
+                        $set('codes', []);
+                    }),
+                Forms\Components\Select::make('member_id')->label(fn () => $this->pooled() ? 'Bill made out to (distributor)' : 'Buyer (distributor)')->required()->live()->searchable()
+                    ->options(fn (Get $get) => ! ($e = Expo::find((int) $get('expo_id'))) ? []
+                        : ($this->pooled() ? $service->branchBuyers($e, (int) $get('branch_id') ?: null) : $service->buyers($e)))
+                    ->afterStateUpdated(fn ($state, Get $get, Set $set) => $this->pooled() ? null : $set('item_ids',
                         $this->items((int) $get('expo_id'), (int) $state)->pluck('id')->map(fn ($id) => (string) $id)->all())),
             ]),
-            Forms\Components\Section::make('Pays with')->visible(fn (Get $get) => filled($get('member_id')))->schema([
-                Forms\Components\CheckboxList::make('item_ids')->hiddenLabel()->live()
+            Forms\Components\Section::make('Pays with')->visible(fn (Get $get) => filled($get($this->pooled() ? 'branch_id' : 'member_id')))->schema([
+                Forms\Components\CheckboxList::make('item_ids')->hiddenLabel()->live(debounce: 500)
+                    ->bulkToggleable(fn () => $this->pooled())->searchable(fn () => $this->pooled())
                     ->options(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => Item::TYPES[$i->type]
                         . ($i->reference ? ' ' . $i->reference : ($i->metal ? ' ' . ucfirst($i->metal) : '')) . ' — ₹' . Money::group((float) $i->amount)
-                        // another ID of the same phone number (user 2026-12-26)
-                        . ((int) $i->member_id === (int) $get('member_id') ? '' : ' — ' . $i->member?->name . ' (' . $i->member?->member_code . ')')])->all())
+                        // another ID of the same phone number (user 2026-12-26) — on a joint bill, always the owner
+                        . (! $this->pooled() && (int) $i->member_id === (int) $get('member_id') ? '' : ' — ' . $i->member?->name . ' (' . $i->member?->member_code . ')')])->all())
                     ->descriptions(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => implode(' · ', array_filter([
                         $i->description ? 'Wants: ' . $i->description : null, $i->coins_held !== null ? 'Coins held: ' . $i->coins_held : null,
                         collect($i->lines)->map(fn ($l) => (empty($l['pieces']) ? '' : ExpoService::grams((float) $l['pieces']) . ' × ') . $l['name'])->implode(', '),
@@ -127,7 +207,8 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                 Forms\Components\Placeholder::make('refused')->label('Cannot be used')
                     ->content(fn (Get $get) => new \Illuminate\Support\HtmlString(implode('<br>', array_map('e', $this->cart((int) $get('expo_id'), (int) $get('member_id'))[1]))))
                     ->visible(fn (Get $get) => $this->cart((int) $get('expo_id'), (int) $get('member_id'))[1] !== []),
-                Forms\Components\Placeholder::make('nothing')->hiddenLabel()->content('Nothing is frozen for this distributor — the full amount is collected.')
+                Forms\Components\Placeholder::make('nothing')->hiddenLabel()
+                    ->content(fn () => $this->pooled() ? 'The cart of this branch holds nothing that can be used.' : 'Nothing is frozen for this distributor — the full amount is collected.')
                     ->visible(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->isEmpty()),
             ]),
             Forms\Components\Section::make('Jewellery selected')->visible(fn (Get $get) => filled($get('member_id')))->schema([
@@ -183,9 +264,16 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                         Forms\Components\TextInput::make('reference')->label('Payment reference')->maxLength(100),
                     ]),
                 Forms\Components\TextInput::make('otp_code')->label('Distributor\'s code')->required()->numeric()->length(6)->autocomplete(false)
-                    ->placeholder('Code from the distributor\'s app')->maxWidth('md')
+                    ->placeholder('Code from the distributor\'s app')->maxWidth('md')->visible(fn () => ! $this->pooled())
                     ->suffixAction(Forms\Components\Actions\Action::make('sendCode')->label('Send code')->icon('heroicon-o-paper-airplane')->button()
                         ->action(fn () => $this->sendCode())),
+                // a joint bill: every owner of a ticked row agrees with their own code (user 2026-12-27)
+                Forms\Components\Fieldset::make('Codes of the distributors')->visible(fn () => $this->pooled() && $this->signers()->isNotEmpty())->columns(['default' => 1, 'md' => 3])
+                    ->schema(fn () => array_merge($this->codeFields(), [
+                        Forms\Components\Actions::make([Forms\Components\Actions\Action::make('sendCodes')
+                            ->label(fn () => 'Send codes to ' . $this->signers()->count() . ' distributor(s)')->icon('heroicon-o-paper-airplane')->button()
+                            ->action(fn () => $this->sendCode())])->columnSpanFull(),
+                    ])),
             ]),
         ]);
     }
@@ -194,7 +282,7 @@ class ExpoCheckout extends Page implements HasForms, HasTable
     public function totals(): array
     {
         $d = $this->data ?? [];
-        $items = $this->items((int) ($d['expo_id'] ?? 0), (int) ($d['member_id'] ?? 0))->whereIn('id', array_map('intval', (array) ($d['item_ids'] ?? [])));
+        $items = $this->ticked();
         $cart = collect($d['lines'] ?? [])->map(fn ($l) => ExpoCheckoutService::price((array) $l));
         $s = app(ExpoCheckoutService::class)->settle((float) $cart->sum('amount'), $items);
         $left = fn (string $to) => round((float) $items->filter(fn (Item $i) => (in_array($i->type, [Item::DIGI_WALLET, Item::SPOT_BOOKER], true) ? $i->type : Item::CASH_WALLET) === $to)->sum(fn (Item $i) => $s['left'][$i->id]), 2);
@@ -214,8 +302,23 @@ class ExpoCheckout extends Page implements HasForms, HasTable
     public function payerBranch(): ?Branch
     {
         $expo = $this->expo();
+        if ($this->pooled()) {   // a joint bill: the branch picked
+            return Branch::find((int) ($this->data['branch_id'] ?? 0));
+        }
 
         return $expo ? app(ExpoCheckoutService::class)->branchOf($expo, (int) ($this->data['member_id'] ?? 0) ?: null) : null;
+    }
+
+    /** What the service reads: on a joint bill the codes by distributor id. */
+    protected function payload(array $data): array
+    {
+        $data['codes'] = collect($data['codes'] ?? [])->mapWithKeys(fn ($code, $key) => [(int) ltrim((string) $key, 'm') => $code])->all();
+        if (! $this->pooled()) {
+            $data['mode'] = 'member';
+            $data['branch_id'] = null;
+        }
+
+        return $data;
     }
 
     public function stockHeld(): float
@@ -236,8 +339,21 @@ class ExpoCheckout extends Page implements HasForms, HasTable
         return $modes;
     }
 
-    public function sendCode(): void
+    /** $only: a joint bill's code sent again to one distributor. */
+    public function sendCode(?int $only = null): void
     {
+        if ($this->pooled()) {
+            $sent = $this->attempt(fn () => app(ExpoCheckoutService::class)->sendCodes(Expo::findOrFail((int) ($this->data['expo_id'] ?? 0)), $this->payload($this->data), null, $only));
+            if ($sent !== null) {
+                $missed = \App\Models\Member::whereIn('id', array_keys(array_filter($sent, fn ($how) => $how === 'inbox')))->get()->map(fn ($m) => $m->name . ' (' . $m->member_code . ')');
+                $missed->isEmpty()
+                    ? Notification::make()->success()->title(count($sent) . ' code(s) sent — app and WhatsApp')->send()
+                    : Notification::make()->warning()->title(count($sent) . ' code(s) sent — not reached: ' . $missed->implode(', '))
+                        ->body('The app is on no phone and WhatsApp did not go through. The code waits in the app inbox.')->persistent()->send();
+            }
+
+            return;
+        }
         $sent = $this->attempt(fn () => app(ExpoCheckoutService::class)->sendCode(Expo::findOrFail((int) ($this->data['expo_id'] ?? 0)), $this->data));
         match ($sent) {
             null => null,
@@ -257,11 +373,20 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                 return 'Jewellery ₹' . Money::group($t['total']) . ' — ₹' . Money::group($t['credit']) . ' by invoice / QR / wallet / Spot Booker, ₹' . Money::group($t['balance']) . ' collected now.';
             })
             ->action(function () {
-                $data = $this->form->getState();
+                $branchId = $this->pooled() ? (int) ($this->data['branch_id'] ?? 0) : null;
+                $data = $this->payload($this->form->getState());
                 if ($this->totals()['balance'] <= 0) {
                     $data['payments'] = [];
                 }
                 $sale = $this->attempt(fn () => app(ExpoCheckoutService::class)->checkout(Expo::findOrFail($data['expo_id']), $data));
+                if ($sale && $branchId) {   // the next joint bill of the same branch
+                    Notification::make()->success()->title($sale->sale_no . ' — ' . $sale->member?->name . ' — ₹' . Money::group((float) $sale->total))->persistent()
+                        ->actions([\Filament\Notifications\Actions\Action::make('invoice')->label('Tax invoice')->button()->url(route('redemption.pdf', $sale->invoice), shouldOpenInNewTab: true),
+                            \Filament\Notifications\Actions\Action::make('receipt')->label('Receipt')->button()->url(route('expo.sale', $sale), shouldOpenInNewTab: true)])->send();
+                    $this->start((int) $data['expo_id'], null, $branchId);
+
+                    return;
+                }
                 if ($sale) {
                     Notification::make()->success()->title($sale->sale_no . ' — ' . $sale->member?->name . ' — ₹' . Money::group((float) $sale->total))->persistent()
                         ->actions([\Filament\Notifications\Actions\Action::make('invoice')->label('Tax invoice')->button()->url(route('redemption.pdf', $sale->invoice), shouldOpenInNewTab: true),
@@ -284,7 +409,7 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                 if ($n) {
                     Notification::make()->success()->title($n . ' released')->send();
                 }
-                $this->start((int) $this->data['expo_id'], (int) $this->data['member_id']);
+                $this->start((int) $this->data['expo_id'], (int) ($this->data['member_id'] ?? 0) ?: null, $this->pooled() ? (int) ($this->data['branch_id'] ?? 0) ?: null : null);
             });
     }
 
@@ -327,7 +452,7 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                         if ($this->attempt(fn () => app(ExpoCheckoutService::class)->cancel($record, $data['reason']))) {
                             Notification::make()->success()->title($record->sale_no . ' undone')->send();
                             $this->flushCachedTableRecords();
-                            $this->start((int) ($this->data['expo_id'] ?? 0) ?: null, (int) ($this->data['member_id'] ?? 0) ?: null);
+                            $this->start((int) ($this->data['expo_id'] ?? 0) ?: null, (int) ($this->data['member_id'] ?? 0) ?: null, $this->pooled() ? (int) ($this->data['branch_id'] ?? 0) ?: null : null);
                         }
                     }),
             ])

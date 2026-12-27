@@ -1,4 +1,9 @@
 <x-filament-panels::page>
+    @if ($tiles = $this->dashboard())
+        <x-filament::section :compact="true" :collapsible="true" :heading="__('Checkout so far')">
+            @include('filament.expo.tiles', ['tiles' => $tiles])
+        </x-filament::section>
+    @endif
     <x-filament::section :compact="true">
         @include('filament.expo.scanner', ['method' => 'scan'])
     </x-filament::section>

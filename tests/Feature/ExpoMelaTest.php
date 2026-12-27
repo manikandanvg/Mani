@@ -1126,4 +1126,151 @@ class ExpoMelaTest extends TestCase
         $svc->releaseUnused($item->id, $this->admin);
         $this->assertSame(9800.0, $this->stock($this->branch));
     }
+
+    /** User 2026-12-27: small QRs of several customers of one branch pay ONE bill — every owner agrees with their own code. */
+    public function test_small_qrs_of_several_distributors_pay_one_joint_bill_each_owner_with_their_own_code(): void
+    {
+        $expo = $this->expo();
+        [$a, $b, $c] = [$this->member('LJE01', $this->branch), $this->member('LJE02', $this->branch), $this->member('LJE03', $this->branch)];
+        $rows = collect([$a, $b, $c])->map(fn (Member $m, int $k) => $this->add($expo, $m, Item::BILL_QR, $this->qr($m, 'QRJ' . $k)->id));
+        $expo->update(['starts_at' => now()->subHour(), 'ends_at' => now()->addHours(5)]);
+        $expo = $expo->fresh();
+        $svc = app(\App\Services\ExpoCheckoutService::class);
+        $this->assertSame([$this->branch->id], array_keys($svc->branches($expo)));
+        $this->assertSame($rows->pluck('id')->all(), $svc->branchCart($expo, $this->branch->id)[0]->pluck('id')->all());
+        $this->assertSame([$a->id, $b->id, $c->id], array_keys($svc->branchBuyers($expo, $this->branch->id)));
+        $this->assertSame([], $svc->branchCart($expo, $this->other->id)[0]->all());
+        $worth = (float) $rows[0]->fresh()->amount;   // the three QRs are worth the same
+        $wallet = fn (Member $m) => (float) MemberWallet::find($m->id)->cash_balance;
+
+        // two of the three QRs, billed to the third distributor; the balance in cash
+        $lines = $this->jewel(round((2 * $worth + 500) / 1.03, 2));
+        $total = \App\Services\ExpoCheckoutService::price($lines[0])['amount'];
+        $due = (float) round($total - 2 * $worth);
+        $page = Livewire::test(\App\Filament\Pages\ExpoCheckout::class)->set('data.mode', 'branch')->set('data.branch_id', $this->branch->id)
+            ->assertSet('data.item_ids', [])->assertSee('Person LJE01 (LJE01)')->assertSee('Person LJE03 (LJE03)')
+            ->set('data.item_ids', [(string) $rows[0]->id, (string) $rows[1]->id])->set('data.member_id', $c->id)
+            ->set('data.lines', $lines)->set('data.payments', [['mode' => 'cash', 'amount' => $due]]);
+        $this->assertSame([$a->id, $b->id], $page->instance()->signers()->pluck('id')->all());
+        $page->call('sendCode');
+        [$codeA, $codeB] = [$this->codeOf($a), $this->codeOf($b)];
+        $this->assertSame(0, $c->notifications()->count());   // owns nothing ticked: no code asked
+        $page->set('data.codes', ['m' . $a->id => $codeA, 'm' . $b->id => $codeB === '111111' ? '222222' : '111111'])->callAction('complete');
+        $this->assertSame(0, \App\Models\ExpoSale::count());   // one wrong code stops the bill, the right one stays good
+        $page->set('data.codes', ['m' . $a->id => $codeA, 'm' . $b->id => $codeB])->callAction('complete')->assertHasNoActionErrors()
+            ->assertSet('data.mode', 'branch')->assertSet('data.branch_id', $this->branch->id);
+        $sale = \App\Models\ExpoSale::firstOrFail();
+        $this->assertSame([$c->id, $this->branch->id, 2, true], [(int) $sale->member_id, (int) $sale->branch_id, $sale->items()->count(), $sale->joint()]);
+        $this->assertSame([$total, 2 * $worth, $due, 0.0], [(float) $sale->total, (float) $sale->credit_used, (float) $sale->collected, (float) $sale->cash_returned]);
+        $this->assertSame(['redeemed', 'redeemed', 'pending'], $rows->map(fn (Item $i) => $i->qr->fresh()->status)->all());
+        $this->assertStringContainsString('Person LJE03', json_encode($a->notifications()->first()->data));   // told whose jewellery it paid
+        $this->get(route('expo.sale', $sale))->assertOk();
+        $this->assertSame([$rows[2]->id], $svc->branchCart($expo, $this->branch->id)[0]->pluck('id')->all());
+
+        // a QR worth more than the jewellery: what is over goes to its OWNER, not to the buyer
+        $data = ['mode' => 'branch', 'branch_id' => $this->branch->id, 'member_id' => $a->id, 'item_ids' => [$rows[2]->id], 'lines' => $this->jewel(1000)];
+        $before = [$wallet($a), $wallet($c)];
+        $this->refused(fn () => $svc->sendCodes($expo, $data, $this->dealer), 'Head Office only');
+        $this->refused(fn () => $svc->sendCodes($expo, ['item_ids' => [$rows[0]->id]] + $data, $this->admin), 'already used');
+        $this->assertSame([$c->id], array_keys($svc->sendCodes($expo, $data, $this->admin)));
+        $this->refused(fn () => $svc->checkout($expo, $data, $this->admin), 'enter the code');
+        $this->refused(fn () => $svc->sendCodes($expo, $data, $this->admin, $a->id), 'No code is needed');
+        $old = $this->codeOf($c);
+        $svc->sendCodes($expo, $data, $this->admin, $c->id);   // sent again to one: the earlier code is dead
+        $this->assertNotNull($old);
+        $second = $svc->checkout($expo, $data + ['codes' => [$c->id => $this->codeOf($c)]], $this->admin);
+        $over = round($worth - 1030, 2);
+        $this->assertSame([$before[0], round($before[1] + $over, 2), [$c->id => $over], $over],
+            [$wallet($a), $wallet($c), $second->backs(), (float) $second->cash_returned]);
+        // the buyer's own wallet may pay a part: then the buyer gives a code too
+        $this->assertSame([$a->id, $c->id], $svc->signers(collect([$rows[2]->fresh()]), $a->id, 100.0));
+
+        $tiles = $svc->dashboard($expo);
+        $this->assertSame(['2', '2', '3 · ₹' . \App\Support\Money::group(round(2 * $worth + 1030, 2))], [$tiles['Bills'], $tiles['Joint bills'], $tiles['QRs handled']]);
+        $this->assertSame(['₹' . \App\Support\Money::group(round($total + 1030, 2)), '₹' . \App\Support\Money::group($due)],
+            [$tiles['Total billed']['value'], $tiles['Collected at the counter']['value']]);
+
+        // the undo takes it back from the owner and frees the QR
+        $svc->cancel($second, 'mistake', $this->admin);
+        $this->assertSame([$before[1], 'pending', null], [$wallet($c), $rows[2]->qr->fresh()->status, $rows[2]->fresh()->expo_sale_id]);
+        $this->assertSame('1 (+1 undone)', $svc->dashboard($expo)['Bills']);
+    }
+
+    /** User 2026-12-27: no QR pays twice — not by the one-distributor checkout, not by a joint bill, not one after the other. */
+    public function test_a_qr_is_never_spent_twice_by_either_kind_of_checkout(): void
+    {
+        $expo = $this->expo();
+        $erode = $this->login('Erode Dealer', $this->other);
+        [$a, $b] = [$this->member('LJE01', $this->branch), $this->member('LJE02', $this->branch)];
+        [$qa, $qb] = [$this->qr($a, 'QRX1'), $this->qr($b, 'QRX2')];
+        $mine = $this->add($expo, $a, Item::BILL_QR, $qa->id);
+        $other = $this->add($expo, $b, Item::BILL_QR, $qb->id);
+        $expo->update(['starts_at' => now()->subHour(), 'ends_at' => now()->addHours(5)]);
+        $expo = $expo->fresh();
+        $svc = app(\App\Services\ExpoCheckoutService::class);
+        $worth = (float) $mine->fresh()->amount;
+        $lines = $this->jewel(round($worth / 1.03, 2) + 1000);
+        $cash = [['mode' => 'cash', 'amount' => 1030]];
+        $joint = fn (array $ids, Member $buyer) => ['mode' => 'branch', 'branch_id' => $this->branch->id, 'member_id' => $buyer->id, 'item_ids' => $ids, 'lines' => $lines, 'payments' => $cash];
+
+        // 1. spent by the one-distributor checkout → gone from the branch list, refused on a joint bill
+        $this->buy($expo, $a, [$mine->id], $lines, $cash);
+        $this->assertSame('redeemed', $qa->fresh()->status);
+        $this->assertSame([$other->id], $svc->branchCart($expo, $this->branch->id)[0]->pluck('id')->all());
+        $this->assertSame([$other->id], $svc->branchCart($expo, $this->branch->id, false)[0]->pluck('id')->all());   // the screen's list too
+        $this->assertSame([], $svc->available($expo, $a->id)->all());
+        $this->refused(fn () => $svc->sendCodes($expo, $joint([$mine->id], $b), $this->admin), 'already used');
+        $this->refused(fn () => $svc->sendCodes($expo, $joint([$mine->id, $other->id], $b), $this->admin), 'already used');
+        $this->refused(fn () => $svc->checkout($expo, $joint([$mine->id], $b) + ['codes' => [$a->id => '123456']], $this->admin), 'already used');
+        $this->refused(fn () => $svc->checkout($expo, ['member_id' => $a->id, 'item_ids' => [$mine->id], 'lines' => $lines, 'payments' => $cash, 'otp_code' => '123456'], $this->admin), 'already used');
+
+        // 2. spent by a joint bill → gone from its owner's own checkout and from the next joint bill
+        $data = $joint([$other->id], $a);
+        $svc->sendCodes($expo, $data, $this->admin);
+        $code = $this->codeOf($b);
+        $svc->checkout($expo, $data + ['codes' => [$b->id => $code]], $this->admin);
+        $this->assertSame('redeemed', $qb->fresh()->status);
+        $this->assertSame([[], []], [$svc->available($expo, $b->id)->all(), $svc->branchCart($expo, $this->branch->id)[0]->all()]);
+        $this->refused(fn () => $svc->checkout($expo, $data + ['codes' => [$b->id => $code]], $this->admin), 'already used');   // the same click twice
+        $this->refused(fn () => $svc->checkout($expo, ['member_id' => $b->id, 'item_ids' => [$other->id], 'lines' => $lines, 'payments' => $cash, 'otp_code' => $code], $this->admin), 'already used');
+        $this->assertSame(2, \App\Models\ExpoSale::count());
+        $this->assertSame(2, Item::whereNotNull('expo_sale_id')->count());
+
+        // 3. the same QR lying in the carts of TWO branches (both drafts): the first checkout wins, the other row is refused everywhere
+        $c = $this->member('LJE03', $this->branch);
+        $qc = $this->qr($c, 'QRX3');
+        $expo->update(['starts_at' => now()->addDays(10), 'ends_at' => now()->addDays(11)]);
+        $here = $this->add($expo->fresh(), $c, Item::BILL_QR, $qc->id);
+        RedeemableQr::whereKey($qc->id)->update(['branch_id' => $this->other->id]);
+        Bond::whereKey($qc->bond_id)->update(['branch_id' => $this->other->id]);
+        try {
+            $there = $this->add($expo->fresh(), $c, Item::BILL_QR, $qc->id, null, $erode);
+        } catch (HttpException) {
+            $there = null;   // the other branch may not take this QR at all: nothing to spend twice
+        }
+        $expo->update(['starts_at' => now()->subHour(), 'ends_at' => now()->addHours(5)]);
+        $expo = $expo->fresh();
+        if ($there) {
+            // both rows ticked on one bill: the second freeze is refused, nothing is saved
+            $both = ['member_id' => $c->id, 'item_ids' => [$here->id, $there->id], 'lines' => $this->jewel(round(3 * $worth / 1.03, 2)), 'payments' => [['mode' => 'cash', 'amount' => $worth]]];
+            $svc->sendCode($expo, $both, $this->admin);
+            try {
+                $svc->checkout($expo, $both + ['otp_code' => $this->codeOf($c)], $this->admin);
+                $this->fail('one QR paid twice on one bill');
+            } catch (HttpException) {
+                $this->assertSame(['pending', 2], [$qc->fresh()->status, \App\Models\ExpoSale::count()]);
+            }
+        }
+        $pick = $svc->available($expo, $c->id)->first();
+        $this->buy($expo, $c, [$pick->id], $lines, $cash);
+        $this->assertSame('redeemed', $qc->fresh()->status);
+        $this->assertSame([], $svc->available($expo, $c->id)->all());
+        foreach ([$this->branch, $this->other] as $branch) {
+            $this->assertSame([], $svc->branchCart($expo, $branch->id)[0]->all());
+            $this->assertSame([], $svc->branchCart($expo, $branch->id, false)[0]->all());   // nor on the screen's remembered list
+        }
+        $this->assertSame(3, \App\Models\ExpoSale::count());
+        $this->assertSame(3, Item::whereNotNull('expo_sale_id')->count());
+        $this->assertSame(3, RedeemableQr::where('status', 'redeemed')->count());
+    }
 }

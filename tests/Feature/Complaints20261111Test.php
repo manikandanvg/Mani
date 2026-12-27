@@ -211,7 +211,11 @@ class Complaints20261111Test extends TestCase
 
         // a Digi Cash (wallet) payment has no bank reference
         $buyer->update(['digi_cash_balance' => 100000]);
-        $this->assertNull($submit(['payment_type' => 'digi_cash'], 500)->urn_no);
+        // … and buys materials only, never cash stock (user 2026-12-27)
+        $refused(fn () => $submit(['payment_type' => 'digi_cash'], 500), 'cash stock cannot be ordered');
+        $coin = CatalogProduct::firstOrCreate(['code' => 'GURN'], ['name' => ['en' => '1 g Gold'], 'material' => 'gold', 'default_weight' => 1, 'gst_pct' => 3, 'is_active' => true]);
+        \App\Models\LiveRate::firstOrCreate(['country' => 'IN'], ['gold' => 10000, 'silver' => 100, 'diamond' => 0, 'source' => 'manual', 'effective_at' => now()]);
+        $this->assertNull($submit(['payment_type' => 'digi_cash', 'lines' => [['catalog_product_id' => $coin->id, 'weight' => 1]]])->urn_no);
     }
 
     public function test_cancel_can_delete_the_member_profile_when_the_admin_ticks_it(): void

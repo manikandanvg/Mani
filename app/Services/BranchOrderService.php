@@ -143,6 +143,12 @@ class BranchOrderService
 
     public const RESTOCK_RULE_FROM = '2026-12-05';
 
+    /**
+     * User 2026-12-27: the 40 % check is RELEASED until told otherwise — every branch may raise its
+     * restock. Set to true to bring the rule back (nothing else changes).
+     */
+    public static bool $restockRule = false;
+
     /** @var array<int, ?array> per-request memo of restockHold() */
     protected static array $restockHolds = [];
 
@@ -161,7 +167,7 @@ class BranchOrderService
     public static function restockHold(?int $branchId): ?array
     {
         $branchId = (int) $branchId;
-        if ($branchId <= 0) {
+        if ($branchId <= 0 || ! self::$restockRule) {
             return null;
         }
         if (array_key_exists($branchId, self::$restockHolds)) {
@@ -199,7 +205,20 @@ class BranchOrderService
         self::$restockHolds = [];
     }
 
-    public function createFromRedemption(RedemptionInvoice $invoice, ?int $userId = null): BranchOrderRequest
+    /**
+     * What the branch gets when it asks for its Digi cash instead of the stock (board 2026-12-27):
+     * the amount of the redemption invoice. Head Office holds no Digi cash — 0 for it.
+     */
+    public static function digiCreditFor(RedemptionInvoice $invoice): float
+    {
+        return (int) $invoice->branch_id === SalesService::HQ_BRANCH_ID ? 0.0 : round(max(0.0, (float) $invoice->grand_total), 2);
+    }
+
+    /**
+     * $asDigiCash (board 2026-12-27): "I need the branch Digi wallet" — the same request, but its
+     * approval credits the invoice amount to the branch Digi cash and adds NO stock.
+     */
+    public function createFromRedemption(RedemptionInvoice $invoice, ?int $userId = null, bool $asDigiCash = false): BranchOrderRequest
     {
         // user 2026-12-16: a settlement QR redeemed for coins is restocked like any other; a QR taken
         // back on Sales Returns (its invoice is raised and cancelled) never is
@@ -207,8 +226,11 @@ class BranchOrderService
         abort_if($invoice->expo_sale_id !== null, 422, 'An expo invoice is billed by Head Office — no stock left a branch, so there is nothing to restock.');
         self::forgetRestockHolds();
         abort_if(($hold = self::restockHold($invoice->branch_id)) !== null, 422, (string) ($hold['message'] ?? ''));
+        $digi = $asDigiCash ? self::digiCreditFor($invoice) : null;
+        abort_if($asDigiCash && $digi <= 0, 422, (int) $invoice->branch_id === SalesService::HQ_BRANCH_ID
+            ? 'Head Office holds no Digi cash — raise the stock instead.' : 'This invoice has no amount to pay into the Digi cash.');
 
-        return DB::transaction(function () use ($invoice, $userId) {
+        return DB::transaction(function () use ($invoice, $userId, $digi) {
             // one restock order per invoice — a new-system one or an old-system LEG- order
             $existing = BranchOrderRequest::where('redemption_invoice_id', $invoice->id)
                 ->orWhere(fn ($q) => $q->where('source', self::SOURCE_REDEMPTION)->where('source_ref', $invoice->id))->first();
@@ -229,8 +251,9 @@ class BranchOrderService
                 'cross_total' => round($cross, 2),
                 'gst_total' => round($gst, 2),
                 'grand_total' => round($cross + $gst, 2),
+                'digi_credit' => $digi,
                 'payment_type' => 'cash',
-                'payment_remarks' => 'Restock for redemption invoice ' . $invoice->invoice_no,
+                'payment_remarks' => ($digi !== null ? 'Branch Digi cash instead of the stock, for redemption invoice ' : 'Restock for redemption invoice ') . $invoice->invoice_no,
                 'status' => 'pending',
             ]);
 
@@ -250,6 +273,7 @@ class BranchOrderService
                 ]);
             }
 
+            // User 2026-12-27: a Digi-cash request waits for Head Office like any restock — "admin approval must need".
             return $request->fresh('lines');
         });
     }
@@ -391,6 +415,9 @@ class BranchOrderService
             }
             abort_if(empty($priced), 422, 'Add at least one item to the order.');
             $grand = round($cross + $gst, 2);
+            // User 2026-12-27: the branch Digi cash buys materials only — never cash stock.
+            abort_if(($data['payment_type'] ?? null) === 'digi_cash' && collect($priced)->contains(fn ($r) => $r['cp']->material === 'cash'), 422,
+                'Digi cash pays for stock items only — cash stock cannot be ordered with it. Take the cash item out of this order, or pay it another way.');
 
             $orderer = $userId ? User::find($userId) : null;
             $this->assertWithinOrderLimit($orderer, $branchId, $grand);
@@ -874,6 +901,13 @@ class BranchOrderService
                 abort_if(($approver = $approverId ? User::find($approverId) : null) && $approver->isDistributor(), 403,
                     'Only Head Office can close an order as given manually.');
             }
+            // Board 2026-12-27: the dealer asked for its Digi cash instead of the stock — Head Office pays it.
+            $digi = $request->wantsDigiCash() ? round((float) $request->digi_credit, 2) : 0.0;
+            if ($digi > 0) {
+                abort_if($givenManually, 422, 'This request asks for Digi cash, not stock — approve it without "given manually", or reject it.');
+                abort_if(($approver = $approverId ? User::find($approverId) : null) && $approver->isDistributor(), 403,
+                    'Only Head Office can pay a restock into the branch Digi cash.');
+            }
             // Restock of a redemption: the QR data is verified before the approval (user 2026-11-20).
             // An old-system (LEG-) restock is checked too: a copy of a redemption gets no stock.
             if ($request->isRestock() && ($redemption = $request->redemptionInvoice)) {
@@ -895,7 +929,11 @@ class BranchOrderService
             $seller = $request->source === self::SOURCE_BRANCH_SALES ? null : $request->branch?->orderSupplier();
             $today = Carbon::now()->toDateString();
 
-            foreach ($givenManually ? [] : $request->lines as $line) {
+            if ($digi > 0) {   // no stock moves: the invoice amount goes to the branch Digi cash
+                Branch::whereKey($buyerId)->lockForUpdate()->firstOrFail()->increment('digi_cash_balance', $digi);
+            }
+
+            foreach ($givenManually || $digi > 0 ? [] : $request->lines as $line) {
                 if (! $line->catalog_product_id) {
                     continue;
                 }
@@ -963,11 +1001,30 @@ class BranchOrderService
                             'grand_total' => (float) $request->grand_total, 'by' => $approverId],
                     ]);
             }
+            if ($digi > 0) {
+                \App\Services\Activity\ActivityLogger::log('orders', 'approved_as_digi_cash',
+                    'Order ' . $request->request_no . ' paid into the branch Digi cash — ₹' . \App\Support\Money::group($digi) . ', no stock added', [
+                        'subject' => $request,
+                        'details' => ['order' => $request->request_no, 'branch_id' => $request->branch_id, 'digi_credit' => $digi, 'by' => $approverId],
+                    ]);
+            }
         });
 
         // Order-approved acknowledgement to the ordering dealer (board 2026-08-11).
         $customize = $request->source === self::SOURCE_CUSTOMIZE;
         $allocated = $request->source === self::SOURCE_BRANCH_SALES;
+        if ($request->wantsDigiCash()) {
+            \App\Services\Push\Notifier::to(
+                Branch::find($request->branch_id)?->distributorUser?->memberAccount,
+                'wallet',
+                'Digi cash credited — ' . $request->request_no,
+                'Head Office approved your request: ' . \App\Support\Money::inr((float) $request->digi_credit)
+                    . ' has been credited to your branch Digi cash. No stock was added.',
+                route: '/stock-orders/' . $request->id,
+            );
+
+            return;
+        }
         \App\Services\Push\Notifier::to(
             Branch::find($request->branch_id)?->distributorUser?->memberAccount,
             'order',
@@ -1008,6 +1065,15 @@ class BranchOrderService
             abort_unless($order->status === 'approved', 422, 'Only an approved order can be undone — this one is ' . $order->status . '.');
             abort_unless($order->isRestock(), 422, 'Only a restock order can be undone here.');
             $invoice = $order->redemption_invoice_id ? RedemptionInvoice::withTrashed()->find($order->redemption_invoice_id) : null;
+
+            // paid into the Digi cash instead of stock (board 2026-12-27): the money is taken back
+            if ($order->wantsDigiCash() && ($digi = round((float) $order->digi_credit, 2)) > 0) {
+                $branch = Branch::whereKey($order->branch_id)->lockForUpdate()->firstOrFail();
+                abort_if(! $allowNegative && (float) $branch->digi_cash_balance + 0.005 < $digi, 422, sprintf(
+                    '%s holds ₹%s of Digi cash, but ₹%s must be taken back — it is already spent. Tick "Take it back even below zero" to go ahead.',
+                    $branch->name, \App\Support\Money::group((float) $branch->digi_cash_balance), \App\Support\Money::group($digi)));
+                $branch->decrement('digi_cash_balance', $digi);
+            }
 
             $changes = [];
             $net = StockMovement::whereIn('ref_type', ['branch_order', 'branch_order_undo'])->where('ref_id', $order->id)
