@@ -193,7 +193,14 @@ class ExpoCheckout extends Page implements HasForms, HasTable
             ]),
             Forms\Components\Section::make('Pays with')->visible(fn (Get $get) => filled($get($this->pooled() ? 'branch_id' : 'member_id')))->schema([
                 Forms\Components\CheckboxList::make('item_ids')->hiddenLabel()->live(debounce: 500)
-                    ->bulkToggleable(fn () => $this->pooled())->searchable(fn () => $this->pooled())
+                    ->searchable(fn () => $this->pooled())
+                    // Select all / none on the server: the browser's own bulk toggle ticked only one row of a live list (user 2026-12-27)
+                    ->hintActions([
+                        Forms\Components\Actions\Action::make('tickAll')->label('Select all')->icon('heroicon-m-check-circle')->visible(fn () => $this->pooled())
+                            ->action(fn (Get $get, Set $set) => $set('item_ids', $this->items((int) $get('expo_id'), (int) $get('member_id'))->pluck('id')->map(fn ($id) => (string) $id)->all())),
+                        Forms\Components\Actions\Action::make('tickNone')->label('Clear')->icon('heroicon-m-x-circle')->color('gray')->visible(fn () => $this->pooled())
+                            ->action(fn (Set $set) => $set('item_ids', [])),
+                    ])
                     ->options(fn (Get $get) => $this->items((int) $get('expo_id'), (int) $get('member_id'))->mapWithKeys(fn (Item $i) => [$i->id => Item::TYPES[$i->type]
                         . ($i->reference ? ' ' . $i->reference : ($i->metal ? ' ' . ucfirst($i->metal) : '')) . ' — ₹' . Money::group((float) $i->amount)
                         // another ID of the same phone number (user 2026-12-26) — on a joint bill, always the owner

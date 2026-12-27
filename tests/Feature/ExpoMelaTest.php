@@ -1149,6 +1149,8 @@ class ExpoMelaTest extends TestCase
         $due = (float) round($total - 2 * $worth);
         $page = Livewire::test(\App\Filament\Pages\ExpoCheckout::class)->set('data.mode', 'branch')->set('data.branch_id', $this->branch->id)
             ->assertSet('data.item_ids', [])->assertSee('Person LJE01 (LJE01)')->assertSee('Person LJE03 (LJE03)')
+            ->callFormComponentAction('item_ids', 'tickAll')->assertSet('data.item_ids', $rows->map(fn (Item $i) => (string) $i->id)->all())
+            ->callFormComponentAction('item_ids', 'tickNone')->assertSet('data.item_ids', [])
             ->set('data.item_ids', [(string) $rows[0]->id, (string) $rows[1]->id])->set('data.member_id', $c->id)
             ->set('data.lines', $lines)->set('data.payments', [['mode' => 'cash', 'amount' => $due]]);
         $this->assertSame([$a->id, $b->id], $page->instance()->signers()->pluck('id')->all());
