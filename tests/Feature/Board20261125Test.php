@@ -180,6 +180,31 @@ class Board20261125Test extends TestCase
         Livewire::test(\App\Filament\Resources\BranchResource\Pages\ListBranches::class)
             ->assertTableColumnExists('id')
             ->searchTable((string) $branch->id)->assertCanSeeTableRecords([$branch]);
+        // user 2026-12-27: the admin sees and corrects the branch Digi cash here; the reason is logged
+        \App\Services\Activity\ActivityLogger::$enabled = true;   // the seeder switches it off
+        Livewire::test(\App\Filament\Resources\BranchResource\Pages\ListBranches::class)
+            ->assertTableColumnExists('digi_cash_balance');
+        $edit = Livewire::test(\App\Filament\Resources\BranchResource\Pages\EditBranch::class, ['record' => $branch->id])
+            ->assertFormFieldIsHidden('digi_cash_reason')
+            ->fillForm(['digi_cash_balance' => 1250.50])
+            ->assertFormFieldIsVisible('digi_cash_reason')
+            ->call('save')->assertHasFormErrors(['digi_cash_reason']);
+        $this->assertEquals(0, (float) $branch->fresh()->digi_cash_balance);
+        // the balance moved meanwhile (an approval) → the typed figure is not written over it
+        Branch::whereKey($branch->id)->update(['digi_cash_balance' => 300]);
+        $edit->fillForm(['digi_cash_reason' => 'Correction by the board'])->call('save')->assertHasNoFormErrors();
+        $this->assertEquals(300, (float) $branch->fresh()->digi_cash_balance);
+        $this->assertFalse(\App\Models\ActivityLog::where('action', 'digi_cash_edited')->exists());
+        $edit->fillForm(['digi_cash_balance' => 1250.50, 'digi_cash_reason' => 'Correction by the board'])->call('save')->assertHasNoFormErrors();
+        $this->assertEquals(1250.50, (float) $branch->fresh()->digi_cash_balance);
+        $log = \App\Models\ActivityLog::where('action', 'digi_cash_edited')->first();
+        $this->assertNotNull($log);
+        $this->assertEquals(300, $log->details['from']);
+        $this->assertEquals(1250.50, $log->details['to']);
+        // an ordinary save of the branch leaves the Digi cash alone
+        Branch::whereKey($branch->id)->update(['digi_cash_balance' => 900]);
+        $edit->fillForm(['address' => '12 Main Road'])->call('save')->assertHasNoFormErrors();
+        $this->assertEquals(900, (float) $branch->fresh()->digi_cash_balance);
         Livewire::test(\App\Filament\Resources\StockResource\Pages\ListStock::class)
             ->filterTable('branch_id', $branch->id)
             ->assertTableColumnVisible('branch_id')

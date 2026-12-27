@@ -89,6 +89,15 @@ class BranchResource extends BaseResource
                     Forms\Components\TextInput::make('pincode')->maxLength(12),
                     Forms\Components\TextInput::make('country')->required()->maxLength(2)->default('IN'),
                     Forms\Components\TextInput::make('order_limit')->numeric(),
+                    // user 2026-12-27: the admin corrects the branch Digi cash here; EditBranch saves it under a lock and logs the reason
+                    Forms\Components\TextInput::make('digi_cash_balance')->label('Digi cash balance')
+                        ->numeric()->prefix('₹')->step('0.01')->minValue(0)->live(onBlur: true)
+                        ->visible(fn (string $operation): bool => $operation === 'edit' && (bool) auth()->user()?->isSuperAdmin()),
+                    Forms\Components\TextInput::make('digi_cash_reason')->label('Reason for the Digi cash change')
+                        ->maxLength(500)->minLength(5)
+                        ->visible(fn (string $operation, Forms\Get $get, $livewire): bool => $operation === 'edit' && (bool) auth()->user()?->isSuperAdmin()
+                            && abs((float) $get('digi_cash_balance') - (float) ($livewire->digiLoaded ?? 0)) >= 0.005)
+                        ->required(),
                     Forms\Components\Toggle::make('is_active')->default(true),
                     Forms\Components\TextInput::make('rfid_tag')->label('Branch RFID card')
                         ->maxLength(32)->unique(ignoreRecord: true)
@@ -213,6 +222,11 @@ class BranchResource extends BaseResource
                 Tables\Columns\TextColumn::make('order_limit')
                     ->numeric()
                     ->sortable(),
+                // user 2026-12-27: the branch Digi cash, seen and corrected from here
+                Tables\Columns\TextColumn::make('digi_cash_balance')->label('Digi cash')
+                    ->formatStateUsing(fn ($state) => \App\Support\Money::inr((float) $state))
+                    ->color(fn ($state) => (float) $state < 0 ? 'danger' : ((float) $state > 0 ? 'success' : 'gray'))
+                    ->sortable(),
                 // Board 2026-11-25: bank account + how many times it was changed
                 Tables\Columns\TextColumn::make('bank_name')->label('Bank')->searchable()->placeholder('—')
                     ->description(fn (Branch $record) => $record->bank_acno
@@ -253,6 +267,8 @@ class BranchResource extends BaseResource
                         'level' => $query->whereNull('static_qr'),
                         default => $query,
                     }),
+                Tables\Filters\Filter::make('holds_digi_cash')->label('Holds Digi cash')->toggle()
+                    ->query(fn (Builder $query) => $query->where('digi_cash_balance', '<>', 0)),
                 Tables\Filters\SelectFilter::make('kind')->label('Kind')
                     ->options(['branch' => "Lord's Branches", 'dealer' => 'Dealers']),
                 Tables\Filters\SelectFilter::make('level')->label('Dealership level')
