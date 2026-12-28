@@ -420,11 +420,19 @@ class ExpoCheckout extends Page implements HasForms, HasTable
             });
     }
 
+    /** Net weight of one metal on a sale; null = none of it (the column shows —). */
+    protected static function gramsOf(ExpoSale $sale, string $metal): ?float
+    {
+        $grams = round((float) $sale->lines->where('metal', $metal)->sum(fn ($l) => (float) $l->net_weight), 4);
+
+        return $grams > 0 ? $grams : null;
+    }
+
     public function table(Table $table): Table
     {
         return $table
             ->heading('Sales')
-            ->query(fn () => ExpoSale::query()->with('member', 'branch', 'lines', 'invoice')->where('expo_id', (int) ($this->data['expo_id'] ?? 0)))
+            ->query(fn () => ExpoSale::query()->with('member', 'branch', 'lines', 'invoice', 'createdBy')->where('expo_id', (int) ($this->data['expo_id'] ?? 0)))
             ->defaultSort('id', 'desc')
             ->columns([
                 Tables\Columns\TextColumn::make('sale_no')->label('Sale #')->searchable()->weight('bold')
@@ -435,10 +443,25 @@ class ExpoCheckout extends Page implements HasForms, HasTable
                 Tables\Columns\TextColumn::make('member.name')->label('Buyer')->searchable()->description(fn (ExpoSale $record) => $record->member?->member_code),
                 Tables\Columns\TextColumn::make('branch.name')->label('Branch'),
                 Tables\Columns\TextColumn::make('jewellery')->wrap()->state(fn (ExpoSale $record) => $record->lines->map(fn ($l) => $l->description . ($l->store ? ' (' . $l->store . ')' : ''))->implode(', ')),
+                // the weight billed, by metal (user 2026-12-28) — the Export → Excel of this table carries it for the audit
+                Tables\Columns\TextColumn::make('gold_grams')->label('Gold (g)')->alignEnd()->placeholder('—')
+                    ->state(fn (ExpoSale $record) => self::gramsOf($record, 'gold'))->formatStateUsing(fn ($state) => ExpoService::grams((float) $state)),
+                Tables\Columns\TextColumn::make('silver_grams')->label('Silver (g)')->alignEnd()->placeholder('—')
+                    ->state(fn (ExpoSale $record) => self::gramsOf($record, 'silver'))->formatStateUsing(fn ($state) => ExpoService::grams((float) $state)),
+                // for the auditor: off on the screen (the column picker shows them), always in the export
+                Tables\Columns\TextColumn::make('rates')->label('Rate per gram')->toggleable(isToggledHiddenByDefault: true)
+                    ->state(fn (ExpoSale $record) => $record->lines->map(fn ($l) => ucfirst((string) $l->metal) . ' ' . (float) $l->rate)->unique()->implode(', ')),
+                Tables\Columns\TextColumn::make('taxable')->label('Taxable value')->alignEnd()->toggleable(isToggledHiddenByDefault: true)
+                    ->state(fn (ExpoSale $record) => round((float) $record->lines->sum(fn ($l) => (float) $l->value + (float) $l->making + (float) $l->wastage), 2)),
+                Tables\Columns\TextColumn::make('gst')->label('GST')->alignEnd()->toggleable(isToggledHiddenByDefault: true)
+                    ->state(fn (ExpoSale $record) => round((float) $record->lines->sum(fn ($l) => (float) $l->gst), 2)),
                 Tables\Columns\TextColumn::make('total')->baseMoney()->weight('bold'),
                 Tables\Columns\TextColumn::make('credit_used')->label('By bill / QR / wallet')->baseMoney(),
                 Tables\Columns\TextColumn::make('collected')->label('Collected')->baseMoney(),
                 Tables\Columns\TextColumn::make('paid_by')->label('Paid by')->state(fn (ExpoSale $record) => collect($record->payments)->pluck('mode')->unique()->map(fn ($m) => $record->modeLabel($m))->implode(', '))->placeholder('—'),
+                Tables\Columns\TextColumn::make('status')->toggleable(isToggledHiddenByDefault: true)
+                    ->state(fn (ExpoSale $record) => $record->cancelled_at ? 'Cancelled ' . $record->cancelled_at->format('d M Y H:i') . ' — ' . $record->cancel_reason : 'Billed'),
+                Tables\Columns\TextColumn::make('createdBy.name')->label('Billed by')->toggleable(isToggledHiddenByDefault: true),
             ])
             ->filters([
                 Tables\Filters\SelectFilter::make('branch_id')->label('Branch')->options(fn () => Branch::fullOptions())->searchable(),

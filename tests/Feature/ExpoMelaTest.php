@@ -720,6 +720,27 @@ class ExpoMelaTest extends TestCase
         return $svc->checkout($expo, $data + ['otp_code' => $this->codeOf($m)], $this->admin);
     }
 
+    /** User 2026-12-28: the Sales table of the checkout shows the grams by metal, and its Excel export carries them for the audit. */
+    public function test_the_sales_table_shows_the_grams_and_the_export_carries_the_audit_columns(): void
+    {
+        [$expo, , $a] = $this->approvedToday();
+        $lines = [['description' => 'Ring', 'metal' => 'gold', 'net_weight' => 2.5, 'rate' => 1000, 'making_pct' => 0, 'wastage_pct' => 0],
+            ['description' => 'Chain', 'metal' => 'gold', 'net_weight' => 1.25, 'rate' => 1000, 'making_pct' => 0, 'wastage_pct' => 0],
+            ['description' => 'Anklet', 'metal' => 'silver', 'net_weight' => 10, 'rate' => 100, 'making_pct' => 0, 'wastage_pct' => 0]];
+        $sale = $this->buy($expo, $a, [], $lines, [['mode' => 'cash', 'amount' => 4893]]);   // 3,750 + 1,000, GST 142.50 — collected in whole rupees
+
+        $page = Livewire::test(\App\Filament\Pages\ExpoCheckout::class)->set('data.expo_id', $expo->id)
+            ->assertTableColumnStateSet('gold_grams', 3.75, $sale)->assertTableColumnFormattedStateSet('gold_grams', '3.75', $sale)
+            ->assertTableColumnStateSet('silver_grams', 10.0, $sale)
+            ->assertTableColumnStateSet('taxable', 4750.0, $sale)->assertTableColumnStateSet('gst', 142.5, $sale)
+            ->assertTableColumnStateSet('status', 'Billed', $sale);
+        $page->callTableAction('export_csv')->assertFileDownloaded();
+
+        $csv = (new \ReflectionMethod(\App\Filament\Support\TableExport::class, 'data'))->invoke(null, $page->instance());
+        $row = array_combine($csv[0], $csv[1][0]);
+        $this->assertSame(['3.75', '10', '4750', '142.5', 'Billed', 'Admin'], [$row['Gold (g)'], $row['Silver (g)'], $row['Taxable value'], $row['GST'], $row['Status'], $row['Billed by']]);
+    }
+
     public function test_the_jewellery_is_priced_like_the_sales_cart(): void
     {
         \App\Models\ChargeBracket::forceCreate(['material' => 'gold', 'wt_from' => 8.001, 'wt_to' => 800, 'making_pct' => 2.5, 'wastage_pct' => 2.5]);
