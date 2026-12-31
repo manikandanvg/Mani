@@ -587,7 +587,9 @@ class TaskEngine
             'score' => $score ? ['pct' => $score->effectivePct(), 'locked' => $score->status === 'locked',
                 'tasks_total' => $score->tasks_total, 'tasks_achieved' => $score->tasks_achieved,
                 'label' => self::scoreLabel($score->effectivePct())] : null,
-            'pay_note' => 'Your score scales this month\'s turnover-based salary and payroll (Promotional Incentive is not affected).',
+            'pay_note' => ($trial = (string) config('features.duty_chart_trial_until', '')) !== '' && $month->toDateString() <= $trial
+                ? 'Trial month — your Duty Chart is monitored only; no payout is affected.'
+                : 'Your score scales this month\'s turnover-based salary and payroll (Promotional Incentive is not affected).',
             'employee_tasks' => $mine,
             'branch' => $branch ? [
                 'id' => $branch->id, 'name' => $branch->name, 'level' => Branch::levelLabel($branch->level),

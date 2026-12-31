@@ -656,7 +656,7 @@ class BranchOrderService
             return $request->fresh('lines');
         });
 
-        $seller = $request->branch?->sourceBranch;
+        $seller = $request->branch?->orderSupplier();
         $body = ($request->branch?->name ?? 'A branch') . ' sent a customised order of ₹'
             . \App\Support\Money::group((float) $request->grand_total)
             . ' for ' . $request->customerName()

@@ -70,24 +70,86 @@ class BranchSourceChangeRequestResource extends BaseResource
                 ->required()
                 ->searchable()
                 ->live(),
+            // User 2027-01-01: the nearest up-dealers for the branch's PINCODE are suggested
+            // (same pincode → taluka → district); Head Office is always offered. A dealer picks
+            // from the suggestions only; Head Office staff may pick any allowed branch.
             Forms\Components\Select::make('requested_source_branch_id')
                 ->label('New supplier (order source)')
                 ->helperText(function (Get $get) {
                     $branch = Branch::find($get('branch_id') ?? auth()->user()?->branch_id);
+                    if (! $branch) {
+                        return 'Pick your branch first.';
+                    }
 
-                    return $branch
-                        ? 'Allowed for a ' . Branch::levelLabel($branch->level) . ': ' . implode(', ', array_map(fn ($l) => Branch::levelLabel($l), Branch::allowedSourceLevels($branch->level)))
-                        : 'Pick your branch first.';
+                    return blank($branch->pincode)
+                        ? 'This branch has no pincode — enter it on the branch to get nearby suppliers.'
+                        : 'Nearest suppliers for pincode ' . $branch->pincode . '.';
                 })
-                ->options(function (Get $get) {
-                    $branch = Branch::find($get('branch_id') ?? auth()->user()?->branch_id);
-
-                    return $branch ? $branch->sourceCandidates()->pluck('name', 'id')->all() : [];
-                })
-                ->searchable()->required()
+                ->options(fn (Get $get) => static::sourceOptions(Branch::find($get('branch_id') ?? auth()->user()?->branch_id)))
+                ->searchable()->required()->live()
                 ->different('branch_id'),
+            Forms\Components\Placeholder::make('source_stock')
+                ->label('Stock held by this supplier')
+                ->visible(fn (Get $get) => filled($get('requested_source_branch_id')))
+                ->content(fn (Get $get) => static::stockTable((int) $get('requested_source_branch_id')))
+                ->columnSpanFull(),
             Forms\Components\Textarea::make('note')->label('Reason (optional)')->maxLength(255)->columnSpanFull(),
         ]);
+    }
+
+    /**
+     * Suppliers offered on the request: the pincode suggestions (nearest first) and Head Office.
+     * Head Office staff also get every other allowed branch, after the suggestions.
+     *
+     * @return array<int, string>
+     */
+    public static function sourceOptions(?Branch $branch): array
+    {
+        if (! $branch) {
+            return [];
+        }
+        $out = [];
+        foreach (app(\App\Services\Geo\HierarchyMapper::class)->suggest($branch) as $s) {
+            $b = $s['branch'];
+            $out[$b->id] = $b->name . ' · ' . Branch::levelLabel($b->level)
+                . ($b->city ? ' · ' . $b->city : '') . ($b->pincode ? ' ' . $b->pincode : '')
+                . ' · ' . $s['reason'] . ($s['km'] !== null ? ' · ' . $s['km'] . ' km' : '');
+        }
+        $hq = Branch::where('level', 'hq')->orderBy('id')->first();
+        if ($hq && (int) $hq->id !== (int) $branch->id) {
+            $out[$hq->id] = $hq->name . ' · Head Office';
+        }
+        if (static::isApprover()) {
+            foreach ($branch->sourceCandidates()->get() as $b) {
+                $out[$b->id] ??= $b->name . ' · ' . Branch::levelLabel($b->level) . ($b->city ? ' · ' . $b->city : '') . ($b->pincode ? ' ' . $b->pincode : '');
+            }
+        }
+
+        return $out;
+    }
+
+    /** What the picked supplier holds today — shown before the request is raised and to the approver. */
+    public static function stockTable(int $branchId): \Illuminate\Support\HtmlString
+    {
+        $rows = \App\Models\Stock::with('catalogProduct')
+            ->where('branch_id', $branchId)->where('quantity', '>', 0)->get()
+            ->filter(fn ($s) => $s->catalogProduct && $s->catalogProduct->material !== 'cash')
+            ->groupBy('catalog_product_id')
+            ->map(fn ($g) => ['cp' => $g->first()->catalogProduct, 'qty' => (float) $g->sum('quantity')])
+            ->sortBy(fn ($r) => $r['cp']->code)->values();
+        if ($rows->isEmpty()) {
+            return new \Illuminate\Support\HtmlString('<span class="text-sm text-gray-500">' . e(__('No gold or silver stock held today.')) . '</span>');
+        }
+        $html = '<div class="overflow-x-auto"><table class="w-full text-sm"><thead><tr class="text-left text-gray-500">'
+            . '<th class="py-1 pr-4">' . e(__('Item')) . '</th><th class="py-1 pr-4">' . e(__('Metal')) . '</th><th class="py-1 text-right">' . e(__('Pieces')) . '</th><th class="py-1 pl-4 text-right">' . e(__('Grams')) . '</th></tr></thead><tbody>';
+        foreach ($rows as $r) {
+            $cp = $r['cp'];
+            $html .= '<tr class="border-t border-gray-200 dark:border-white/10"><td class="py-1 pr-4">' . e($cp->code . ' — ' . \App\Support\Translatable::pick($cp->name))
+                . '</td><td class="py-1 pr-4">' . e(strtoupper((string) $cp->material)) . '</td><td class="py-1 text-right">' . e(rtrim(rtrim(number_format($r['qty'], 4), '0'), '.'))
+                . '</td><td class="py-1 pl-4 text-right">' . e(rtrim(rtrim(number_format($cp->gramsFromPieces($r['qty']), 4), '0'), '.')) . '</td></tr>';
+        }
+
+        return new \Illuminate\Support\HtmlString($html . '</tbody></table></div>');
     }
 
     public static function table(Table $table): Table
@@ -112,6 +174,11 @@ class BranchSourceChangeRequestResource extends BaseResource
                     ->options(['pending' => 'Pending', 'approved' => 'Approved', 'rejected' => 'Rejected']),
             ])
             ->actions([
+                Tables\Actions\Action::make('stock')
+                    ->label('Supplier stock')->icon('heroicon-o-cube')->color('gray')
+                    ->modalHeading(fn (BranchSourceChangeRequest $r) => $r->requestedSource?->name)
+                    ->modalContent(fn (BranchSourceChangeRequest $r) => static::stockTable((int) $r->requested_source_branch_id))
+                    ->modalSubmitAction(false)->modalCancelActionLabel('Close'),
                 Tables\Actions\Action::make('approve')
                     ->icon('heroicon-o-check')
                     ->color('success')
@@ -141,6 +208,7 @@ class BranchSourceChangeRequestResource extends BaseResource
                 'decided_at' => now(),
             ]);
         });
+        Branch::forgetSourceApprovals();
 
         // Decision acknowledgement to the requesting dealer (board 2026-08-11).
         \App\Services\Push\Notifier::to(

@@ -41,6 +41,12 @@ class TaskScore extends Model
      */
     public static function factorFor(int $memberId, \DateTimeInterface $month): float
     {
+        // Duty Chart trial (user 2027-01-01): tasks are monitored, no payout is touched.
+        $trialUntil = (string) config('features.duty_chart_trial_until', '');
+        if ($trialUntil !== '' && Carbon::instance($month)->startOfMonth()->toDateString() <= $trialUntil) {
+            return 1.0;
+        }
+
         $row = static::where('subject_type', 'member')->where('subject_id', $memberId)
             ->whereDate('month', Carbon::instance($month)->startOfMonth()->toDateString())
             ->first();

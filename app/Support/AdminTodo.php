@@ -91,6 +91,11 @@ class AdminTodo
                 'url' => SupportThreadResource::getUrl('index', $filter(['status' => 'open', 'turn' => '1'])),
             ],
             [
+                'label' => 'Showcase Orders', 'hint' => 'Dealer orders waiting for the transport charge and approval', 'icon' => 'heroicon-o-gift',
+                'count' => \Illuminate\Support\Facades\Schema::hasTable('showcase_orders') ? \App\Models\ShowcaseOrder::where('status', \App\Models\ShowcaseOrder::PENDING)->count() : 0,
+                'url' => \App\Filament\Resources\ShowcaseOrderResource::getUrl('index', $filter(['status' => \App\Models\ShowcaseOrder::PENDING])),
+            ],
+            [
                 'label' => 'Order Source Requests', 'hint' => 'Change of supplier, waiting for a decision', 'icon' => 'heroicon-o-arrows-right-left',
                 'count' => BranchSourceChangeRequest::where('status', 'pending')->count(),
                 'url' => BranchSourceChangeRequestResource::getUrl('index', $filter(['status' => 'pending'])),

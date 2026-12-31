@@ -258,6 +258,16 @@ class OrderForm extends Page implements HasForms
                         ->content(fn (Get $get) => $this->summary($get('lines') ?? []))
                         ->columnSpanFull(),
                 ], static::hqUser() ? [] : [$this->branchField()])),
+                // User 2027-01-01: the bank account the order is paid into (new account name
+                // LORDICL GLOBAL GOLD PRIVATE LIMITED) — not on Head Office's own Branch Sales.
+                Section::make('Bank details')
+                    ->icon('heroicon-o-building-library')
+                    ->visible(fn () => $this->urnRequired())
+                    ->schema([
+                        Placeholder::make('company_bank')->hiddenLabel()
+                            ->content(fn (Get $get) => \App\Support\CompanyBank::block(
+                                Branch::find((int) ($get('branch_id') ?: auth()->user()?->branch_id))?->orderSupplier())),
+                    ]),
                 // Payment proof (board phase-1, 2026-08-21; reworked 2026-08-26 item 2.2):
                 // its own section with image previews. Files go to the PRIVATE disk and
                 // are streamed through an auth-guarded route, so they open for HQ / the
@@ -352,7 +362,7 @@ class OrderForm extends Page implements HasForms
         $html = '<div class="text-sm">Your stock orders go to <span class="font-semibold">' . e($name) . '</span>.'
             . ($source ? ' <span class="text-gray-500">Cash-stock orders always go to Head Office.</span>' : '');
         if (auth()->user()?->isDistributor()) {
-            $html .= ' <span class="text-gray-500">To change your supplier, raise a request under Settings → Order Source Request.</span>';
+            $html .= ' <span class="text-gray-500"><a class="text-primary-600 underline" href="' . e(\App\Filament\Resources\BranchSourceChangeRequestResource::getUrl('index')) . '">' . e(__('Change supplier')) . '</a></span>';
         }
         $html .= '</div>';
 

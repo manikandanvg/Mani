@@ -64,13 +64,15 @@ class BranchResource extends BaseResource
                     Forms\Components\Select::make('source_branch_id')
                         ->label('Orders stock from (source)')
                         // user 2026-11-11: every branch orders from Head Office until the wiring is confirmed
-                        ->disabled(fn () => Branch::hqOnlySourcing())
-                        ->placeholder(fn () => Branch::hqOnlySourcing() ? 'Head Office' : null)
-                        ->helperText(fn (\Filament\Forms\Get $get) => Branch::hqOnlySourcing()
-                            ? 'Locked: all branches order from Head Office only (until the branch wiring is confirmed).'
-                            : ($get('level') && $get('level') !== 'hq'
-                            ? 'Allowed for this level: ' . implode(', ', array_map(fn ($l) => Branch::levelLabel($l), Branch::allowedSourceLevels($get('level'))))
-                            : 'HQ has no source.'))
+                        // user 2027-01-01: the supplier changes ONLY through an approved Order Source
+                        // Request — never by typing it here (Branch::sourceApprovedByAdmin).
+                        ->disabled()
+                        ->placeholder('Head Office')
+                        ->helperText(fn (?Branch $record) => Branch::hqOnlySourcing()
+                            ? 'Locked: all branches order from Head Office only.'
+                            : ($record && $record->source_branch_id && ! $record->orderSupplier()
+                                ? 'Not in force — this branch orders from Head Office until an Order Source Request is approved.'
+                                : 'Changed through System → Order Source Request.'))
                         ->options(function (?Branch $record, \Filament\Forms\Get $get) {
                             $probe = $record ? clone $record : new Branch;
                             $probe->level = $get('level');

@@ -56,7 +56,8 @@ class CustomizeOrderService
     /** The branch a fresh customized order is addressed to: the requestor's supplier, else HQ. */
     public function firstStop(Branch $requestor): int
     {
-        return (int) ($requestor->source_branch_id ?: static::hqBranchId());
+        // only a supplier Head Office approved (Branch::orderSupplier) — else Head Office
+        return (int) ($requestor->orderSupplier()?->id ?: static::hqBranchId());
     }
 
     // ── Road map ─────────────────────────────────────────────────────
@@ -116,7 +117,7 @@ class CustomizeOrderService
 
             $here = Branch::findOrFail($order->current_branch_id);
             abort_if($here->level === 'hq', 422, 'Head Office is the end of the road — accept or reject the order.');
-            $next = (int) ($here->source_branch_id ?: static::hqBranchId());
+            $next = (int) ($here->orderSupplier()?->id ?: static::hqBranchId());
             abort_if($next === $here->id, 422, 'This branch has no supplier to forward to.');
 
             $order->update(['current_branch_id' => $next]);

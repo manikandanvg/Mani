@@ -473,9 +473,45 @@ class Branch extends Model
             return false;   // user 2026-11-11: every branch orders from Head Office until confirmed
         }
 
+        // Head Office is never a "supplier branch": an order with no dealer supplier is simply
+        // added by Head Office, exactly as while every branch ordered from it.
+        if ((string) $this->level === 'hq') {
+            return false;
+        }
+
         return $buyer !== null
             && (int) $buyer->source_branch_id === (int) $this->getKey()
-            && in_array((string) $this->level, static::allowedSourceLevels($buyer->level), true);
+            && in_array((string) $this->level, static::allowedSourceLevels($buyer->level), true)
+            && $buyer->sourceApprovedByAdmin();
+    }
+
+    /** @var array<string, bool> */
+    protected static array $sourceApprovalCache = [];
+
+    /**
+     * User 2027-01-01 (hierarchy trial): a dealer becomes a branch's supplier ONLY through an
+     * Order Source Request that Head Office approved since the hierarchy was opened
+     * (config features.hierarchy_from). A supplier link from the old system, the auto-map or a
+     * hand edit confers nothing — the branch stays on Head Office until its request is approved.
+     */
+    public function sourceApprovedByAdmin(): bool
+    {
+        if (! $this->source_branch_id) {
+            return false;
+        }
+        $key = $this->getKey() . ':' . $this->source_branch_id;
+
+        return static::$sourceApprovalCache[$key] ??= BranchSourceChangeRequest::query()
+            ->where('branch_id', $this->getKey())
+            ->where('requested_source_branch_id', $this->source_branch_id)
+            ->where('status', 'approved')
+            ->where('decided_at', '>=', (string) config('features.hierarchy_from', '2027-01-01'))
+            ->exists();
+    }
+
+    public static function forgetSourceApprovals(): void
+    {
+        static::$sourceApprovalCache = [];
     }
 
     /** User 2026-11-11: all branches source from Head Office only (config features.hq_only_sourcing). */

@@ -71,6 +71,41 @@ class HierarchyMapper
         return ['branch' => $hq, 'score' => 0, 'reason' => $hq ? 'no supplier in the same district — Head Office' : 'no supplier found'];
     }
 
+    /**
+     * The up-dealers SUGGESTED to a dealer on the Order Source Request (user 2027-01-01): every
+     * allowed supplier in the dealer's own district, nearest first — same pincode, then same
+     * taluka, then same district; the closest level above and the shorter map distance break
+     * ties. Head Office is not in this list (the form always offers it on its own).
+     *
+     * @return array<int, array{branch:Branch, score:int, reason:string, km:?float}>
+     */
+    public function suggest(Branch $dealer, int $limit = 10): array
+    {
+        $allowed = Branch::allowedSourceLevels($dealer->level);
+        $pin = trim((string) $dealer->pincode);
+        if ($pin === '') {
+            return [];
+        }
+        $g = $this->geoOf($pin);
+        $out = [];
+        foreach ($this->branches() as $c) {
+            if ($c->id === $dealer->id || $c->level === 'hq' || ! in_array($c->level, $allowed, true) || $this->isDescendant($c, $dealer)) {
+                continue;
+            }
+            [$locality, $why] = $this->locality($pin, $g, $c);
+            if ($locality < self::MIN_LOCALITY) {
+                continue;
+            }
+            $km = ($dealer->latitude && $c->latitude && (float) $dealer->latitude != 0.0 && (float) $c->latitude != 0.0)
+                ? round($this->km((float) $dealer->latitude, (float) $dealer->longitude, (float) $c->latitude, (float) $c->longitude), 1) : null;
+            $score = $locality + $this->levelBonus($dealer->level, $c->level) + ($km !== null ? max(0, 5 - (int) floor($km / 20)) : 0);
+            $out[] = ['branch' => $c, 'score' => $score, 'reason' => $why, 'km' => $km];
+        }
+        usort($out, fn ($a, $b) => [$b['score'], $a['km'] ?? 9999] <=> [$a['score'], $b['km'] ?? 9999]);
+
+        return array_slice($out, 0, $limit);
+    }
+
     /** @return array{branch:?Branch, score:int, reason:string} */
     public function mapMember(Member $member): array
     {

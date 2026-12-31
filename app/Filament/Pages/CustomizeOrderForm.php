@@ -239,6 +239,13 @@ class CustomizeOrderForm extends Page implements HasForms
                             ->columnSpanFull(),
                         Hidden::make('branch_id'),
                     ]),
+                // User 2027-01-01: the company's bank account (new account name), as on the Order Form.
+                Section::make('Bank details')
+                    ->icon('heroicon-o-building-library')
+                    ->schema([
+                        Placeholder::make('company_bank')->hiddenLabel()
+                            ->content(fn (Get $get) => \App\Support\CompanyBank::block(Branch::find((int) $get('branch_id'))?->orderSupplier())),
+                    ]),
             ])
             ->statePath('data');
     }
@@ -264,11 +271,11 @@ class CustomizeOrderForm extends Page implements HasForms
     protected function supplierBanner(): HtmlString
     {
         $branch = auth()->user()?->branch;
-        $name = $branch?->sourceBranch?->name ?? 'Head Office';
+        $name = $branch?->orderSupplier()?->name ?? 'Head Office';
 
         $html = '<div class="text-sm">This customised order goes to <span class="font-semibold">' . e($name) . '</span> — it appears under their Order Requests marked <b>Customize order</b>.';
         if (auth()->user()?->isDistributor()) {
-            $html .= ' <span class="text-gray-500">To change your supplier, raise a request under Settings → Order Source Request.</span>';
+            $html .= ' <a class="text-primary-600 underline" href="' . e(\App\Filament\Resources\BranchSourceChangeRequestResource::getUrl('index')) . '">' . e(__('Change supplier')) . '</a>';
         }
 
         return new HtmlString($html . '</div>');
