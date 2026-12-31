@@ -179,7 +179,7 @@ class BillingProof extends Command
         $ok['bond'] = abs((float) $bond->value - $expBond) < 0.01 && abs((float) $bond->epin_value - $grand) < 0.01;
 
         // ── 3. BV distribution
-        $expUnpure = round($grand * ($plan->counts_for_rank ? (float) $plan->rank_factor / 100 : 0), 2);
+        $expUnpure = round($grand * $plan->rankFactor($bond->bond_date ?? now()), 2);
         $bvRows = [
             ['Buyer ' . $buyer->member_code, 'BV', 0.0, (float) $buyer->bv, $grand],
             ['Buyer ' . $buyer->member_code, 'Ranking (unpure) BV', 0.0, (float) $buyer->unpure_bv, $expUnpure],

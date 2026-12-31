@@ -21,4 +21,9 @@ return [
     // no slab either. Off = the product's own percentages are used exactly as entered, zero
     // included (the behaviour before 14 Nov 2026).
     'metal_charge_fallback' => (bool) env('METAL_CHARGE_FALLBACK', true),
+
+    // New Year announcement 2027 (user 2026-12-31): the first day of the new rules — ranking BV
+    // less the Sales Incentive, the LJW27ddmm… distributor ID, the dealer contract without the
+    // Interior row. Bills / contracts dated before it keep the old rules.
+    'ny2027_from' => env('NY2027_FROM', '2027-01-01'),
 ];

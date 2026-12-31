@@ -57,7 +57,7 @@ class RanksCalibrate extends Command
             if (! $plan) {
                 continue;
             }
-            $unpure = $plan->unpureFromBondValue((float) $b->value, (float) $b->epin_value);
+            $unpure = $plan->unpureFromBondValue((float) $b->value, (float) $b->epin_value, $b->bond_date);
             if ($unpure <= 0) {
                 continue;
             }

@@ -45,7 +45,7 @@ class ContractContentBuilder
             $code === 205 => $this->dealership205($rec, $cbc, $sav, $tds),
             $code === 202 => $this->dealership202($rec, $cbc, $sav, $tds),
             $code === 213 => $this->subDealer($bond, $rec, $cbc),
-            in_array($code, [203, 204, 207, 214], true) => $this->dealershipSplit($rec, $this->inr((float) ($plan->min_value ?? 0))),
+            in_array($code, [203, 204, 207, 214], true) => $this->dealershipSplit($rec, $this->inr((float) ($plan->min_value ?? 0)), \App\Models\Plan::newYear2027Applies($start)),
             default => $this->generic($bond, $rec),
         };
     }
@@ -183,15 +183,21 @@ class ContractContentBuilder
     }
 
     // --- 203 / 204 / 208: dealership amount split + income list ---
-    private function dealershipSplit(float $rec, string $minAmount): string
+    private function dealershipSplit(float $rec, string $minAmount, bool $noInterior = false): string
     {
-        $h = $this->rows([
+        // User 2026-12-31: a dealer contract dated from 1 Jan 2027 has no Interior row — the
+        // dealer does the interior, the whole 20 % is the Refundable Deposit. Older contracts
+        // keep the 10 % + 10 % wording they were signed with.
+        $h = $this->rows(array_merge([
             ['Minimum Dealership Amount', '₹.' . $minAmount],
             ['Your Dealership Amount', $this->m($rec)],
             ['spot Gold 916 HUID Coins (or) Gold Bar (80.0%)', $this->m($rec * 0.80)],
+        ], $noInterior ? [
+            ['Refundable Deposit (20.0%)', $this->m($rec * 0.20)],
+        ] : [
             ['Interior (10.0%)', $this->m($rec * 0.10)],
             ['Refundable Deposit (10.0%)', $this->m($rec * 0.10)],
-        ]);
+        ]));
 
         return $h . $this->dealershipIncome([
             '1. Monthly promotional income: ' . $this->m($rec * 0.02) . '/- (2.00%)',

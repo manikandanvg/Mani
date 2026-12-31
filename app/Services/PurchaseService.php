@@ -116,7 +116,7 @@ class PurchaseService
         // withTrashed: a deleted member keeps its code — never hand it out again (2026-11-11)
         $n = max((int) Member::withTrashed()->max('id'), \App\Models\DeletedMember::maxMemberId()) + 1;
         do {
-            $code = 'LJW' . str_pad((string) $n++, 5, '0', STR_PAD_LEFT);
+            $code = Member::formatCode($n++, 5);
         } while (Member::withTrashed()->where('member_code', $code)->exists() || \App\Models\DeletedMember::codeTaken($code));
 
         return $code;

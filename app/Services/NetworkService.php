@@ -185,13 +185,13 @@ class NetworkService
         $plans = Plan::get()->keyBy('id');
 
         $rows = DB::table('bonds')
-            ->select('member_id', 'plan_id', 'value', 'epin_value')
+            ->select('member_id', 'plan_id', 'value', 'epin_value', 'bond_date', 'created_at')
             ->where('status', 'active')
             ->get();
 
         $totals = [];
         foreach ($rows as $r) {
-            $unpure = $plans->get($r->plan_id)?->unpureFromBondValue((float) $r->value, (float) $r->epin_value) ?? 0.0;
+            $unpure = $plans->get($r->plan_id)?->unpureFromBondValue((float) $r->value, (float) $r->epin_value, $r->bond_date ?: $r->created_at) ?? 0.0;
             if ($unpure <= 0) {
                 continue;
             }

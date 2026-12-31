@@ -177,6 +177,11 @@ class UtilityController extends Controller
             $code === 202 => [
                 ['label' => '12 months Contract : 100%', 'value' => $inr($amount)],
             ],
+            // from 1 Jan 2027 no Interior share: the whole 20 % is the deposit (user 2026-12-31)
+            in_array($code, [203, 204, 207, 214], true) && \App\Models\Plan::newYear2027Applies() => [
+                ['label' => 'spot Gold 916 HUID Coins (or) Gold Bar (80%)', 'value' => $inr($amount * 0.80)],
+                ['label' => 'Refundable Deposit (20%)', 'value' => $inr($amount * 0.20)],
+            ],
             in_array($code, [203, 204, 207, 214], true) => [
                 ['label' => 'spot Gold 916 HUID Coins (or) Gold Bar (80%)', 'value' => $inr($amount * 0.80)],
                 ['label' => 'Interior (10%)', 'value' => $inr($amount * 0.10)],

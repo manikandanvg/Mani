@@ -138,11 +138,11 @@ class BvAudit extends Command
             $expired = $validity > 0 && $start && $start->diffInMonths($asOf) >= $validity;
             $counts = in_array($b->status, ['active', 'closed'], true) && ! $expired;
             $bill = $plan ? $plan->billValueFromBond((float) $b->value, (float) $b->epin_value) : (float) ($b->epin_value ?: $b->value);
-            $rank = $plan ? $plan->unpureFromBondValue((float) $b->value, (float) $b->epin_value) : 0.0;
+            $rank = $plan ? $plan->unpureFromBondValue((float) $b->value, (float) $b->epin_value, $b->bond_date) : 0.0;
 
             $bondsOf[$b->member_id][] = [
                 'invoice' => $b->invoice_no, 'plan' => $plan?->code, 'date' => $start?->toDateString(), 'bill' => $bill,
-                'factor' => $plan ? $plan->rankFactor() * 100 : 0.0, 'ranking' => $rank, 'status' => $b->status,
+                'factor' => $plan ? $plan->rankFactor($b->bond_date) * 100 : 0.0, 'ranking' => $rank, 'status' => $b->status,
                 'ends' => $validity > 0 && $start ? $start->copy()->addMonthsNoOverflow($validity)->toDateString() : null,
                 'counts' => $counts,
             ];

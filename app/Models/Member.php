@@ -120,6 +120,22 @@ class Member extends Model implements AuthenticatableContract
         });
     }
 
+    /**
+     * Distributor ID for running serial $n. User 2026-12-31 (New Year announcement, point 5):
+     * from 1 Jan 2027 it is LJW + year (27) + day-month of joining (0101) + the SAME running
+     * serial that was being issued (20,05x …) — e.g. LJW2701012005x. Before that date the old
+     * zero-padded form. IDs already issued are never rewritten.
+     */
+    public static function formatCode(int $n, int $pad = 7, $date = null): string
+    {
+        $day = $date === null ? now() : \Illuminate\Support\Carbon::parse($date);
+        if (Plan::newYear2027Applies($day)) {
+            return 'LJW' . $day->format('y') . $day->format('dm') . $n;
+        }
+
+        return 'LJW' . str_pad((string) $n, $pad, '0', STR_PAD_LEFT);
+    }
+
     public function upline() { return $this->belongsTo(Member::class, 'upline_id'); }
     public function referrer() { return $this->belongsTo(Member::class, 'referrer_id'); }
     public function downlines() { return $this->hasMany(Member::class, 'upline_id'); }

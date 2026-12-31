@@ -425,7 +425,7 @@ class SalesService
             $this->scheduleCbc($bond, $member, $cbcMonthly, (int) $plan->cbc_count, $billDate);
             $this->issueInstantCommission($member, $bond, $invoice, $plan, $billBase, $billDate, $branchId);
             // legacy: the buyer's BV and every upline's group BV grow by the bill, not the bond share
-            $this->applyNetworkDeltas($member, $plan, $grandBase, $isNew);
+            $this->applyNetworkDeltas($member, $plan, $grandBase, $isNew, $billDate);
             $this->payBillMargin($plan, $invoice, $branchId, $userId, $crossTotal, $member);
             $this->payGmMargin($cart, $invoice, $branchId, $userId, $member);
             $this->deductStock($cart, $branchId, $billDate, $userId, $invoice->id, $walletCash);
@@ -768,11 +768,12 @@ class SalesService
         }
     }
 
-    protected function applyNetworkDeltas(Member $member, Plan $plan, float $value, bool $isNew): void
+    protected function applyNetworkDeltas(Member $member, Plan $plan, float $value, bool $isNew, $billDate = null): void
     {
         // $value is the FULL bill as billed, tax included (legacy mybv/mygbv += invoicegrandtotal,
-        // stored on the bond as epin_value); the rank % is taken off the same bill.
-        $unpure = round($value * $plan->rankFactor(), 2);
+        // stored on the bond as epin_value); the rank % is taken off the same bill. From
+        // 1 Jan 2027 the rank % is less the scheme's Sales Incentive (Plan::rankFactor).
+        $unpure = round($value * $plan->rankFactor($billDate ?? now()), 2);
 
         $member->increment('bv', $value);
         if ($unpure > 0) {
@@ -1116,7 +1117,7 @@ class SalesService
         // the next enrolment must not be handed the same number.
         $n = max((int) Member::withTrashed()->max('id'), \App\Models\DeletedMember::maxMemberId()) + 1;
         do {
-            $code = 'LJW' . str_pad((string) $n++, 7, '0', STR_PAD_LEFT);
+            $code = Member::formatCode($n++);
         } while (Member::withTrashed()->where('member_code', $code)->exists() || \App\Models\DeletedMember::codeTaken($code));
 
         return $code;

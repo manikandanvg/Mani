@@ -98,13 +98,30 @@ class Plan extends Model
      * ORIGINAL billed value that counts as pure/ranking BV (schema v2); excluded
      * plans contribute 0.
      */
-    public function rankFactor(): float
+    public function rankFactor($billDate = null): float
     {
         if (! $this->counts_for_rank) {
             return 0.0;
         }
 
-        return (float) $this->rank_factor / 100;
+        $pct = (float) $this->rank_factor;
+        // User 2026-12-31 (New Year announcement, point 2): a bill dated from 1 Jan 2027 counts
+        // for turnover BV LESS the full Sales Incentive of the scheme — G5 50 % − 10 % = 40 %.
+        // Always the whole schedule, whatever was actually paid; the incentive itself is unchanged.
+        if ($billDate !== null && static::newYear2027Applies($billDate)) {
+            $pct = max(0.0, $pct - array_sum(array_map('floatval', (array) ($this->ic_schedule ?? []))));
+        }
+
+        return $pct / 100;
+    }
+
+    /** Is this date on or after the first day of the 2027 rules (config features.ny2027_from)? */
+    public static function newYear2027Applies($date = null): bool
+    {
+        $from = (string) config('features.ny2027_from', '2027-01-01');
+        $day = $date === null ? now() : \Illuminate\Support\Carbon::parse($date);
+
+        return $day->toDateString() >= $from;
     }
 
     /**
@@ -145,9 +162,9 @@ class Plan extends Model
      * G5 example: ₹1,00,000 bill × 50 % → bond 50,000; unpure = 1,00,000 × 50 % = 50,000
      * (NOT 50 % of 50,000).
      */
-    public function unpureFromBondValue(float $bondValue, ?float $epinValue = null): float
+    public function unpureFromBondValue(float $bondValue, ?float $epinValue = null, $bondDate = null): float
     {
-        $factor = $this->rankFactor();
+        $factor = $this->rankFactor($bondDate);
         if ($factor <= 0 || ($bondValue <= 0 && (float) $epinValue <= 0)) {
             return 0.0;
         }

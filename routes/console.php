@@ -28,6 +28,10 @@ Schedule::command('engine:run --only=recompute')->dailyAt('02:00')->withoutOverl
 // and minted CBC rows, which would clash with the legacy coupon schedule carried over).
 Schedule::command('payout:cutoff --quiet-log')->monthlyOn(1, '03:00')->withoutOverlapping();
 Schedule::command('engine:run --only=settlement')->dailyAt('04:00')->withoutOverlapping();
+// Daily automatic payout (user 2026-12-31): Sales Incentive, Bill Margin, Bill Renewal Margin,
+// Gold and Silver margin earned up to yesterday (from 1 Jan 2027) reach the wallets with no
+// admin approval. Earlier un-approved entries stay on the Commission Approval page.
+Schedule::command('commission:daily-payout')->dailyAt('01:00')->withoutOverlapping();
 
 // Monthly Tasks engine (board 2026-08-29). Order on the 1st matters: LOCK last month's
 // scores (02:40) BEFORE gap (03:00) reads them; then ROLL the new month (02:50).
