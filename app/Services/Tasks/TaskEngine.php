@@ -59,27 +59,19 @@ class TaskEngine
         // Employee tasks: every active member whose TBP stage has rules.
         $byRank = $rules->whereNotNull('rank_id')->groupBy('rank_id');
         foreach ($byRank as $rankId => $rankRules) {
-            Member::where('status', 'active')->where('rank_id', $rankId)->select('id')
-                ->chunkById(300, function ($members) use ($rankRules, $month, $userId, &$created) {
-                    foreach ($members as $m) {
-                        foreach ($rankRules as $rule) {
-                            $created += $this->assign('member', $m->id, $rule, $month, $userId) ? 1 : 0;
-                        }
-                    }
-                });
+            $ids = Member::where('status', 'active')->where('rank_id', $rankId)->pluck('id')->all();
+            foreach ($rankRules as $rule) {
+                $created += $this->assignMany('member', $ids, $rule, $month, $userId);
+            }
         }
 
         // Branch tasks: every active non-HQ branch whose level has rules.
         $byLevel = $rules->whereNotNull('branch_level')->groupBy('branch_level');
         foreach ($byLevel as $level => $levelRules) {
-            Branch::where('is_active', true)->where('level', $level)->select('id')
-                ->chunkById(300, function ($branches) use ($levelRules, $month, $userId, &$created) {
-                    foreach ($branches as $b) {
-                        foreach ($levelRules as $rule) {
-                            $created += $this->assign('branch', $b->id, $rule, $month, $userId) ? 1 : 0;
-                        }
-                    }
-                });
+            $ids = Branch::where('is_active', true)->where('level', $level)->pluck('id')->all();
+            foreach ($levelRules as $rule) {
+                $created += $this->assignMany('branch', $ids, $rule, $month, $userId);
+            }
         }
 
         $this->snapshotMembers($month);
@@ -112,40 +104,82 @@ class TaskEngine
     {
         $month = self::monthOf($month);
         $n = 0;
-        $subjects = $rule->rank_id
-            ? Member::where('status', 'active')->where('rank_id', $rule->rank_id)->pluck('id')->map(fn ($id) => ['member', (int) $id])
-            : Branch::where('is_active', true)->where('level', $rule->branch_level)->pluck('id')->map(fn ($id) => ['branch', (int) $id]);
-        foreach ($subjects as [$type, $id]) {
-            $row = TaskAssignment::forMonth($month)->forSubject($type, $id)->where('task_type_id', $rule->task_type_id)->first();
-            if (! $row) {
-                $this->assign($type, $id, $rule, $month, $userId);
-                $n++;
-            } elseif ($row->source === 'rule' && ! $row->isLocked()) {
-                $row->update(['target' => $rule->target, 'per_day' => $rule->per_day, 'weight' => $rule->weight]);
-                $n++;
-            }
+        $type = $rule->rank_id ? 'member' : 'branch';
+        $ids = $rule->rank_id
+            ? Member::where('status', 'active')->where('rank_id', $rule->rank_id)->pluck('id')->all()
+            : Branch::where('is_active', true)->where('level', $rule->branch_level)->pluck('id')->all();
+        if (! $ids) {
+            return 0;
         }
 
-        return $n;
+        // 2027-01-01: in bulk. One lookup + one write PER MEMBER timed the Task Targets page out
+        // (a TBP stage holds thousands of distributors: 4,614 on stage 2, 13,724 on stage 1).
+        $n = 0;
+        foreach (array_chunk($ids, 1000) as $chunk) {
+            $n += TaskAssignment::forMonth($month)->where('subject_type', $type)->whereIn('subject_id', $chunk)
+                ->where('task_type_id', $rule->task_type_id)->where('source', 'rule')->whereNull('locked_at')
+                ->update(['target' => $rule->target, 'per_day' => $rule->per_day, 'weight' => $rule->weight, 'updated_at' => Carbon::now()]);
+        }
+
+        return $n + $this->assignMany($type, $ids, $rule, $month, $userId);
+    }
+
+    /**
+     * Create the month's assignment of one rule for every subject that has none yet — one read
+     * of what exists, then inserts 500 at a time. Returns rows created. The table's unique key
+     * (month, subject, task) makes a concurrent second run harmless (insertOrIgnore).
+     *
+     * @param  int[]  $ids
+     */
+    protected function assignMany(string $type, array $ids, TaskTarget $rule, Carbon $month, ?int $userId): int
+    {
+        if (! $ids) {
+            return 0;
+        }
+        $have = TaskAssignment::forMonth($month)->where('subject_type', $type)->where('task_type_id', $rule->task_type_id)
+            ->pluck('subject_id')->flip();
+        $now = Carbon::now();
+        $rows = [];
+        foreach ($ids as $id) {
+            if (isset($have[(int) $id])) {
+                continue;
+            }
+            $rows[] = [
+                'month' => $month->toDateString(), 'subject_type' => $type, 'subject_id' => (int) $id, 'task_type_id' => $rule->task_type_id,
+                'target' => $rule->target, 'per_day' => $rule->per_day, 'weight' => $rule->weight, 'source' => 'rule', 'created_by' => $userId,
+                'created_at' => $now, 'updated_at' => $now,
+            ];
+        }
+        $created = 0;
+        foreach (array_chunk($rows, 500) as $chunk) {
+            $created += TaskAssignment::insertOrIgnore($chunk);
+        }
+
+        return $created;
     }
 
     /** GBV / BV / directs baseline on the 1st (only members missing one for the month). */
     public function snapshotMembers(?Carbon $month = null): int
     {
         $month = self::monthOf($month);
+        // 2027-01-01: in bulk (one count query + one insert per member made "Roll month" crawl)
+        $directs = Member::whereNotNull('upline_id')->selectRaw('upline_id, COUNT(*) AS c')->groupBy('upline_id')->pluck('c', 'upline_id');
+        $now = Carbon::now();
         $n = 0;
         Member::where('status', 'active')
             ->whereDoesntHave('monthSnapshots', fn ($q) => $q->whereDate('month', $month->toDateString()))
             ->select(['id', 'gbv', 'bv'])
-            ->chunkById(500, function ($members) use ($month, &$n) {
+            ->chunkById(500, function ($members) use ($month, $directs, $now, &$n) {
+                $rows = [];
                 foreach ($members as $m) {
-                    MemberMonthSnapshot::create([
+                    $rows[] = [
                         'member_id' => $m->id, 'month' => $month->toDateString(),
                         'gbv' => (float) $m->gbv, 'bv' => (float) $m->bv,
-                        'direct_count' => Member::where('upline_id', $m->id)->count(),
-                    ]);
-                    $n++;
+                        'direct_count' => (int) ($directs[$m->id] ?? 0),
+                        'created_at' => $now, 'updated_at' => $now,
+                    ];
                 }
+                $n += MemberMonthSnapshot::insertOrIgnore($rows);
             });
 
         return $n;
