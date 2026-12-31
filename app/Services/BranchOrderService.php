@@ -974,8 +974,11 @@ class BranchOrderService
                 ]);
 
                 // Seller (source branch) ships the goods + earns the stock-transfer commission.
-                // Cash is money, not transferable goods — skip it.
-                if ($seller && $line->material !== 'cash') {
+                // User 2027-01-01: a cash-stock order goes to the up-dealer too — the cash stock
+                // comes out of the supplier's own cash stock (no transfer margin on money).
+                if ($seller && $line->material === 'cash') {
+                    $this->cashFromSeller($seller, (float) $pieces, $request->id, $today, $approverId);
+                } elseif ($seller) {
                     $this->shipFromSeller($seller, $buyerId, $line, $weight, $pieces, $request->id, $today, $approverId, $unitRate);
                 }
             }
@@ -1193,8 +1196,48 @@ class BranchOrderService
         if (! $user || ! $user->isDistributor()) {
             return;   // Head Office staff / system
         }
-        abort_if($request->hasCashLine(), 422, 'A cash-stock order is approved by Head Office only.');
         abort_unless($request->decidableBy($user), 422, 'This order is decided by Head Office — your branch is not its supplier.');
+    }
+
+    /**
+     * A cash-stock order supplied by an up-dealer (user 2027-01-01): the amount leaves the
+     * supplier's own cash stock, largest pot first. A supplier gives only what it holds. The
+     * movements carry the order's reference, so undoing the order puts the cash back.
+     */
+    protected function cashFromSeller($seller, float $amount, int $orderId, string $today, ?int $approverId): void
+    {
+        $amount = round($amount, 2);
+        if ($amount <= 0) {
+            return;
+        }
+        $rows = Stock::where('branch_id', $seller->id)
+            ->whereHas('catalogProduct', fn ($q) => $q->where('material', 'cash'))
+            ->where('quantity', '>', 0)->lockForUpdate()->orderByDesc('quantity')->get();
+        $held = round((float) $rows->sum('quantity'), 2);
+        abort_if($held + 0.01 < $amount, 422, 'The supplying branch (' . $seller->name . ') holds ₹' . \App\Support\Money::group($held)
+            . ' of cash stock — it cannot give ₹' . \App\Support\Money::group($amount) . ' until its own cash stock is topped up.');
+
+        $left = $amount;
+        foreach ($rows as $stock) {
+            if ($left <= 0) {
+                break;
+            }
+            $take = round(min($left, (float) $stock->quantity), 2);
+            $stock->decrement('quantity', $take);
+            StockMovement::create([
+                'branch_id' => $seller->id,
+                'catalog_product_id' => $stock->catalog_product_id,
+                'type' => 'transfer',
+                'qty_change' => -$take,
+                'balance_after' => $stock->fresh()->quantity,
+                'ref_type' => 'branch_order',
+                'ref_id' => $orderId,
+                'note' => 'Cash stock given to the ordering branch',
+                'moved_on' => $today,
+                'created_by' => $approverId,
+            ]);
+            $left = round($left - $take, 2);
+        }
     }
 
     /** Deduct the line from the seller's stock, log the move, and book the transfer + commission. */

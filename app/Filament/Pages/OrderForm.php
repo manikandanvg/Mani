@@ -359,8 +359,8 @@ class OrderForm extends Page implements HasForms
         $source = $branch?->orderSupplier();   // only a supplier the board matrix allows
         $name = $source?->name ?? 'Head Office';
 
-        $html = '<div class="text-sm">Your stock orders go to <span class="font-semibold">' . e($name) . '</span>.'
-            . ($source ? ' <span class="text-gray-500">Cash-stock orders always go to Head Office.</span>' : '');
+        // user 2027-01-01: every order — cash stock included — goes to the approved supplier
+        $html = '<div class="text-sm">Your stock orders go to <span class="font-semibold">' . e($name) . '</span>.';
         if (auth()->user()?->isDistributor()) {
             $html .= ' <span class="text-gray-500"><a class="text-primary-600 underline" href="' . e(\App\Filament\Resources\BranchSourceChangeRequestResource::getUrl('index')) . '">' . e(__('Change supplier')) . '</a></span>';
         }

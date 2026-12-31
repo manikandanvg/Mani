@@ -140,8 +140,9 @@ class BranchOrderRequest extends Model
 
     /** Bespoke gold/silver order built on the Customize Order Form. */
     /**
-     * A cash-stock order: the dealer paid MONEY to Head Office for a cash-stock top-up. No
-     * dealer supplies cash, so only Head Office may decide it (complaint 2026-11-11).
+     * A cash-stock order: the dealer paid MONEY for a cash-stock top-up. User 2027-01-01: it
+     * goes to the branch's approved up-dealer like any other order (Head Office when there is
+     * none) — the cash stock then comes out of that supplier's own cash stock.
      */
     public function hasCashLine(): bool
     {
@@ -152,7 +153,7 @@ class BranchOrderRequest extends Model
 
     /**
      * May this login approve / reject the order? Head Office staff always; a dealer only as
-     * the buyer's VALID supplier (board matrix) and never for a cash-stock order.
+     * the buyer's VALID supplier (board matrix + an approved Order Source Request).
      */
     public function decidableBy(?\App\Models\User $user): bool
     {
@@ -164,7 +165,7 @@ class BranchOrderRequest extends Model
         }
         $mine = $user->branch_id ? Branch::find($user->branch_id) : null;
 
-        return $mine !== null && $mine->maySupply($this->branch) && ! $this->hasCashLine();
+        return $mine !== null && $mine->maySupply($this->branch);
     }
 
     /** Other standing orders paid by the same URN (a payment split over several orders). */

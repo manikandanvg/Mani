@@ -54,8 +54,8 @@ class BranchOrderResource extends BaseResource
     /**
      * Who may decide an order: HQ / admins always; a distributor when the order was
      * placed WITH their branch (board 2026-08-26 — the supplier may itself be a dealer).
-     * Complaint 2026-11-11: only a supplier the board matrix allows counts, and a
-     * cash-stock order is Head Office's alone (BranchOrderRequest::decidableBy).
+     * Complaint 2026-11-11: only a supplier the board matrix allows counts. User 2027-01-01:
+     * a cash-stock order goes to the approved up-dealer as well (BranchOrderRequest::decidableBy).
      */
     protected static function canDecide(BranchOrderRequest $r): bool
     {
@@ -440,7 +440,7 @@ class BranchOrderResource extends BaseResource
                     ->visible(fn (BranchOrderRequest $r) => $r->source === BranchOrderService::SOURCE_REDEMPTION || $r->redemption_invoice_id !== null),
                 Infolists\Components\TextEntry::make('branch.name')->label('Branch (buyer)'),
                 Infolists\Components\TextEntry::make('supplier')->label('Supplier')
-                    ->state(fn (BranchOrderRequest $r) => $r->hasCashLine() ? 'Head Office' : ($r->branch?->orderSupplier()?->name ?? 'Head Office')),
+                    ->state(fn (BranchOrderRequest $r) => $r->branch?->orderSupplier()?->name ?? 'Head Office'),
                 Infolists\Components\TextEntry::make('requester.name')->label('Placed by')->placeholder('—'),
                 Infolists\Components\TextEntry::make('cross_total')->label('Sub total')->baseMoney(),
                 Infolists\Components\TextEntry::make('gst_total')->baseMoney(),
