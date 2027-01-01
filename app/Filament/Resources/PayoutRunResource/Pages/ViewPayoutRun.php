@@ -19,7 +19,7 @@ class ViewPayoutRun extends ViewRecord
         /** @var PayoutRun $r */
         $r = $this->record;
 
-        return 'Payout run ' . $r->label();
+        return 'Monthly payout ' . $r->label();
     }
 
     protected function getHeaderActions(): array

@@ -43,14 +43,14 @@ class RunEngine extends Command
         // of their own, which would clash with the legacy coupon schedule carried over, so they
         // only run when asked for by name.
         if ($only === 'gap') {
-            $this->warn('engine:run --only=gap is retired — the monthly cut-off is `payout:cutoff` (Commissions → Payout Runs).');
+            $this->warn('engine:run --only=gap is retired — the monthly cut-off is `payout:cutoff` (Commissions → Monthly Payout).');
             $this->info('Running GAP / level commissions (old plan-% engine)...');
             $n = $commission->runGap($period);
             $this->line("  {$n} GAP rows issued.");
         }
 
         if ($only === 'cbc') {
-            $this->warn('engine:run --only=cbc is retired — the monthly cut-off is `payout:cutoff` (Commissions → Payout Runs).');
+            $this->warn('engine:run --only=cbc is retired — the monthly cut-off is `payout:cutoff` (Commissions → Monthly Payout).');
             $this->info('Issuing CBC installments (old engine)...');
             $n = $commission->issueCbc($period);
             $this->line("  {$n} CBC rows issued.");

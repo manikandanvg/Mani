@@ -162,7 +162,7 @@ class CommissionApprovalService
      * @param  int[]|null  $beneficiaryIds  member ids (IC/GAP/CBC) or branch ids (margins); null = all
      * @param  int[]|null  $planIds  CBC only: just the coupons of these schemes; null = every scheme
      * @param  bool  $notify  false = send no acknowledgement here; the caller sends the returned 'acks' later
-     * @return array{rows:int, gross:float, beneficiaries:int, done:bool, acks:array<int, array{n:int, sum:float, cash:float}>}
+     * @return array{rows:int, gross:float, beneficiaries:int, done:bool, acks:array<int, array{n:int, sum:float, cash:float}>, ids:int[]}  ids = the rows this call paid
      */
     public function approveBatch(string $type, ?string $from, ?string $to, ?array $beneficiaryIds = null, ?float $budgetSeconds = null, ?int $by = null, ?array $planIds = null, bool $notify = true): array
     {
@@ -171,6 +171,7 @@ class CommissionApprovalService
         $query = $this->query($type, $from, $to, $planIds)->without(['member', 'fromMember', 'branch', 'referenceMember'])
             ->when($beneficiaryIds !== null, fn ($q) => $q->whereIn($key, $beneficiaryIds));
         $perBeneficiary = [];
+        $ids = [];
         $rows = 0;
         $gross = 0.0;
         $done = true;
@@ -186,6 +187,7 @@ class CommissionApprovalService
             $amount = (float) ($row instanceof CbcEntry ? $row->worth : ($row instanceof ResellerCommission ? $row->com_value : $row->amount));
             $rows++;
             $gross += $amount;
+            $ids[] = (int) $row->getKey();
             $id = (int) $row->{$key};
             // CBC: the cash that reached the wallet is on the row (plan-aware split) — sum it for the ack
             $cash = $row instanceof CbcEntry ? (float) $row->cash_amount : 0.0;
@@ -204,7 +206,7 @@ class CommissionApprovalService
                 ['details' => ['type' => $type, 'from' => $from, 'to' => $to, 'plans' => $planIds, 'rows' => $rows, 'gross' => round($gross, 2), 'beneficiaries' => count($perBeneficiary), 'done' => $done, 'by' => $by]]);
         }
 
-        return ['rows' => $rows, 'gross' => round($gross, 2), 'beneficiaries' => count($perBeneficiary), 'done' => $done, 'acks' => $perBeneficiary];
+        return ['rows' => $rows, 'gross' => round($gross, 2), 'beneficiaries' => count($perBeneficiary), 'done' => $done, 'acks' => $perBeneficiary, 'ids' => $ids];
     }
 
     /**

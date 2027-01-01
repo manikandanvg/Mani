@@ -20,7 +20,7 @@ use OpenSpout\Common\Entity\Row;
 use OpenSpout\Writer\XLSX\Writer as XlsxWriter;
 
 /**
- * Commissions → Payout Runs: the monthly cut-off record (legacy admin/generate/breportmonth).
+ * Commissions → Monthly Payout ("Payout Runs" until 2027-01-02): the monthly cut-off record (legacy admin/generate/breportmonth).
  * One row per `payout:cutoff` run with its totals, the per-member GAP log, the per-row
  * detail, the text log, and "Approve run" (super admin) = the legacy admin/reports step —
  * cash wallet, net of TDS + service, through the same Commission Approval rules.
@@ -35,11 +35,11 @@ class PayoutRunResource extends BaseResource
 
     protected static ?string $navigationIcon = 'heroicon-o-calendar-days';
 
-    protected static ?string $navigationLabel = 'Payout Runs';
+    protected static ?string $navigationLabel = 'Monthly Payout';
 
-    protected static ?string $modelLabel = 'Payout Run';
+    protected static ?string $modelLabel = 'Monthly Payout';
 
-    protected static ?string $pluralModelLabel = 'Payout Runs';
+    protected static ?string $pluralModelLabel = 'Monthly Payout';
 
     protected static ?int $navigationSort = 1;
 

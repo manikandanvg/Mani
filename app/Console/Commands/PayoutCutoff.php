@@ -53,7 +53,7 @@ class PayoutCutoff extends Command
         if ($this->option('dry-run')) {
             $this->warn('Dry run — nothing written. Re-run without --dry-run to generate.');
         } else {
-            $this->info('Run #' . $run->id . ' generated. Review it under Commissions → Payout Runs, then approve there (cash wallet, net of TDS + service).');
+            $this->info('Run #' . $run->id . ' generated. Review it under Commissions → Monthly Payout, then approve there (cash wallet, net of TDS + service).');
         }
 
         return self::SUCCESS;
