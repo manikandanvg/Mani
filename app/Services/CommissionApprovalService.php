@@ -161,9 +161,10 @@ class CommissionApprovalService
      *
      * @param  int[]|null  $beneficiaryIds  member ids (IC/GAP/CBC) or branch ids (margins); null = all
      * @param  int[]|null  $planIds  CBC only: just the coupons of these schemes; null = every scheme
-     * @return array{rows:int, gross:float, beneficiaries:int, done:bool}
+     * @param  bool  $notify  false = send no acknowledgement here; the caller sends the returned 'acks' later
+     * @return array{rows:int, gross:float, beneficiaries:int, done:bool, acks:array<int, array{n:int, sum:float, cash:float}>}
      */
-    public function approveBatch(string $type, ?string $from, ?string $to, ?array $beneficiaryIds = null, ?float $budgetSeconds = null, ?int $by = null, ?array $planIds = null): array
+    public function approveBatch(string $type, ?string $from, ?string $to, ?array $beneficiaryIds = null, ?float $budgetSeconds = null, ?int $by = null, ?array $planIds = null, bool $notify = true): array
     {
         $key = self::groupColumn($type);
         $started = microtime(true);
@@ -192,15 +193,10 @@ class CommissionApprovalService
         }
 
         // acknowledgement (board 2026-08-11: push + inbox) — one per beneficiary, after the money moved.
-        // CBC (user 2026-11-03): the coupon worth and the coupon wallet are Head Office figures —
-        // the member is told only the cash that reached the wallet.
-        foreach ($perBeneficiary as $id => $t) {
-            $member = $key === 'member_id' ? \App\Models\Member::find($id) : \App\Models\Branch::find($id)?->distributorUser?->memberAccount;
-            $body = $type === 'CBC'
-                ? "{$t['n']} promotional incentive coupon" . ($t['n'] === 1 ? '' : 's') . ' approved — ₹' . \App\Support\Money::group((float) ($t['cash'] ?? 0)) . ' credited to your cash wallet.'
-                : "{$t['n']} " . self::label($type) . ' entr' . ($t['n'] === 1 ? 'y' : 'ies') . ' approved — gross ₹' . \App\Support\Money::group($t['sum'])
-                    . '; the net after TDS & service charge is now in your wallet.';
-            \App\Services\Push\Notifier::to($member, 'commission', 'Commission credited to your wallet', $body, route: '/wallet');
+        // The queued job sends none here ($notify false): it carries them to the end of the approval
+        // and hands them to SendCommissionAcksJob, so a slow push can never time the payout out.
+        if ($notify) {
+            $this->acknowledge($type, $perBeneficiary);
         }
         if ($rows > 0) {
             \App\Services\Activity\ActivityLogger::log('commission', 'commissions_approved',
@@ -208,7 +204,40 @@ class CommissionApprovalService
                 ['details' => ['type' => $type, 'from' => $from, 'to' => $to, 'plans' => $planIds, 'rows' => $rows, 'gross' => round($gross, 2), 'beneficiaries' => count($perBeneficiary), 'done' => $done, 'by' => $by]]);
         }
 
-        return ['rows' => $rows, 'gross' => round($gross, 2), 'beneficiaries' => count($perBeneficiary), 'done' => $done];
+        return ['rows' => $rows, 'gross' => round($gross, 2), 'beneficiaries' => count($perBeneficiary), 'done' => $done, 'acks' => $perBeneficiary];
+    }
+
+    /**
+     * Push + inbox acknowledgement, one per beneficiary, for rows already paid. Stops once
+     * $budgetSeconds is used (always after at least one) and returns the ones NOT sent yet, so
+     * a queued job can carry on with the rest (user 2027-01-01: the 1 Jan CBC approval job timed
+     * out inside the pushes, with 4,556 coupons still pending).
+     * CBC (user 2026-11-03): the coupon worth and the coupon wallet are Head Office figures —
+     * the member is told only the cash that reached the wallet.
+     *
+     * @param  array<int, array{n:int, sum:float, cash:float}>  $acks  by member id (IC/GAP/CBC) or branch id (margins)
+     * @return array<int, array{n:int, sum:float, cash:float}> still to send
+     */
+    public function acknowledge(string $type, array $acks, ?float $budgetSeconds = null): array
+    {
+        $key = self::groupColumn($type);
+        $started = microtime(true);
+        $sent = 0;
+        foreach ($acks as $id => $t) {
+            if ($sent > 0 && $budgetSeconds !== null && microtime(true) - $started > $budgetSeconds) {
+                break;
+            }
+            $member = $key === 'member_id' ? \App\Models\Member::find($id) : \App\Models\Branch::find($id)?->distributorUser?->memberAccount;
+            $body = $type === 'CBC'
+                ? "{$t['n']} promotional incentive coupon" . ($t['n'] === 1 ? '' : 's') . ' approved — ₹' . \App\Support\Money::group((float) ($t['cash'] ?? 0)) . ' credited to your cash wallet.'
+                : "{$t['n']} " . self::label($type) . ' entr' . ($t['n'] === 1 ? 'y' : 'ies') . ' approved — gross ₹' . \App\Support\Money::group((float) $t['sum'])
+                    . '; the net after TDS & service charge is now in your wallet.';
+            \App\Services\Push\Notifier::to($member, 'commission', 'Commission credited to your wallet', $body, route: '/wallet');
+            unset($acks[$id]);
+            $sent++;
+        }
+
+        return $acks;
     }
 
     /**

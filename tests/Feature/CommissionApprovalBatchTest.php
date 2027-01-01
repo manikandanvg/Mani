@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Filament\Pages\CommissionApproval;
 use App\Jobs\ApproveCommissionsJob;
+use App\Jobs\SendCommissionAcksJob;
 use App\Models\Bond;
 use App\Models\Branch;
 use App\Models\CbcEntry;
@@ -81,10 +82,36 @@ class CommissionApprovalBatchTest extends TestCase
         $job->handle($svc);
         $this->assertSame(359, CbcEntry::where('status', 'pending')->count(), 'budget 0 → exactly one row per run, never a stall');
         Queue::assertPushed(ApproveCommissionsJob::class, fn ($j) => $j->round === 2);
+        // a round only pays — no push is sent between two rounds (user 2027-01-01: the job timed out
+        // inside the pushes and the approval stopped); the acknowledgements travel with the chain
+        $inbox = fn () => \Illuminate\Support\Facades\DB::table('notifications')->count();
+        $before = $inbox();
+        Queue::assertNotPushed(SendCommissionAcksJob::class);
+        $next = Queue::pushed(ApproveCommissionsJob::class, fn ($j) => $j->round === 2)->first();
+        $this->assertSame(1, array_sum(array_column($next->acks, 'n')), 'round 1 paid one coupon and carries its acknowledgement');
         ApproveCommissionsJob::$workSeconds = 40;
-        (new ApproveCommissionsJob('CBC', '2026-11-01', '2026-11-01', $job->beneficiaryIds, null, 2))->handle($svc);
+        $next->handle($svc);
         $this->assertSame(0, CbcEntry::where('status', 'pending')->count());
         $this->assertGreaterThanOrEqual(2, \Illuminate\Support\Facades\DB::table('activity_logs')->where('action', 'commissions_approved')->count(), 'each batch is on the Activity Log');
+        $this->assertSame($before, $inbox(), 'nothing is pushed while the rows are being paid');
+
+        // everything paid → ONE acknowledgement per member for the whole approval, sent by its own
+        // job in time-boxed runs that continue with whoever is left
+        $ack = Queue::pushed(SendCommissionAcksJob::class)->first();
+        $this->assertCount(3, $ack->acks);
+        $this->assertSame(360, array_sum(array_column($ack->acks, 'n')));
+        $this->assertEquals(18000.0, array_sum(array_column($ack->acks, 'cash')));
+        SendCommissionAcksJob::$workSeconds = 0.0;
+        $ack->handle($svc);
+        $this->assertSame($before + 1, $inbox(), 'budget 0 → one member per run, never a stall');
+        $rest = Queue::pushed(SendCommissionAcksJob::class, fn ($j) => count($j->acks) === 2)->first();
+        SendCommissionAcksJob::$workSeconds = 30;
+        $rest->handle($svc);
+        $this->assertSame($before + 3, $inbox());
+
+        // a chain that fails for good still tells the members it had already paid
+        (new ApproveCommissionsJob('CBC', '2026-11-01', '2026-11-01', null, null, 5, null, [$first->id => ['n' => 2, 'sum' => 200.0, 'cash' => 100.0]]))->failed(null);
+        Queue::assertPushed(SendCommissionAcksJob::class, fn ($j) => array_keys($j->acks) === [$first->id]);
     }
 
     public function test_the_shell_command_approves_a_whole_window_without_a_timeout(): void
