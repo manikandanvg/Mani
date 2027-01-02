@@ -208,16 +208,19 @@ class WalletWithdrawalResource extends BaseResource
                     ->color('success')
                     // Step 4 — the branch only after HQ paid; HQ may serve its own counter directly
                     ->visible(fn (WalletWithdrawal $w) => $w->status === 'admin_paid' || ($hq && $w->status === 'pending'))
-                    // User 2026-12-16: at a BRANCH one click is enough — no popup, handed over as cash.
-                    // Head Office still picks cash / gold.
-                    ->form($hq ? [
+                    // User 2027-01-02: the branch gets a popup too (the one-click of 2026-12-16 is gone) —
+                    // an optional URN / remarks, then Disburse in the popup does it, handed over as cash.
+                    // Head Office also picks cash / gold.
+                    ->form([
                         Forms\Components\Select::make('mode')
                             ->label('Handed over as')
                             ->options(['cash' => 'Cash', 'gold' => 'Gold'])
-                            ->required(),
-                        Forms\Components\TextInput::make('note'),
-                    ] : null)
-                    ->modalHidden(! $hq)
+                            ->required()
+                            ->visible($hq),
+                        Forms\Components\TextInput::make('note')->label('URN / Remarks')->maxLength(255),
+                    ])
+                    ->modalHeading(fn (WalletWithdrawal $w) => __('Disburse ₹:a', ['a' => \App\Support\Money::group((float) $w->amount)]))
+                    ->modalSubmitActionLabel(__('Disburse'))
                     ->modalDescription(fn (WalletWithdrawal $w) => 'Confirm only AFTER the gold/cash is physically handed to the distributor.'
                         . ($w->payout_request_id ? ' Funded by HQ under payout request #' . $w->payout_request_id . '.' : '')
                         . ($w->member?->bank_acno ? ' Bank on file: ' . $w->member->bank_name . ' · A/c ' . $w->member->bank_acno . ' · IFSC ' . $w->member->ifsc : ' No bank account on file for this distributor.'))

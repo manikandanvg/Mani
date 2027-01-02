@@ -119,10 +119,16 @@ class BranchPayoutFlowTest extends TestCase
         Livewire::test(ListWalletWithdrawals::class)
             ->assertTableActionVisible('disburse', $a->fresh())
             ->assertTableActionHidden('cancel', $a->fresh())
-            ->mountTableAction('disburse', $a->fresh())   // user 2026-12-16: one click, no popup, handed over as cash
+            // user 2027-01-02: a popup with an optional URN / remarks; opening it disburses nothing
+            ->mountTableAction('disburse', $a->fresh())
+            ->assertNotNotified();
+        $this->assertSame('admin_paid', $a->fresh()->status);
+        Livewire::test(ListWalletWithdrawals::class)
+            ->callTableAction('disburse', $a->fresh(), ['note' => 'URN 4521'])   // no cash / gold question at a branch
             ->assertNotified();
         $this->assertSame('disbursed', $a->fresh()->status);
         $this->assertSame('cash', $a->fresh()->disbursal_mode);
+        $this->assertSame('URN 4521', $a->fresh()->note);
 
         // HQ may cancel the other (already paid) row — the member's wallet gets it back
         $this->actingAs($admin);

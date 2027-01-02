@@ -70,6 +70,9 @@ class PhoneSignalResource extends BaseResource
                 Tables\Columns\TextColumn::make('device.serial_no')->label('Box')->toggleable(),
             ])
             ->filters([
+                // User 2027-01-02: the automatic date filter picked sent_at ("Sent from / to"), which
+                // only an SMS carries — a day of missed calls listed nothing. The day RECEIVED is meant.
+                \App\Filament\Support\CommonFilters::dateRange('created_at', 'Received'),
                 Tables\Filters\SelectFilter::make('type')->options([PhoneSignal::TYPE_CALL => 'Missed call', PhoneSignal::TYPE_SMS => 'SMS']),
                 Tables\Filters\SelectFilter::make('result')->options([
                     PhoneSignal::RESULT_VERIFIED => 'Verified',
