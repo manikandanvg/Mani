@@ -217,6 +217,10 @@ class CommissionService
             ->where('status', 'active')
             ->where('cbc_value', '>', 0)
             ->whereColumn('cbc_issued', '<', 'cbc_count')
+            // A contract whose coupons were all scheduled at billing gets nothing more. One billed on
+            // the 1st before the 03:00 cut-off (LJW27010120102, 2027-01-01 00:41) holds 24 coupons from
+            // next month on, so "already this month" found nothing and the cut-off added a 25th.
+            ->whereRaw("(select count(*) from cbc_entries c where c.bond_id = bonds.id and c.status <> 'cancelled') < bonds.cbc_count")
             ->chunkById(200, function ($bonds) use (&$issued, $period) {
                 foreach ($bonds as $bond) {
                     // ONE CBC per calendar month per bond — same idempotency rule as GAP.
